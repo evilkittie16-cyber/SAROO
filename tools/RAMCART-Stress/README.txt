@@ -131,3 +131,6 @@ Safety on a SAROO
 1.5 (2026-12-01): line 27 shows the FPGA timing monitor (saturn-owned-sdram phase 1): MON LATE = CS0 reads
 that came within 2 clocks of the end of the bus cycle (late in simulation), MAXL = slowest read in FPGA clocks,
 MINMRG = smallest margin. Counters clear on START. 'MON N/A' = the FPGA has no monitor (any older image).
+
+1.6 (2026-12-01): Y switches the test list to the monitor's latency histogram (L<=7, 8..13, >=14 FPGA clocks;
+L = clocks from the read being seen to its data being ready), plus LATE, ABORT and STM32 SDRAM operations since START.

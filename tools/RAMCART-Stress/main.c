@@ -1063,6 +1063,45 @@ static void             mon_clear(void)
     *MON_REG = 0x8000;
 }
 
+/* 1.6: Y shows the monitor's latency histogram instead of the test list.
+ * L = FPGA clocks (10 ns) from the read being seen to its data being ready;
+ * sel 16: L <= 7, 17..22: L = 8..13, 23: L >= 14. */
+static int              mon_page = 0;
+
+static void             draw_mon_page(void)
+{
+    int                 i;
+    unsigned int        reads = mon_read(0);
+
+    jo_printf_with_color(1, 3, JO_COLOR_INDEX_Yellow, "TIMING MONITOR SINCE START    ");
+    if (reads == 0)
+    {
+        jo_printf_with_color(1, 4, JO_COLOR_INDEX_White, "N/A: FPGA HAS NO MONITOR      ");
+        for (i = 5; i <= 14; i++)
+            jo_printf(1, i, "                              ");
+        return;
+    }
+    jo_printf_with_color(1, 4, JO_COLOR_INDEX_White, "CS0 READS %-10u          ", reads);
+    jo_printf_with_color(1, 5, JO_COLOR_INDEX_White, "L<=7  %-10u              ", mon_read(16));
+    for (i = 1; i <= 6; i++)
+    {
+        unsigned int n = mon_read(16 + i);
+        jo_printf_with_color(1, 5 + i, (i >= 4 && n) ? JO_COLOR_INDEX_Yellow : JO_COLOR_INDEX_White,
+                             "L=%-2d  %-10u              ", 7 + i, n);
+    }
+    {
+        unsigned int n = mon_read(23);
+        jo_printf_with_color(1, 12, n ? JO_COLOR_INDEX_Yellow : JO_COLOR_INDEX_White,
+                             "L>=14 %-10u              ", n);
+    }
+    {
+        unsigned int late = mon_read(5);
+        jo_printf_with_color(1, 13, late ? JO_COLOR_INDEX_Red : JO_COLOR_INDEX_Green,
+                             "LATE %-6u ABORT %-6u     ", late, mon_read(3));
+    }
+    jo_printf_with_color(1, 14, JO_COLOR_INDEX_White, "STM32 SDRAM OPS %-10u    ", mon_read(4));
+}
+
 /* START: forget every earlier run */
 static void             reset_all_runs(void)
 {
@@ -1156,6 +1195,8 @@ static void             step(void)
         cd_load_on = !cd_load_on;
     if (jo_is_pad1_key_down(JO_KEY_Z))
         code_test_on = !code_test_on;
+    if (jo_is_pad1_key_down(JO_KEY_Y))
+        mon_page = !mon_page;
     cd_kick();
     if (phase == PH_DONE || phase == PH_NOCART)
     {
@@ -1351,7 +1392,7 @@ static void             draw(void)
     unsigned int        percent;
 
     jo_set_printf_color_index(JO_COLOR_INDEX_White);
-    jo_printf(1, 1, "RAM CART STRESS 1.5        RUN %u", run_count);
+    jo_printf(1, 1, "RAM CART STRESS 1.6        RUN %u", run_count);
     switch (cart_kind)
     {
     case KIND_4MB:
@@ -1383,6 +1424,19 @@ static void             draw(void)
     else
         jo_printf_with_color(14, 2, JO_COLOR_INDEX_White, "TIMING: UNCHANGED      ");
 
+    {
+        static int      drawn_page = 0;
+        if (drawn_page != mon_page)
+        {
+            /* clear rows 3..14 once when the page changes (no flicker) */
+            for (i = 3; i <= 14; i++)
+                jo_printf(1, i, "                                      ");
+            drawn_page = mon_page;
+        }
+    }
+    if (mon_page)
+        draw_mon_page();
+    else
     for (i = 0; i < T_COUNT; i++)
     {
         jo_set_printf_color_index(JO_COLOR_INDEX_White);
@@ -1561,6 +1615,7 @@ static void             draw(void)
     else if (selftest_done == 2)
         jo_printf_with_color(21, 22, JO_COLOR_INDEX_Red, "CODE SELFTEST BAD");
     jo_printf(1, 23, "RUNS PASSED %u OF %u   ", pass_count, phase == PH_DONE ? run_count : run_count - 1);
+    jo_printf(27, 23, mon_page ? "Y: TESTS" : "Y: HIST ");
     jo_printf(1, 25, "START: RESTART  A: LOOP %s  C: CD", auto_loop ? "ON " : "OFF");
     jo_printf(1, 26, "B: SETUP NEXT RUN %s",
               init_mode == INIT_TB47 ? "SEGA TB47" : init_mode == INIT_AUTO ? "AUTO     " : "NONE     ");
