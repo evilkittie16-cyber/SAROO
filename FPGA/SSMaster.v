@@ -697,6 +697,9 @@ module SSMaster(
 	wire ss_ram_wait;
 
 
+	wire ref_busy;		// [SDRAM_OWN] tsdram refresh state, for abusmon
+	wire[2:0] ref_why;
+
 	reg[25:0] ss_ram_addr;
 	always @(posedge mclk)
 	begin
@@ -716,7 +719,8 @@ module SSMaster(
 		NRESET, mclk,
 		ss_ram_cs, ss_rd_start, ss_wr_start, ss_mask, ss_ram_wait, ss_ram_addr, ss_ram_din, ss_ram_dout,
 		st_ram_cs, st_rd_start, st_wr_start, st_mask, st_ram_wait, st_ram_addr, ST_AD,      st_ram_data_out,
-		SD_CKE, SD_CS, SD_RAS, SD_CAS, SD_WE, SD_ADDR, SD_BA, SD_DQM, SD_DQ, ss_refresh, st_reg_sdram
+		SD_CKE, SD_CS, SD_RAS, SD_CAS, SD_WE, SD_ADDR, SD_BA, SD_DQM, SD_DQ, ss_refresh, st_reg_sdram,
+		ref_busy, ref_why		// [SDRAM_OWN] for the timing monitor
 	);
 
 	assign SD_CLK = sdclk;
@@ -734,6 +738,7 @@ module SSMaster(
 		.reset(NRESET), .clk(mclk),
 		.cs0(ss_ram_cs), .rd_start(ss_rd_start), .nwait(ss_ram_wait),
 		.st_op((st_rd_start==1 || st_wr_start==1) && fsmc_addr[24]==1),
+		.ref_busy(ref_busy), .ref_why(ref_why),
 		.clear((mon_ss_wr || mon_st_wr) && mon_cmd[15]),
 		.load(mon_ss_wr || mon_st_wr),
 		.sel(mon_cmd[4:0]),

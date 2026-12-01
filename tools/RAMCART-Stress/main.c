@@ -1073,33 +1073,37 @@ static void             draw_mon_page(void)
     int                 i;
     unsigned int        reads = mon_read(0);
 
-    jo_printf_with_color(1, 3, JO_COLOR_INDEX_Yellow, "TIMING MONITOR SINCE START    ");
     if (reads == 0)
     {
+        jo_printf_with_color(1, 3, JO_COLOR_INDEX_Yellow, "TIMING MONITOR SINCE START    ");
         jo_printf_with_color(1, 4, JO_COLOR_INDEX_White, "N/A: FPGA HAS NO MONITOR      ");
         for (i = 5; i <= 14; i++)
             jo_printf(1, i, "                              ");
         return;
     }
-    jo_printf_with_color(1, 4, JO_COLOR_INDEX_White, "CS0 READS %-10u          ", reads);
-    jo_printf_with_color(1, 5, JO_COLOR_INDEX_White, "L<=7  %-10u              ", mon_read(16));
+    jo_printf_with_color(1, 3, JO_COLOR_INDEX_Yellow, "MON CS0 READS %-10u      ", reads);
+    jo_printf_with_color(1, 4, JO_COLOR_INDEX_White, "L<=7  %-10u              ", mon_read(16));
     for (i = 1; i <= 6; i++)
     {
         unsigned int n = mon_read(16 + i);
-        jo_printf_with_color(1, 5 + i, (i >= 4 && n) ? JO_COLOR_INDEX_Yellow : JO_COLOR_INDEX_White,
+        jo_printf_with_color(1, 4 + i, (i >= 4 && n) ? JO_COLOR_INDEX_Yellow : JO_COLOR_INDEX_White,
                              "L=%-2d  %-10u              ", 7 + i, n);
     }
     {
         unsigned int n = mon_read(23);
-        jo_printf_with_color(1, 12, n ? JO_COLOR_INDEX_Yellow : JO_COLOR_INDEX_White,
+        jo_printf_with_color(1, 11, n ? JO_COLOR_INDEX_Yellow : JO_COLOR_INDEX_White,
                              "L>=14 %-10u              ", n);
     }
     {
         unsigned int late = mon_read(5);
-        jo_printf_with_color(1, 13, late ? JO_COLOR_INDEX_Red : JO_COLOR_INDEX_Green,
+        jo_printf_with_color(1, 12, late ? JO_COLOR_INDEX_Red : JO_COLOR_INDEX_Green,
                              "LATE %-6u ABORT %-6u     ", late, mon_read(3));
     }
-    jo_printf_with_color(1, 14, JO_COLOR_INDEX_White, "STM32 SDRAM OPS %-10u    ", mon_read(4));
+    jo_printf_with_color(1, 13, JO_COLOR_INDEX_White, "STM32 SDRAM OPS %-10u    ", mon_read(4));
+    /* 1.7: reads that started during an SDRAM refresh, by the refresh's slot:
+       E Saturn refresh cycle, A after a Saturn read, H cache hit, Q quiet bus, F forced */
+    jo_printf_with_color(1, 14, JO_COLOR_INDEX_White, "IN REF E%-4u A%-5u H%-4u Q%-4u F%-4u",
+                         mon_read(6), mon_read(7), mon_read(8), mon_read(9), mon_read(10));
 }
 
 /* START: forget every earlier run */
@@ -1392,7 +1396,7 @@ static void             draw(void)
     unsigned int        percent;
 
     jo_set_printf_color_index(JO_COLOR_INDEX_White);
-    jo_printf(1, 1, "RAM CART STRESS 1.6        RUN %u", run_count);
+    jo_printf(1, 1, "RAM CART STRESS 1.7        RUN %u", run_count);
     switch (cart_kind)
     {
     case KIND_4MB:
@@ -1625,6 +1629,7 @@ static void             draw(void)
 void                    jo_main(void)
 {
     jo_core_init(JO_COLOR_Black);
+    mon_clear();        /* 1.7: count this program only, not the power-up loading and the SAROO menu */
     start_run();
     jo_core_add_callback(step);
     jo_core_add_callback(draw);

@@ -15,6 +15,8 @@ module tsdram(
 	sat_hit,
 	stm_ok,
 	cmd_ack,
+	ref_busy,
+	ref_why,
 	cmd_mask,
 	cmd_addr,
 	cmd_din,
@@ -51,6 +53,8 @@ module tsdram(
 	input sat_hit;		// [ABUS_EXP] Saturn read served from the line cache (1-clock pulse)
 	output stm_ok;		// [ABUS_EXP] Change 5: memhub may start an STM32 access now
 	output cmd_ack;
+	output ref_busy;		// [SDRAM_OWN] phase 3 step 1: a refresh is in progress
+	output [2:0] ref_why;	// [SDRAM_OWN] why it started: 1 ext, 2 after_sat, 3 hit, 4 quiet, 5 force
 	input [ 1:0] cmd_mask;
 	input [31:0] cmd_addr;
 	input [15:0] cmd_din;
@@ -274,10 +278,27 @@ module tsdram(
 		end
 	end
 
+	// [SDRAM_OWN] Phase 3 step 1: no refresh in the after_sat slot. On hardware
+	// (RAMCART-Stress 1.6 histogram, 2026-12-01) about 0.23% of Saturn reads took
+	// 11-15 clocks instead of 7-9 with the STM32 idle: a refresh started when a
+	// read miss finished in the SDRAM (~10 clocks after the read was seen) keeps
+	// the SDRAM busy until ~20, and the real console's next read arrives earlier
+	// than that. REF_AFTER_SAT=1 restores change 7's behaviour.
+	parameter REF_AFTER_SAT = 0;
+
 	wire in_hit      = (hit_win!=0);	// Saturn cycle being served from cache: SDRAM free until it ends
 	wire ref_force   = (ref_debt>=REF_DEBT_MAX);
 	wire quiet       = (sat_quiet>=QUIET_CLKS);
-	wire ref_ok      = ext_req || (ref_debt!=0 && (after_sat || in_hit || quiet || ref_force));
+	wire after_ok    = after_sat && (REF_AFTER_SAT!=0);
+	wire ref_ok      = ext_req || (ref_debt!=0 && (after_ok || in_hit || quiet || ref_force));
+
+	// which slot a refresh was started in (for the timing monitor)
+	wire [2:0] why_now = ext_req  ? 3'd1 :
+	                     after_ok ? 3'd2 :
+	                     in_hit   ? 3'd3 :
+	                     quiet    ? 3'd4 : 3'd5;
+	reg  [2:0] ref_why;
+	reg        ref_busy;
 	wire sat_waiting = (cmd_req!=2'b00) && cmd_prio;
 	wire do_refresh  = ref_ok && !(sat_waiting && !ref_force);
 
@@ -336,6 +357,10 @@ module tsdram(
 	end
 
 	wire sat_mode = fast_bus && (sat_quiet < SAT_IDLE_CLKS);
+	// [SDRAM_OWN] the STM32 keeps the after_sat slot: without it, under STM32 load
+	// it waits the full STM_MAX_WAIT more often and is then let through at any
+	// moment (worse in simulation). With the phase 2 firmware the STM32 hardly
+	// touches the SDRAM after power-up anyway.
 	wire stm_slot = (stm_win!=0) || (after_sat && m_state==M_IDLE);
 	assign stm_ok = !sat_mode || (stm_slot && ref_debt==0 && !ext_req);
 
@@ -352,6 +377,8 @@ module tsdram(
 			m_cke <= 0;
 			cur_sat <= 0;
 			after_sat <= 0;
+			ref_busy <= 0;
+			ref_why <= 0;
 		end else begin
 			case(m_state)
 			M_POR: begin
@@ -378,8 +405,11 @@ module tsdram(
 				m_dqm <= 2'b11;
 				m_oe <= 0;
 				after_sat <= 0;
+				ref_busy <= 0;			// [SDRAM_OWN] back in idle: refresh over
 				if(do_refresh) begin	// [ABUS_EXP] was: if(ref_req)
 					ref_ack <= 1'b1;
+					ref_why <= why_now;	// [SDRAM_OWN]
+					ref_busy <= 1;
 					cur_sat <= 0;
 					m_state <= M_REFERSH;
 				end else if(cmd_req==2'b10) begin

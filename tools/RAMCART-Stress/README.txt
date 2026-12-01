@@ -134,3 +134,7 @@ MINMRG = smallest margin. Counters clear on START. 'MON N/A' = the FPGA has no m
 
 1.6 (2026-12-01): Y switches the test list to the monitor's latency histogram (L<=7, 8..13, >=14 FPGA clocks;
 L = clocks from the read being seen to its data being ready), plus LATE, ABORT and STM32 SDRAM operations since START.
+
+1.7 (2026-12-01): the monitor page also shows IN REF: reads that started during an SDRAM refresh, by the slot the
+refresh was started in (E Saturn refresh cycle, A after a Saturn read, H cache hit, Q quiet bus, F forced; needs the
+phase 3 step 1 FPGA, an older monitor FPGA shows 0). The counters are cleared when the program starts.

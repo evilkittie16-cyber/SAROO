@@ -8,7 +8,8 @@ module memhub(
 	cs_a, rd_a, wr_a, mask_a, nwait_a, addr_a, wdata_a, rdata_a,
 	cs_b, rd_b, wr_b, mask_b, nwait_b, addr_b, wdata_b, rdata_b,
 	sd_cke, sd_cs, sd_ras, sd_cas, sd_we, sd_addr, sd_ba, sd_dqm, sd_data,
-	ext_refresh, reg_sdram
+	ext_refresh, reg_sdram,
+	ref_busy, ref_why
 );
 
 ///////////////////////////////////////////////////////
@@ -51,6 +52,8 @@ module memhub(
 	inout [15:0] sd_data;
 	input ext_refresh;
 	input [11:0] reg_sdram;
+	output ref_busy;		// [SDRAM_OWN] from tsdram, for the timing monitor
+	output [2:0] ref_why;
 
 	// [SIM] declarations moved up for ModelSim (order only)
 	wire[25:3] cache_addr_a;
@@ -235,7 +238,7 @@ module memhub(
 
 	tsdram _tsd(
 		reset, clk, reg_sdram,
-		ext_refresh, cmd_req, ~act_ab, cs_a, hit_a, stm_ok, cmd_ack, cmd_mask, cmd_addr, cmd_din, cmd_dout, data_valid,	// [ABUS_EXP] ~act_ab = cmd_prio (Saturn), cs_a = Saturn CS0, hit_a = Saturn cache hit
+		ext_refresh, cmd_req, ~act_ab, cs_a, hit_a, stm_ok, cmd_ack, ref_busy, ref_why, cmd_mask, cmd_addr, cmd_din, cmd_dout, data_valid,	// [ABUS_EXP] ~act_ab = cmd_prio (Saturn), cs_a = Saturn CS0, hit_a = Saturn cache hit
 		sd_cke, sd_cs, sd_ras, sd_cas, sd_we, sd_addr, sd_ba, sd_dqm, sd_data, sd_dout, sd_oe
 	);
 

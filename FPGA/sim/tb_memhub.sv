@@ -101,7 +101,9 @@ module tb;
 	abusmon u_mon(
 		.reset(reset), .clk(clk),
 		.cs0(ss_ram_cs), .rd_start(ss_rd_start), .nwait(ss_ram_wait),
-		.st_op((st_rd || st_wr)), .clear(1'b0), .load(1'b0), .sel(5'd0), .value(mon_value)
+		.st_op((st_rd || st_wr)),
+		.ref_busy(u_hub.ref_busy), .ref_why(u_hub.ref_why),
+		.clear(1'b0), .load(1'b0), .sel(5'd0), .value(mon_value)
 	);
 	// latency the monitor measured for the read in progress, and per-L statistics
 	int mon_l = -1;
@@ -343,8 +345,9 @@ module tb;
 			NAME, NW, EWT, B_LOAD, n_rd, n_wr, n_err, n_late, (lat_n ? lat_sum / lat_n : 0.0), lat_max, budget,
 			u_sdram.errors, contention, u_sdram.refs, u_sdram.max_ref_gap / 1000.0, u_sdram.reads, u_sdram.writes);
 `ifdef HAS_ABUSMON
-		$display("MON %s | reads %0d aborts %0d maxL %0d minMargin %0d near %0d stm32 %0d", NAME,
-			u_mon.n_reads, u_mon.n_abort, u_mon.max_lat, u_mon.min_margin, u_mon.n_near, u_mon.n_st);
+		$display("MON %s | reads %0d aborts %0d maxL %0d minMargin %0d near %0d stm32 %0d | reads during refresh: ext %0d after %0d hit %0d quiet %0d force %0d", NAME,
+			u_mon.n_reads, u_mon.n_abort, u_mon.max_lat, u_mon.min_margin, u_mon.n_near, u_mon.n_st,
+			u_mon.coll[1], u_mon.coll[2], u_mon.coll[3], u_mon.coll[4], u_mon.coll[5]);
 		for (int i = 0; i < 32; i++) if (l_cnt[i])
 			$display("LCAL %s | L=%0d reads %0d errors %0d bus-ok %.1f..%.1f ns", NAME, i, l_cnt[i], l_err[i],
 				l_ns_min[i], l_ns_max[i]);
