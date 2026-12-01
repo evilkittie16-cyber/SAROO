@@ -508,12 +508,18 @@ _open_mems:
 }
 
 
+/* [SDRAM_OWN] step 2: 1 once load_savefile has picked the game's save;
+   send_savefile() sends it through the FIFO later, never from load_disc
+   (which also runs on a disc change, in the middle of CD transfers) */
+static int ss_loaded;
+
 int load_savefile(char *gameid)
 {
 	u32 rv;
 	int retv, i;
 	u8 *fbuf = (u8*)0x24002000;
 
+	ss_loaded = 0;
 	if(ss_index==0)
 		return -1;
 
@@ -528,7 +534,7 @@ int load_savefile(char *gameid)
 			// found it
 			printk("Found savefile at %08x\n", i*0x10000);
 			f_lseek(&ss_fp, i*0x10000);
-			blk_put_file(SAT_SAVINFO, &ss_fp, 0x10000);	// [SDRAM_OWN] to the Saturn through the CD FIFO
+			ss_loaded = 1;	// [SDRAM_OWN] sent by send_savefile()
 			return 0;
 		}
 	}
@@ -545,13 +551,24 @@ int load_savefile(char *gameid)
 	memset(fbuf, 0, 0x10000);			// [SDRAM_OWN] zeros from STM32 RAM
 	f_lseek(&ss_fp, i*0x10000);
 	f_write(&ss_fp, fbuf, 0x10000, &rv);
-	blk_put(SAT_SAVINFO, fbuf, 0x10000);		// [SDRAM_OWN] the empty save to the Saturn
 
 	fs_lock();
 	f_sync(&ss_fp);
 	fs_unlock();
 
+	ss_loaded = 1;	// [SDRAM_OWN] sent by send_savefile()
 	return 0;
+}
+
+
+// [SDRAM_OWN] step 2: the save load_savefile picked, as a FIFO block (the
+// caller has done blk_begin)
+int send_savefile(void)
+{
+	if(!ss_loaded || ss_index==0)
+		return -1;
+	f_lseek(&ss_fp, ss_index*0x10000);
+	return blk_put_file(SAT_SAVINFO, &ss_fp, 0x10000);
 }
 
 

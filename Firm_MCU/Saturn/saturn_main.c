@@ -651,14 +651,14 @@ void ss_cmd_handle(void)
 		// 装载镜像
 		{
 		int index = SS_ARG;
-		// [SDRAM_OWN] load_disc sends the game's save (load_savefile) through
-		// the FIFO, so turn it round first; not for 0xffff (stop only: the
-		// console's own CD block is on)
-		if(index!=0xffff)
-			blk_begin();
 		retv = load_disc(index);
-		// the per-game patch words (settings +0x100) go through the FIFO too
+		// [SDRAM_OWN] the game's save (picked by load_disc) and the per-game
+		// patch words (settings +0x100) go through the FIFO; not for 0xffff
+		// (stop only: the console's own CD block is on)
 		if(index!=0xffff){
+			blk_begin();
+			if(retv==0)
+				send_savefile();
 			blk_send_sysinfo();
 			blk_end(retv, 0);
 		}

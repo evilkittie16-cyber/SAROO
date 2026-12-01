@@ -308,6 +308,8 @@ int blk_load_save(void)
 	}
 	REQ_BUF[(n<0x3f)? n : 0x3f] = 0;
 	int retv = load_savefile((char*)REQ_BUF);
+	if(retv==0)
+		send_savefile();
 	blk_end(retv, 0);
 	return retv;
 }

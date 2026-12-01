@@ -439,6 +439,7 @@ extern int blk_mode;
 int  flush_savefile(void);
 int  flush_smems(int flag);
 int  load_smems(int id);
+int  send_savefile(void);	// saturn_utils.c
 int  save_write_block(int cmd, u32 kind, u32 off, u32 flag, u32 last, u8 *data, int len);	// saturn_utils.c
 
 
