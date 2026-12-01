@@ -1048,9 +1048,25 @@ static void             publish(const unsigned int done)
     cart_res[19] = code_calls;
 }
 
+/* 1.5: FPGA A-Bus timing monitor (saturn-owned-sdram phase 1, abusmon.v). Write {clear bit 15, sel bits 4:0}
+ * to 0x25807020 to take a snapshot of counter sel, then read it as a longword at the same address.
+ * sel 0 = CS0 reads, 1 = largest latency L (clocks), 2 = smallest margin (clocks), 5 = reads with margin <= 2
+ * (late in simulation). An FPGA without the monitor reads 0 everywhere. */
+#define MON_REG                 ((volatile unsigned short *)0x25807020)
+static unsigned int     mon_read(int sel)
+{
+    *MON_REG = (unsigned short)sel;
+    return *(volatile unsigned int *)MON_REG;
+}
+static void             mon_clear(void)
+{
+    *MON_REG = 0x8000;
+}
+
 /* START: forget every earlier run */
 static void             reset_all_runs(void)
 {
+    mon_clear();
     run_count = 0;
     pass_count = 0;
     all_errors = 0;
@@ -1335,7 +1351,7 @@ static void             draw(void)
     unsigned int        percent;
 
     jo_set_printf_color_index(JO_COLOR_INDEX_White);
-    jo_printf(1, 1, "RAM CART STRESS 1.4        RUN %u", run_count);
+    jo_printf(1, 1, "RAM CART STRESS 1.5        RUN %u", run_count);
     switch (cart_kind)
     {
     case KIND_4MB:
@@ -1495,6 +1511,19 @@ static void             draw(void)
             jo_printf(1, 27, "DMA %s STUCK CHCR %08X", dma_timeout == 1 ? "WR" : "RD", dma_chcr);
         else if (cls_stored)
             jo_printf(1, 27, "1ST STORED BAD %08X = %08X", first_stored_addr, first_stored_val);
+    }
+    /* 1.5: FPGA timing monitor since START (line 27 unless it shows a DMA or stored-bad detail) */
+    if (!total_errors || (!dma_timeout && !cls_stored))
+    {
+        unsigned int mreads = mon_read(0);
+        if (mreads == 0)
+            jo_printf_with_color(1, 27, JO_COLOR_INDEX_White, "MON N/A (FPGA HAS NO TIMING MONITOR)   ");
+        else
+        {
+            unsigned int mlate = mon_read(5);
+            jo_printf_with_color(1, 27, mlate ? JO_COLOR_INDEX_Red : JO_COLOR_INDEX_Green,
+                                 "MON LATE %-6u MAXL %-2u MINMRG %-3u   ", mlate, mon_read(1), mon_read(2));
+        }
     }
     else
     {

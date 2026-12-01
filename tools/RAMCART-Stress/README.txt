@@ -127,3 +127,7 @@ Safety on a SAROO
   anything in the SAROO's SDRAM, its emulated backup RAM included.
   Back up SS_SAVE.BIN and SS_MEMS.BIN from the SD card first.
   The test destroys the cart RAM contents (that's fine on a SAROO).
+
+1.5 (2026-12-01): line 27 shows the FPGA timing monitor (saturn-owned-sdram phase 1): MON LATE = CS0 reads
+that came within 2 clocks of the end of the bus cycle (late in simulation), MAXL = slowest read in FPGA clocks,
+MINMRG = smallest margin. Counters clear on START. 'MON N/A' = the FPGA has no monitor (any older image).
