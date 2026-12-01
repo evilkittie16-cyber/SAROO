@@ -41,6 +41,7 @@ module tb;
 
 	// ---------------- Saturn A-Bus (CS0) ----------------
 	logic        SS_CS0n = 1, SS_RDn = 1, SS_WR0n = 1, SS_WR1n = 1;
+	logic        SS_FC1 = 1;		// Saturn A-Bus refresh cycle (low), see scu_refresh
 	logic [23:0] SS_ADDR = 0;
 	logic [15:0] scu_drv = 0;
 	logic        scu_drv_en = 0;
@@ -88,6 +89,9 @@ module tb;
 		.sd_cke(sd_cke), .sd_cs(sd_cs), .sd_ras(sd_ras), .sd_cas(sd_cas), .sd_we(sd_we),
 		.sd_addr(sd_addr), .sd_ba(sd_ba), .sd_dqm(sd_dqm), .sd_data(sd_data),
 		.ext_refresh(ext_refresh), .reg_sdram(reg_sdram)
+`ifdef HAS_ABUSMON
+		, .fc1(SS_FC1)		// step 1d design (the original memhub has no fc1 port)
+`endif
 	);
 
 	sdram_model u_sdram(
@@ -104,7 +108,7 @@ module tb;
 	// Saturn refresh cycle: the SCU runs it as a bus cycle of its own (FC1 low,
 	// no chip select) about every 15us, between accesses (see scu_refresh).
 	// The pulse comes from the same edge detector as SSMaster.v (ssfc1_s*).
-	logic SS_FC1 = 1, f0 = 1, f1 = 1, f2 = 1;
+	logic f0 = 1, f1 = 1, f2 = 1;
 	always @(posedge clk) begin f0 <= SS_FC1; f1 <= f0; f2 <= f1; end
 	always @* ext_refresh = (f2 == 1 && f1 == 0);
 	realtime last_ext = -1e9;
@@ -254,10 +258,12 @@ module tb;
 	endtask
 
 	// SCU refresh cycle: AREF = 0x13 -> refresh enabled, 3 wait clocks
+	// Calibrated to hardware (RAMCART-Stress 1.8 with the step 1c-lite FPGA, 2026-12-01):
+	// FC1 low for 260-700ns per cycle, ~13us apart on average (0.3-27us).
 	task automatic scu_refresh();
 		@(posedge sclk); #2;
 		SS_FC1 = 0;
-		repeat (4) @(posedge sclk);
+		repeat ($urandom_range(20, 7)) @(posedge sclk);	// 7-20 SCU clocks = 246-700ns (7: below the 260ns measured, pessimistic)
 		#2; SS_FC1 = 1;
 		@(posedge sclk);
 	endtask
@@ -311,7 +317,7 @@ module tb;
 		w = 16'($urandom);
 		next_ref = $realtime + 15000.0;
 		while ($realtime < 1000.0 * SIM_US + 210000.0) begin
-			if ($realtime >= next_ref) begin scu_refresh(); next_ref += 15000.0; end
+			if ($realtime >= next_ref) begin scu_refresh(); next_ref += $urandom_range(26000, 1000); end
 			if (TRAFFIC == 1) begin
 				// Like RAMCART-Stress test 5: 32-bit write A, read B, read A (each longword = 2 bus cycles,
 				// high halfword first), no idle clocks

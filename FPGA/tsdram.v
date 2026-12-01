@@ -33,7 +33,8 @@ module tsdram(
 	sd_dqm,
 	sd_din,
 	sd_dout,
-	sd_oe
+	sd_oe,
+	sat_fc1
 );
 
 // cmd_req:
@@ -72,6 +73,7 @@ module tsdram(
 	input [15:0] sd_din;
 	output[15:0] sd_dout;
 	output sd_oe;
+	input sat_fc1;		// [SDRAM_OWN] step 1d: Saturn FC1 pin (low = A-Bus refresh cycle), asynchronous
 
 ///////////////////////////////////////////////////////
 // Module Parameters                                 //
@@ -301,14 +303,56 @@ module tsdram(
 	// than that. REF_AFTER_SAT=1 restores change 7's behaviour.
 	parameter REF_AFTER_SAT = 0;
 
+	// [SDRAM_OWN] Phase 3 step 1d: refresh inside the Saturn's own A-Bus refresh
+	// cycles (FC1 low; no cart access can happen during one). Measured on
+	// hardware (RAMCART-Stress 1.8, 2026-12-01): one about every 13us (longest
+	// gap 27us), each 260-700ns long. A refresh takes ~10 clocks, so one may
+	// start while FC1 has been low for at most E_START_MAX clocks (counted after
+	// the 2-flop synchroniser): two fit in the shortest cycle (done by ~230ns).
+	// These refreshes happen even when none is owed, which keeps the debt near 0.
+	// Quiet-bus and forced refreshes remain only as a fallback for software that
+	// switches the Saturn's refresh cycles off (no FC1 cycle for FC1_ABSENT).
+	// 13: the first refresh ends at age ~11-12, so the second can start (one per
+	// cycle supplies only ~1 per 13us; two give ~1 per 6.5us, more than the
+	// 7.49us the timer asks for, so the debt stays at 0 even when the Saturn is
+	// idle). Simulated down to a 246ns FC1 cycle (hardware minimum: 260ns).
+	localparam E_START_MAX = 6'd13;
+	localparam FC1_ABSENT  = 13'd6400;	// 64us
+	reg [1:0]  fc1_sync;
+	reg [5:0]  fc1_age;		// clocks since FC1 went low (synchronised)
+	reg [12:0] fc1_since;	// clocks since the last FC1 cycle started
+	always @(posedge clk)
+		fc1_sync <= {fc1_sync[0], sat_fc1};
+	wire fc1_low = !fc1_sync[1];
+	always @(negedge reset or posedge clk)
+	begin
+		if(reset==0) begin
+			fc1_age <= 6'h3f;
+			fc1_since <= 13'h1fff;
+		end else begin
+			if(!fc1_low)
+				fc1_age <= 0;
+			else if(fc1_age!=6'h3f)
+				fc1_age <= fc1_age+1'b1;
+			if(fc1_low && fc1_age==0)
+				fc1_since <= 0;
+			else if(fc1_since!=13'h1fff)
+				fc1_since <= fc1_since+1'b1;
+		end
+	end
+	// fc1_age is 0 while FC1 is high and counts once it is low: the clock FC1
+	// is first seen low has fc1_age==0 too, so this is age 0..E_START_MAX
+	wire e_slot      = fc1_low && (fc1_age <= E_START_MAX);
+	wire fc1_absent  = (fc1_since >= FC1_ABSENT);
+
 	wire in_hit      = (hit_win!=0);	// Saturn cycle being served from cache: SDRAM free until it ends
 	wire ref_force   = (ref_debt>=REF_DEBT_MAX);
-	wire quiet       = (sat_quiet>=QUIET_CLKS);
+	wire quiet       = (sat_quiet>=QUIET_CLKS) && fc1_absent;	// step 1d: fallback only
 	wire after_ok    = after_sat && (REF_AFTER_SAT!=0);
-	wire ref_ok      = ext_req || (ref_debt!=0 && (after_ok || in_hit || quiet || ref_force));
+	wire ref_ok      = e_slot || (ref_debt!=0 && (after_ok || in_hit || quiet || ref_force));
 
 	// which slot a refresh was started in (for the timing monitor)
-	wire [2:0] why_now = ext_req  ? 3'd1 :
+	wire [2:0] why_now = e_slot   ? 3'd1 :
 	                     after_ok ? 3'd2 :
 	                     in_hit   ? 3'd3 :
 	                     quiet    ? 3'd4 : 3'd5;
