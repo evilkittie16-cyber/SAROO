@@ -228,6 +228,7 @@ set_global_assignment -name VERILOG_FILE tsdram.v
 set_global_assignment -name VERILOG_FILE memhub.v
 set_global_assignment -name VERILOG_FILE cachebus.v
 set_global_assignment -name VERILOG_FILE cdcfifo.v
+set_global_assignment -name VERILOG_FILE abusmon.v
 set_global_assignment -name SDC_FILE SSMaster.sdc
 set_global_assignment -name VERILOG_FILE SSMaster.v
 set_global_assignment -name SIGNALTAP_FILE fsmc.stp

@@ -16,9 +16,12 @@ try {
         $lib = "work_$d"
         if (-not (Test-Path $lib)) { & vlib $lib | Out-Null }
         $rtl = 'tsdram.v', 'cacheblk.v', 'cachebus.v', 'memhub.v' | ForEach-Object { Join-Path $src[$d] $_ }
+        $mon = Join-Path $src[$d] 'abusmon.v'
+        if (Test-Path $mon) { $rtl += $mon }		# Phase 1 timing monitor (observes only)
         $out = & vlog -work $lib -timescale 1ns/1ps @rtl 2>&1
         if ($LASTEXITCODE -ne 0) { $out; throw "vlog RTL failed ($d)" }
         $defs = @(); if ($d -eq 'new') { $defs = @('+define+HAS_REF_DEBT') }
+        if (Test-Path $mon) { $defs += '+define+HAS_ABUSMON' }
         $out = & vlog -work $lib -sv @defs "$sim\sdram_model.sv" "$sim\tb_memhub.sv" 2>&1
         if ($LASTEXITCODE -ne 0) { $out; throw "vlog TB failed ($d)" }
     }
@@ -26,7 +29,7 @@ try {
         $p = $c.Split(':'); $n, $nw, $ewt, $bl = $p[0..3]; $idle = if ($p.Count -gt 4) { $p[4] } else { '0' }
         foreach ($d in $Designs) {
             $log = & vsim -c -quiet -lib "work_$d" tb "-GNW=$nw" "-GEWT=$ewt" "-GB_LOAD=$bl" "-GSAT_IDLE_PCT=$idle" "-GSIM_US=$SimUs" "-GNAME=$d-$n" @Extra -do 'run -all; quit -f' 2>&1
-            $res = $log | Select-String 'RESULT|CAUSES|STM32 |ERROR|Fatal|Error:' | Select-Object -First 14
+            $res = $log | Select-String 'RESULT|CAUSES|STM32 |ERROR|Fatal|Error:|MON |LCAL ' | Select-Object -First 40
             if ($res) { $res | ForEach-Object { $_.Line -replace '^# ', '' } } else { $log | Select-Object -Last 15 }
         }
     }

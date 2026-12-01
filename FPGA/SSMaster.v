@@ -217,6 +217,7 @@ module SSMaster(
 ///////////////////////////////////////////////////////
 
 	reg[15:0] st_reg_ctrl;
+	wire[31:0] mon_value;	// [ABUS_EXP] timing monitor snapshot (abusmon, near the end)
 	reg[15:0] ss_resp1;
 	reg[15:0] ss_resp2;
 	reg[15:0] ss_resp3;
@@ -398,6 +399,9 @@ module SSMaster(
 						(fsmc_addr[7:0]==8'h28)? ss_hirq :
 						(fsmc_addr[7:0]==8'h2a)? ss_hirq_mask :
 
+						(fsmc_addr[7:0]==8'h30)? mon_value[31:16] :	// [ABUS_EXP] timing monitor
+						(fsmc_addr[7:0]==8'h32)? mon_value[15: 0] :
+
 						16'hffff;
 	end
 
@@ -511,6 +515,8 @@ module SSMaster(
 			(SS_ADDR[5:2]==4'b01_00 )? ss_reg_cmd :
 			(SS_ADDR[5:2]==4'b01_01 )? ss_reg_data :
 			(SS_ADDR[5:2]==4'b01_10 )? ss_fifo_data_out :
+			(SS_ADDR[5:1]==5'b10_000)? mon_value[31:16] :	// [ABUS_EXP] 0x25807020: timing monitor
+			(SS_ADDR[5:1]==5'b10_001)? mon_value[15: 0] :
 			16'h0000;
 	end
 
@@ -716,6 +722,24 @@ module SSMaster(
 	assign SD_CLK = sdclk;
 	assign PSRAM_CS = 1'b1;
 	
+	// [ABUS_EXP] Phase 1: A-Bus read timing monitor (observes only).
+	// Select a counter and take a snapshot by writing {clear(bit 15), sel(bits 4:0)}:
+	// Saturn 0x25807020, STM32 FSMC register 0x30. Read the snapshot as two halves:
+	// Saturn 0x25807020 (high) / 0x25807022 (low), STM32 0x30 / 0x32. See abusmon.v.
+	wire mon_ss_wr = (ss_wr_start==1 && ss_reg_cs==1 && SS_ADDR[5:2]==4'b10_00);
+	wire mon_st_wr = (st_wr_start==1 && fsmc_addr[24]==0 && fsmc_addr[7:0]==8'h30);
+	wire[15:0] mon_cmd = mon_ss_wr ? SS_DATA : ST_AD;
+
+	abusmon _mon(
+		.reset(NRESET), .clk(mclk),
+		.cs0(ss_ram_cs), .rd_start(ss_rd_start), .nwait(ss_ram_wait),
+		.st_op((st_rd_start==1 || st_wr_start==1) && fsmc_addr[24]==1),
+		.clear((mon_ss_wr || mon_st_wr) && mon_cmd[15]),
+		.load(mon_ss_wr || mon_st_wr),
+		.sel(mon_cmd[4:0]),
+		.value(mon_value)
+	);
+
 	assign SS_WAIT = ss_ram_wait;
 	assign ST_WAIT = st_ram_wait & ~ale_set & ~ale_ack;
 

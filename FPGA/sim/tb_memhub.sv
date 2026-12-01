@@ -95,6 +95,22 @@ module tb;
 		.a(sd_addr), .ba(sd_ba), .dqm(sd_dqm), .dq(sd_data)
 	);
 
+`ifdef HAS_ABUSMON
+	// [ABUS_EXP] Phase 1: the timing monitor, wired as in SSMaster.v
+	wire [31:0] mon_value;
+	abusmon u_mon(
+		.reset(reset), .clk(clk),
+		.cs0(ss_ram_cs), .rd_start(ss_rd_start), .nwait(ss_ram_wait),
+		.st_op((st_rd || st_wr)), .clear(1'b0), .load(1'b0), .sel(5'd0), .value(mon_value)
+	);
+	// latency the monitor measured for the read in progress, and per-L statistics
+	int mon_l = -1;
+	int l_cnt [0:31], l_err [0:31];
+	real l_ns_min [0:31], l_ns_max [0:31];
+	initial for (int i = 0; i < 32; i++) begin l_cnt[i] = 0; l_err[i] = 0; l_ns_min[i] = 1e9; l_ns_max[i] = 0; end
+	always @(posedge clk) if (u_mon.done) mon_l = u_mon.lat;
+`endif
+
 	// contention on the SDRAM data bus
 	int contention = 0;
 	always @(posedge clk) if (u_hub.sd_oe && u_sdram.dq_oe) contention++;
@@ -125,7 +141,7 @@ module tb;
 
 	// ---------------- statistics ----------------
 	int n_rd = 0, n_wr = 0, n_err = 0, n_late = 0, lat_n = 0;
-	real lat_max = 0, lat_sum = 0;
+	real lat_max = 0, lat_sum = 0, lat_max_last = 0;	// lat_max_last: latency of the latest read
 	logic        rd_active = 0, lat_done = 0;
 	logic [15:0] rd_expect;
 	realtime     rd_t0;
@@ -161,6 +177,7 @@ module tb;
 		l = $realtime - rd_t0;
 		lat_done = 1; lat_n++; lat_sum += l;
 		if (l > lat_max) lat_max = l;
+		lat_max_last = l;
 	end
 
 	// ---------------- SCU master ----------------
@@ -176,7 +193,11 @@ module tb;
 			if (WDATA_DELAY > 0.0) fork begin #(WDATA_DELAY); scu_drv = wd; end join_none
 			else scu_drv = wd;
 		end
-		else begin SS_RDn = 0; rd_expect = shadow[w]; rd_t0 = $realtime; lat_done = 0; saw_start = 0; busy_at_start = 0; st_busy_at_start = 0; rd_active = 1; end
+		else begin SS_RDn = 0; rd_expect = shadow[w]; rd_t0 = $realtime; lat_done = 0; saw_start = 0; busy_at_start = 0; st_busy_at_start = 0; rd_active = 1;
+`ifdef HAS_ABUSMON
+			mon_l = -1;
+`endif
+		end
 		// The SCU samples SAMPLE_ADV ns before the end of the cycle (stands in for the delays the model doesn't
 		// have: bus transceivers, board, SCU input setup, FPGA pin delays). Without external wait the end of the
 		// cycle is fixed, so the sample time is set from the start of the cycle (any SAMPLE_ADV works).
@@ -197,6 +218,18 @@ module tb;
 		end else begin
 			n_rd++; rd_active = 0;
 			if (!lat_done) n_late++;
+`ifdef HAS_ABUSMON
+			begin
+				int k;
+				real lns;
+				k = (mon_l < 0) ? 31 : mon_l;		// 31: the monitor saw no completion (abort)
+				lns = lat_done ? lat_max_last : 1e9;
+				l_cnt[k]++;
+				if (smp !== rd_expect) l_err[k]++;
+				if (lat_done && lns < l_ns_min[k]) l_ns_min[k] = lns;
+				if (lat_done && lns > l_ns_max[k]) l_ns_max[k] = lns;
+			end
+`endif
 			if (smp !== rd_expect) begin
 				n_err++;
 				if (smp === prev_smp) e_stale++;	// the value of the previous read: answered too late
@@ -309,6 +342,13 @@ module tb;
 		$display("RESULT %s NW=%0d EWT=%0d B_LOAD=%0d | reads %0d writes %0d | READ ERRORS %0d | late %0d | read latency avg %.1f max %.1f ns (SCU samples at %.1f) | SDRAM errors %0d contention %0d | refs %0d max gap %.2f us | sdram rd %0d wr %0d",
 			NAME, NW, EWT, B_LOAD, n_rd, n_wr, n_err, n_late, (lat_n ? lat_sum / lat_n : 0.0), lat_max, budget,
 			u_sdram.errors, contention, u_sdram.refs, u_sdram.max_ref_gap / 1000.0, u_sdram.reads, u_sdram.writes);
+`ifdef HAS_ABUSMON
+		$display("MON %s | reads %0d aborts %0d maxL %0d minMargin %0d near %0d stm32 %0d", NAME,
+			u_mon.n_reads, u_mon.n_abort, u_mon.max_lat, u_mon.min_margin, u_mon.n_near, u_mon.n_st);
+		for (int i = 0; i < 32; i++) if (l_cnt[i])
+			$display("LCAL %s | L=%0d reads %0d errors %0d bus-ok %.1f..%.1f ns", NAME, i, l_cnt[i], l_err[i],
+				l_ns_min[i], l_ns_max[i]);
+`endif
 		$finish;
 	end
 endmodule
