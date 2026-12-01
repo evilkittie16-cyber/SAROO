@@ -205,7 +205,13 @@ module tsdram(
 
 	localparam SAT_WR_EXTRA = 4'd2;	// [ABUS_EXP] Change 7, see M_IDLE
 	localparam REF_DEBT_MAX = 3'd4;
-	localparam QUIET_CLKS   = 10'd64;	// 640ns
+	// [SDRAM_OWN] Phase 3 step 1b: was 64 (640ns). On hardware (RAMCART-Stress 1.7,
+	// 2026-12-01) every read that met a refresh met one started in this slot
+	// (291,864 per run; cache-hit slot 0): the test's read loops have gaps just
+	// over 640ns, so the refresh landed on the next read. 1000 = 10us: quiet now
+	// means the Saturn has really stopped using the cart; while it uses it,
+	// refreshes go to the cache-hit slot (or are forced after 4 are owed).
+	parameter  QUIET_CLKS   = 10'd1000;
 
 	wire in_por   = (m_state==M_POR);
 	wire ref_tick = !in_por && (ref_count==1);
