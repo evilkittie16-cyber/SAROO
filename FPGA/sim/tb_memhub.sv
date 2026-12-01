@@ -95,23 +95,7 @@ module tb;
 		.a(sd_addr), .ba(sd_ba), .dqm(sd_dqm), .dq(sd_data)
 	);
 
-`ifdef HAS_ABUSMON
-	// [ABUS_EXP] Phase 1: the timing monitor, wired as in SSMaster.v
-	wire [31:0] mon_value;
-	abusmon u_mon(
-		.reset(reset), .clk(clk),
-		.cs0(ss_ram_cs), .rd_start(ss_rd_start), .nwait(ss_ram_wait),
-		.st_op((st_rd || st_wr)),
-		.ref_busy(u_hub.ref_busy), .ref_why(u_hub.ref_why),
-		.clear(1'b0), .load(1'b0), .sel(5'd0), .value(mon_value)
-	);
-	// latency the monitor measured for the read in progress, and per-L statistics
-	int mon_l = -1;
-	int l_cnt [0:31], l_err [0:31];
-	real l_ns_min [0:31], l_ns_max [0:31];
-	initial for (int i = 0; i < 32; i++) begin l_cnt[i] = 0; l_err[i] = 0; l_ns_min[i] = 1e9; l_ns_max[i] = 0; end
-	always @(posedge clk) if (u_mon.done) mon_l = u_mon.lat;
-`endif
+
 
 	// contention on the SDRAM data bus
 	int contention = 0;
@@ -125,6 +109,24 @@ module tb;
 	always @* ext_refresh = (f2 == 1 && f1 == 0);
 	realtime last_ext = -1e9;
 	always @(posedge clk) if (ext_refresh) last_ext = $realtime;
+
+	`ifdef HAS_ABUSMON
+	// [ABUS_EXP] Phase 1: the timing monitor, wired as in SSMaster.v
+	wire [31:0] mon_value;
+	abusmon u_mon(
+		.reset(reset), .clk(clk),
+		.cs0(ss_ram_cs), .rd_start(ss_rd_start), .nwait(ss_ram_wait),
+		.st_op((st_rd || st_wr)),
+		.ref_busy(u_hub.ref_busy), .ref_why(u_hub.ref_why), .fc1(SS_FC1),
+		.clear(1'b0), .load(1'b0), .sel(5'd0), .value(mon_value)
+	);
+	// latency the monitor measured for the read in progress, and per-L statistics
+	int mon_l = -1;
+	int l_cnt [0:31], l_err [0:31];
+	real l_ns_min [0:31], l_ns_max [0:31];
+	initial for (int i = 0; i < 32; i++) begin l_cnt[i] = 0; l_err[i] = 0; l_ns_min[i] = 1e9; l_ns_max[i] = 0; end
+	always @(posedge clk) if (u_mon.done) mon_l = u_mon.lat;
+`endif
 
 	// ---------------- address maps ----------------
 	// A (Saturn) test words w = 0..65535: bank 0, row {1, w[15:8], 0}, col w[7:0]
@@ -348,6 +350,9 @@ module tb;
 		$display("MON %s | reads %0d aborts %0d maxL %0d minMargin %0d near %0d stm32 %0d | reads during refresh: ext %0d after %0d hit %0d quiet %0d force %0d", NAME,
 			u_mon.n_reads, u_mon.n_abort, u_mon.max_lat, u_mon.min_margin, u_mon.n_near, u_mon.n_st,
 			u_mon.coll[1], u_mon.coll[2], u_mon.coll[3], u_mon.coll[4], u_mon.coll[5]);
+		$display("MONREF %s | Saturn refresh cycles %0d gap %0d..%0d clk len %0d..%0d clk | SDRAM refreshes by slot: ext %0d after %0d hit %0d quiet %0d force %0d", NAME,
+			u_mon.n_ext, u_mon.gap_min, u_mon.gap_max, u_mon.flen_min, u_mon.flen_max,
+			u_mon.rcnt[1], u_mon.rcnt[2], u_mon.rcnt[3], u_mon.rcnt[4], u_mon.rcnt[5]);
 		for (int i = 0; i < 32; i++) if (l_cnt[i])
 			$display("LCAL %s | L=%0d reads %0d errors %0d bus-ok %.1f..%.1f ns", NAME, i, l_cnt[i], l_err[i],
 				l_ns_min[i], l_ns_max[i]);

@@ -204,30 +204,39 @@ module tsdram(
 // - Otherwise a waiting Saturn request always goes first (Change 1).
 
 	localparam SAT_WR_EXTRA = 4'd2;	// [ABUS_EXP] Change 7, see M_IDLE
-	localparam REF_DEBT_MAX = 3'd4;
+	// [SDRAM_OWN] Phase 3 step 1c: the SDRAM needs 8192 refreshes per 64ms with
+	// every row refreshed within 64ms; the spacing is free (distributed or burst,
+	// K4S511632 family: "64ms refresh period (8K cycle)"). The timer now runs
+	// REF_FASTER clocks short of reg_sdram (0x30d-32 = 749 clocks = 7.49us:
+	// 8192 x 7.49us = 61.4ms), which leaves 2.6ms of slack, so up to
+	// REF_DEBT_MAX owed refreshes (32 x 7.49us = 240us) can wait for a safe slot
+	// and every row is still refreshed within 64ms.
+	localparam REF_FASTER   = 10'd32;
+	localparam REF_DEBT_MAX = 6'd32;
 	// [SDRAM_OWN] Phase 3 step 1b: was 64 (640ns). On hardware (RAMCART-Stress 1.7,
 	// 2026-12-01) every read that met a refresh met one started in this slot
 	// (291,864 per run; cache-hit slot 0): the test's read loops have gaps just
 	// over 640ns, so the refresh landed on the next read. 1000 = 10us: quiet now
 	// means the Saturn has really stopped using the cart; while it uses it,
 	// refreshes go to the cache-hit slot (or are forced after 4 are owed).
-	parameter  QUIET_CLKS   = 10'd1000;
+	// Step 1c: 20000 = 200us (owed refreshes may now wait up to 240us).
+	parameter  QUIET_CLKS   = 15'd20000;
 
 	wire in_por   = (m_state==M_POR);
 	wire ref_tick = !in_por && (ref_count==1);
 
-	reg[2:0] ref_debt;
+	reg[5:0] ref_debt;		// [SDRAM_OWN] 6 bits (was 3): up to REF_DEBT_MAX owed
 	reg      ext_req;
 	reg      cur_sat;		// the command being executed is the Saturn's
 	reg      after_sat;		// just back in M_IDLE after a Saturn command
-	reg[9:0] sat_quiet;
+	reg[14:0] sat_quiet;	// [SDRAM_OWN] 15 bits (was 10): QUIET_CLKS up to 327us
 
 	always @(negedge reset or posedge clk)
 	begin
 		if(reset==0) begin
 			ref_count <= tPOR_count[15:0];
 		end else if(ref_ack || (!in_por && ref_count<=1)) begin
-			ref_count <= {6'b0, reg_sdram[9:0]};
+			ref_count <= {6'b0, reg_sdram[9:0] - REF_FASTER};
 		end else if(ref_count) begin
 			ref_count <= ref_count-1'b1;
 		end
@@ -238,7 +247,7 @@ module tsdram(
 		if(reset==0) begin
 			ref_debt <= 0;
 		end else if(ref_tick && !(ref_ack && ref_debt!=0)) begin
-			if(ref_debt!=3'd7) ref_debt <= ref_debt+1'b1;
+			if(ref_debt!=6'd63) ref_debt <= ref_debt+1'b1;
 		end else if(!ref_tick && ref_ack && ref_debt!=0) begin
 			ref_debt <= ref_debt-1'b1;
 		end
@@ -279,7 +288,7 @@ module tsdram(
 
 			if(cs_sync[1])
 				sat_quiet <= 0;
-			else if(sat_quiet!=10'h3ff)
+			else if(sat_quiet!=15'h7fff)
 				sat_quiet <= sat_quiet+1'b1;
 		end
 	end

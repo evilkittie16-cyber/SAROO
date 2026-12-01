@@ -1058,9 +1058,41 @@ static unsigned int     mon_read(int sel)
     *MON_REG = (unsigned short)sel;
     return *(volatile unsigned int *)MON_REG;
 }
+static unsigned int     mon_clear_vbl;      /* 1.8: vblank count when the counters were cleared */
 static void             mon_clear(void)
 {
     *MON_REG = 0x8000;
+    mon_clear_vbl = jo_core_get_vblank_count();
+}
+
+/* 1.8: Y cycles through three pages: tests, latency histogram, refresh. */
+static void             draw_ref_page(void)
+{
+    unsigned int        n = mon_read(11);
+    unsigned int        frames = jo_core_get_vblank_count() - mon_clear_vbl;
+
+    jo_printf_with_color(1, 3, JO_COLOR_INDEX_Yellow, "SATURN REFRESH CYCLES (FC1)        ");
+    if (mon_read(0) == 0)
+    {
+        jo_printf_with_color(1, 4, JO_COLOR_INDEX_White, "N/A: FPGA HAS NO MONITOR      ");
+        return;
+    }
+    jo_printf_with_color(1, 4, JO_COLOR_INDEX_White, "COUNT %-10u                ", n);
+    /* average gap in us: 1 frame = 16683 us (NTSC), frames since the counters were cleared
+       (32-bit: exact up to 257,000 frames, about 70 minutes) */
+    if (n && frames < 257000)
+        jo_printf_with_color(1, 5, JO_COLOR_INDEX_White, "AVG GAP ABOUT %-6u US          ",
+                             (frames * 16683u) / n);
+    else
+        jo_printf_with_color(1, 5, JO_COLOR_INDEX_White, "AVG GAP -                       ");
+    jo_printf_with_color(1, 6, JO_COLOR_INDEX_White, "GAP MIN %-8u MAX %-8u CLK  ", mon_read(12), mon_read(13));
+    jo_printf_with_color(1, 7, JO_COLOR_INDEX_White, "LEN MIN %-4u MAX %-4u CLK (10NS) ", mon_read(14), mon_read(15));
+    jo_printf_with_color(1, 9, JO_COLOR_INDEX_Yellow, "SDRAM REFRESHES BY SLOT            ");
+    jo_printf_with_color(1, 10, JO_COLOR_INDEX_White, "E SATURN CYCLE %-10u          ", mon_read(24));
+    jo_printf_with_color(1, 11, JO_COLOR_INDEX_White, "H CACHE HIT    %-10u          ", mon_read(26));
+    jo_printf_with_color(1, 12, JO_COLOR_INDEX_White, "Q QUIET BUS    %-10u          ", mon_read(27));
+    jo_printf_with_color(1, 13, JO_COLOR_INDEX_White, "F FORCED       %-10u          ", mon_read(28));
+    jo_printf_with_color(1, 14, JO_COLOR_INDEX_White, "A AFTER READ   %-10u          ", mon_read(25));
 }
 
 /* 1.6: Y shows the monitor's latency histogram instead of the test list.
@@ -1200,7 +1232,7 @@ static void             step(void)
     if (jo_is_pad1_key_down(JO_KEY_Z))
         code_test_on = !code_test_on;
     if (jo_is_pad1_key_down(JO_KEY_Y))
-        mon_page = !mon_page;
+        mon_page = (mon_page + 1) % 3;      /* 1.8: tests, histogram, refresh */
     cd_kick();
     if (phase == PH_DONE || phase == PH_NOCART)
     {
@@ -1396,7 +1428,7 @@ static void             draw(void)
     unsigned int        percent;
 
     jo_set_printf_color_index(JO_COLOR_INDEX_White);
-    jo_printf(1, 1, "RAM CART STRESS 1.7        RUN %u", run_count);
+    jo_printf(1, 1, "RAM CART STRESS 1.8        RUN %u", run_count);
     switch (cart_kind)
     {
     case KIND_4MB:
@@ -1438,8 +1470,10 @@ static void             draw(void)
             drawn_page = mon_page;
         }
     }
-    if (mon_page)
+    if (mon_page == 1)
         draw_mon_page();
+    else if (mon_page == 2)
+        draw_ref_page();
     else
     for (i = 0; i < T_COUNT; i++)
     {
@@ -1619,7 +1653,7 @@ static void             draw(void)
     else if (selftest_done == 2)
         jo_printf_with_color(21, 22, JO_COLOR_INDEX_Red, "CODE SELFTEST BAD");
     jo_printf(1, 23, "RUNS PASSED %u OF %u   ", pass_count, phase == PH_DONE ? run_count : run_count - 1);
-    jo_printf(27, 23, mon_page ? "Y: TESTS" : "Y: HIST ");
+    jo_printf(27, 23, mon_page == 0 ? "Y: HIST " : mon_page == 1 ? "Y: REFR " : "Y: TESTS");
     jo_printf(1, 25, "START: RESTART  A: LOOP %s  C: CD", auto_loop ? "ON " : "OFF");
     jo_printf(1, 26, "B: SETUP NEXT RUN %s",
               init_mode == INIT_TB47 ? "SEGA TB47" : init_mode == INIT_AUTO ? "AUTO     " : "NONE     ");

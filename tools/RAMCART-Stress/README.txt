@@ -138,3 +138,6 @@ L = clocks from the read being seen to its data being ready), plus LATE, ABORT a
 1.7 (2026-12-01): the monitor page also shows IN REF: reads that started during an SDRAM refresh, by the slot the
 refresh was started in (E Saturn refresh cycle, A after a Saturn read, H cache hit, Q quiet bus, F forced; needs the
 phase 3 step 1 FPGA, an older monitor FPGA shows 0). The counters are cleared when the program starts.
+
+1.8 (2026-12-01): Y cycles tests -> histogram -> refresh page: Saturn A-Bus refresh cycles (count, average gap,
+shortest/longest gap and length in 10 ns FPGA clocks) and SDRAM refreshes by slot (needs the phase 3 step 1c FPGA).

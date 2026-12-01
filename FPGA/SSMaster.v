@@ -738,7 +738,7 @@ module SSMaster(
 		.reset(NRESET), .clk(mclk),
 		.cs0(ss_ram_cs), .rd_start(ss_rd_start), .nwait(ss_ram_wait),
 		.st_op((st_rd_start==1 || st_wr_start==1) && fsmc_addr[24]==1),
-		.ref_busy(ref_busy), .ref_why(ref_why),
+		.ref_busy(ref_busy), .ref_why(ref_why), .fc1(SS_FC1),
 		.clear((mon_ss_wr || mon_st_wr) && mon_cmd[15]),
 		.load(mon_ss_wr || mon_st_wr),
 		.sel(mon_cmd[4:0]),

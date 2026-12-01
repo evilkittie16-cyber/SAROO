@@ -26,6 +26,13 @@
 //          slot that refresh was started in: 6 Saturn refresh cycle (FC1),
 //          7 after a Saturn read (after_sat), 8 cache hit, 9 quiet bus,
 //          10 forced ([SDRAM_OWN] phase 3 step 1)
+//   11  Saturn A-Bus refresh cycles seen (FC1 low)      [step 1c]
+//   12  shortest gap between two of them, clocks (0xFFFFFF = none yet)
+//   13  longest gap, clocks (saturates at 0xFFFFFF)
+//   14  shortest refresh cycle (FC1 low time), clocks
+//   15  longest refresh cycle, clocks
+//   24..28  SDRAM refreshes issued, by slot: 24 Saturn refresh cycle, 25 after
+//           a Saturn read, 26 cache hit, 27 quiet bus, 28 forced
 //   16..23  histogram of L around the Sega-timing deadline:
 //           16: L <= 7, 17..22: L = 8..13, 23: L >= 14
 //
@@ -43,6 +50,7 @@ module abusmon(
 	input st_op,			// pulse: STM32 SDRAM access started
 	input ref_busy,			// tsdram: a refresh is in progress
 	input [2:0] ref_why,		// tsdram: its slot (1..5)
+	input fc1,			// Saturn FC1 pin (low = A-Bus refresh cycle), asynchronous
 	input clear,			// pulse: clear every counter
 	input load,			// pulse: take a snapshot of counter sel
 	input [4:0] sel,
@@ -69,6 +77,16 @@ module abusmon(
 	reg [31:0] coll [1:5];
 	reg [5:1]  c_en;		// one-hot, registered: each counter only adds 1 (timing)
 	reg [7:0]  h_en;
+
+	// [step 1c] Saturn refresh cycles and SDRAM refreshes by slot
+	reg        fc1_s0, fc1_s1, fc1_s2;
+	reg [31:0] n_ext;
+	reg [23:0] gap, gap_min, gap_max;
+	reg [7:0]  flen, flen_min, flen_max;
+	reg        seen_ext;
+	reg [31:0] rcnt [1:5];
+	reg [5:1]  r_en;
+	reg        busy_d;
 
 	wire done = busy && lat != 0 && nwait;
 	// bin decided one clock before the counter is incremented (timing)
@@ -128,6 +146,58 @@ module abusmon(
 		end
 	end
 
+	// [step 1c] FC1 through two flops (as ssfc1_s* in SSMaster.v)
+	always @(posedge clk) begin
+		fc1_s0 <= fc1;
+		fc1_s1 <= fc1_s0;
+		fc1_s2 <= fc1_s1;
+	end
+	wire fc1_fall = fc1_s2 && !fc1_s1;	// a refresh cycle starts
+	wire fc1_rise = !fc1_s2 && fc1_s1;	// and ends
+
+	always @(negedge reset or posedge clk)
+	begin
+		if (reset == 0) begin
+			n_ext <= 0; gap <= 0; gap_min <= 24'hffffff; gap_max <= 0;
+			flen <= 0; flen_min <= 8'hff; flen_max <= 0; seen_ext <= 0;
+			r_en <= 0; busy_d <= 0;
+			for (i = 1; i <= 5; i = i + 1) rcnt[i] <= 0;
+		end else if (clear) begin
+			n_ext <= 0; gap <= 0; gap_min <= 24'hffffff; gap_max <= 0;
+			flen <= 0; flen_min <= 8'hff; flen_max <= 0; seen_ext <= 0;
+			r_en <= 0; busy_d <= 0;
+			for (i = 1; i <= 5; i = i + 1) rcnt[i] <= 0;
+		end else begin
+			// gap between refresh-cycle starts
+			if (fc1_fall) begin
+				n_ext <= n_ext + 1'b1;
+				if (seen_ext) begin
+					if (gap < gap_min) gap_min <= gap;
+					if (gap > gap_max) gap_max <= gap;
+				end
+				seen_ext <= 1;
+				gap <= 0;
+			end else if (gap != 24'hffffff) begin
+				gap <= gap + 1'b1;
+			end
+			// length of each refresh cycle (FC1 low)
+			if (fc1_fall)
+				flen <= 0;
+			else if (!fc1_s1 && flen != 8'hff)
+				flen <= flen + 1'b1;
+			if (fc1_rise) begin
+				if (flen < flen_min) flen_min <= flen;
+				if (flen > flen_max) flen_max <= flen;
+			end
+			// SDRAM refreshes issued, by slot (ref_busy rising)
+			busy_d <= ref_busy;
+			for (i = 1; i <= 5; i = i + 1)
+				r_en[i] <= ref_busy && !busy_d && (ref_why == i);
+			for (i = 1; i <= 5; i = i + 1)
+				if (r_en[i]) rcnt[i] <= rcnt[i] + 1'b1;
+		end
+	end
+
 	always @(posedge clk)
 	begin
 		if (load) begin
@@ -143,6 +213,16 @@ module abusmon(
 			5'd8:    value <= coll[3];
 			5'd9:    value <= coll[4];
 			5'd10:   value <= coll[5];
+			5'd11:   value <= n_ext;
+			5'd12:   value <= {8'b0, gap_min};
+			5'd13:   value <= {8'b0, gap_max};
+			5'd14:   value <= {24'b0, flen_min};
+			5'd15:   value <= {24'b0, flen_max};
+			5'd24:   value <= rcnt[1];
+			5'd25:   value <= rcnt[2];
+			5'd26:   value <= rcnt[3];
+			5'd27:   value <= rcnt[4];
+			5'd28:   value <= rcnt[5];
 			default: value <= (sel[4:3] == 2'b10) ? hist[sel[2:0]] : 32'b0;
 			endcase
 		end

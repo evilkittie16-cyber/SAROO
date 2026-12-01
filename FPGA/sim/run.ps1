@@ -29,7 +29,7 @@ try {
         $p = $c.Split(':'); $n, $nw, $ewt, $bl = $p[0..3]; $idle = if ($p.Count -gt 4) { $p[4] } else { '0' }
         foreach ($d in $Designs) {
             $log = & vsim -c -quiet -lib "work_$d" tb "-GNW=$nw" "-GEWT=$ewt" "-GB_LOAD=$bl" "-GSAT_IDLE_PCT=$idle" "-GSIM_US=$SimUs" "-GNAME=$d-$n" @Extra -do 'run -all; quit -f' 2>&1
-            $res = $log | Select-String 'RESULT|CAUSES|STM32 |ERROR|Fatal|Error:|MON |LCAL ' | Select-Object -First 40
+            $res = $log | Select-String 'RESULT|CAUSES|STM32 |ERROR|Fatal|Error:|MON |MONREF|LCAL ' | Select-Object -First 40
             if ($res) { $res | ForEach-Object { $_.Line -replace '^# ', '' } } else { $log | Select-Object -Last 15 }
         }
     }
