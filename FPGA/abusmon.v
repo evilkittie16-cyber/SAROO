@@ -58,6 +58,12 @@ module abusmon(
 );
 
 	parameter NEAR_MARGIN = 8'd2;
+	// [step 1c-lite] parts that can be left out to keep the FPGA small: the
+	// full 1c image (3,343 LEs) broke the SAROO menu on hardware while 1b
+	// (2,750) worked, so the design size is a suspect (unconstrained pin timing)
+	parameter COLL_STATS = 1;	// reads during refresh, by slot (sel 6-10)
+	parameter SLOT_STATS = 1;	// SDRAM refreshes by slot (sel 24-28)
+	parameter FC1_STATS  = 1;	// Saturn refresh cycles (sel 11-15)
 
 	// CS0 through the same two-flop delay as ss_rd_start (sscs_s0/s1 in SSMaster.v)
 	reg cs0_s0, cs0_s1;
@@ -115,7 +121,7 @@ module abusmon(
 			for (i = 1; i <= 5; i = i + 1)
 				c_en[i] <= rd_start && cs0 && ref_busy && (ref_why == i);
 			for (i = 1; i <= 5; i = i + 1)
-				if (c_en[i]) coll[i] <= coll[i] + 1'b1;
+				if (c_en[i] && COLL_STATS) coll[i] <= coll[i] + 1'b1;
 			for (i = 0; i < 8; i = i + 1)
 				h_en[i] <= done && (bin == i);
 			for (i = 0; i < 8; i = i + 1)
@@ -169,7 +175,9 @@ module abusmon(
 			for (i = 1; i <= 5; i = i + 1) rcnt[i] <= 0;
 		end else begin
 			// gap between refresh-cycle starts
-			if (fc1_fall) begin
+			if (!FC1_STATS) begin
+				// left out: registers stay at their reset values
+			end else if (fc1_fall) begin
 				n_ext <= n_ext + 1'b1;
 				if (seen_ext) begin
 					if (gap < gap_min) gap_min <= gap;
@@ -194,7 +202,7 @@ module abusmon(
 			for (i = 1; i <= 5; i = i + 1)
 				r_en[i] <= ref_busy && !busy_d && (ref_why == i);
 			for (i = 1; i <= 5; i = i + 1)
-				if (r_en[i]) rcnt[i] <= rcnt[i] + 1'b1;
+				if (r_en[i] && SLOT_STATS) rcnt[i] <= rcnt[i] + 1'b1;
 		end
 	end
 

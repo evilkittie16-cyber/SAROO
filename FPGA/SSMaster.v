@@ -734,7 +734,8 @@ module SSMaster(
 	wire mon_st_wr = (st_wr_start==1 && fsmc_addr[24]==0 && fsmc_addr[7:0]==8'h30);
 	wire[15:0] mon_cmd = mon_ss_wr ? SS_DATA : ST_AD;
 
-	abusmon _mon(
+	// [step 1c-lite] collision and per-slot refresh counters left out (size)
+	abusmon #(.COLL_STATS(0), .SLOT_STATS(0), .FC1_STATS(1)) _mon(
 		.reset(NRESET), .clk(mclk),
 		.cs0(ss_ram_cs), .rd_start(ss_rd_start), .nwait(ss_ram_wait),
 		.st_op((st_rd_start==1 || st_wr_start==1) && fsmc_addr[24]==1),
