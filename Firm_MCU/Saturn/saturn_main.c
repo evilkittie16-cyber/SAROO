@@ -694,8 +694,8 @@ void ss_cmd_handle(void)
 		break;
 	case SSCMD_SSAVE:
 		// 保存当前SAVE
-		retv = flush_savefile();
-		SS_ARG = retv;
+		// [SDRAM_OWN] step 2: the Saturn sends the save through the CD FIFO
+		blk_save_write(SSCMD_SSAVE);
 		SS_CMD = 0;
 		break;
 	case SSCMD_LSAVE:
@@ -707,14 +707,14 @@ void ss_cmd_handle(void)
 		break;
 	case SSCMD_SMEMS:
 		// 保存当前SMEMS
-		retv = flush_smems(SS_ARG);
-		SS_ARG = retv;
+		// [SDRAM_OWN] step 2: the Saturn sends the blocks through the CD FIFO
+		blk_save_write(SSCMD_SMEMS);
 		SS_CMD = 0;
 		break;
 	case SSCMD_LMEMS:
 		// 加载指定SMEMS块
-		retv = load_smems(SS_ARG);
-		SS_ARG = retv;
+		// [SDRAM_OWN] step 2: the block goes to the Saturn through the CD FIFO
+		blk_load_mems(SS_ARG);
 		SS_CMD = 0;
 		break;
 	case SSCMD_STVLOAD:

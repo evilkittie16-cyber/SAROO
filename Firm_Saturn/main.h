@@ -330,6 +330,7 @@ int write_file(char *name, int offset, int size, void *buf);
 int blk_recv(int first_ms, u32 *aux);
 int blk_cmd(int cmd, int arg, int first_ms, u32 *aux);
 int blk_request(int cmd, void *payload, int len, u32 *aux);
+int blk_save(int cmd, int kind, int flag, u8 *data, int len);
 
 u32 BE32(void *ptr);
 u32 LE32(void *ptr);

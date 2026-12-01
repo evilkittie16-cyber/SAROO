@@ -243,6 +243,60 @@ int blk_file_write(void)
 	return -retv;
 }
 
+// [SDRAM_OWN] step 2: SSAVE / SMEMS. The Saturn sends the save data itself
+// (it used to stay in the cart's SDRAM for the STM32 to read). Payload =
+// kind, offset, flag, last (big-endian longs) + up to 32KB of data.
+// 1: save loads go through the FIFO; 0: the old way, into the cart's SDRAM
+// (load_smems in saturn_utils.c looks at it)
+int blk_mode = 1;
+
+// Sets SS_ARG itself (the caller only clears SS_CMD).
+void blk_save_write(int cmd)
+{
+	// A CD data transfer is still open: the FIFO belongs to it. Don't touch
+	// it; flush the old way (from the cart's SDRAM, where the save also is)
+	// and tell the Saturn with SS_ARG = 0xA55A ("done, the old way").
+	if(cdb.trans_type){
+		int flag = SS_ARG;
+		if(cmd==SSCMD_SSAVE)
+			flush_savefile();
+		else
+			flush_smems(flag);
+		SS_ARG = 0xA55A;
+		return;
+	}
+
+	int n = blk_recv_req(REQ_BUF, REQBUF_SIZE);
+	blk_turn();
+	if(n<16){
+		blk_end(-1, 0);
+		SS_ARG = -1;
+		return;
+	}
+	int retv = save_write_block(cmd, get_be32(REQ_BUF+0), get_be32(REQ_BUF+4),
+				get_be32(REQ_BUF+8), get_be32(REQ_BUF+12), REQ_BUF+16, n-16);
+	blk_end(retv, 0);
+	SS_ARG = retv;
+}
+
+// LMEMS. Sets SS_ARG itself.
+void blk_load_mems(int id)
+{
+	int retv;
+	if(cdb.trans_type){
+		// CD transfer open: load into the cart's SDRAM the old way
+		blk_mode = 0;
+		load_smems(id);
+		blk_mode = 1;
+		SS_ARG = 0xA55A;
+		return;
+	}
+	blk_begin();
+	retv = load_smems(id);
+	blk_end(retv, 0);
+	SS_ARG = retv;
+}
+
 // LSAVE: payload = the game id (as TMPBUFF+0x10 was)
 int blk_load_save(void)
 {

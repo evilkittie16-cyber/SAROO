@@ -295,6 +295,9 @@ int blk_recv(int first_ms, u32 *aux)
 	reset_timer();
 	while(1){
 		while(blk_fifo_count()<6){
+			/* [SDRAM_OWN] step 2: done the old way (CD transfer was open) */
+			if(SS_CMD==0 && SS_ARG==0xa55a)
+				return -0x120;
 			if(get_timer()>MS2TICK(ms))
 				return -0x100;
 		}
@@ -387,15 +390,31 @@ static int blk_wait_turn(void)
 	return 0;
 }
 
-/* Issue cmd and send a payload of total bytes; the caller then sends them. */
-static int blk_req(int cmd, int total)
+static void blk_cmd_done(void)
+{
+	reset_timer();
+	while(SS_CMD && get_timer()<MS2TICK(1000));
+}
+
+/* Issue cmd and send a payload of total bytes; the caller then sends them.
+   arg goes in SS_ARG with the command. Returns -0x120 when the STM32 answered
+   0xA55A instead of 0x5AA5: a CD transfer was open, so it did the job the old
+   way (through the cart's SDRAM) and wants no payload ([SDRAM_OWN] step 2). */
+static int blk_req_arg(int cmd, int total, int arg)
 {
 	blk_drain();	/* nothing old left over */
 
-	SS_ARG = 0;
+	SS_ARG = arg;
 	SS_CMD = cmd;
 	reset_timer();
-	while(SS_ARG!=0x5aa5){
+	while(1){
+		int a = SS_ARG;
+		if(a==0x5aa5)
+			break;
+		if(a==0xa55a){
+			blk_cmd_done();
+			return -0x120;
+		}
 		if(get_timer()>MS2TICK(3000))
 			return -0x110;
 	}
@@ -403,10 +422,9 @@ static int blk_req(int cmd, int total)
 	return 0;
 }
 
-static void blk_cmd_done(void)
+static int blk_req(int cmd, int total)
 {
-	reset_timer();
-	while(SS_CMD && get_timer()<MS2TICK(1000));
+	return blk_req_arg(cmd, total, 0);
 }
 
 /* Run a command whose answer is a block stream (list, game load ...). */
@@ -428,6 +446,36 @@ int blk_request(int cmd, void *payload, int len, u32 *aux)
 		return -0x110;
 	int retv = blk_recv(5000, aux);
 	blk_cmd_done();
+	return retv;
+}
+
+
+/* [SDRAM_OWN] step 2: send save data to the STM32 (SSCMD_SSAVE / SSCMD_SMEMS),
+   in chunks of up to 32KB: header {kind, offset, flag, last} + data. */
+int blk_save(int cmd, int kind, int flag, u8 *data, int len)
+{
+	int off = 0, retv = 0;
+
+	while(off<len){
+		int n = len-off;
+		if(n>0x8000)
+			n = 0x8000;
+		u32 hdr[4];
+		hdr[0] = kind;
+		hdr[1] = off;
+		hdr[2] = flag;
+		hdr[3] = (off+n>=len)? 1 : 0;
+		int r = blk_req_arg(cmd, 16+n, flag);
+		if(r==-0x120)
+			return r;	/* the STM32 flushed everything the old way */
+		if(r || blk_send(hdr, 16) || blk_send(data+off, n) || blk_wait_turn())
+			return -0x110;
+		retv = blk_recv(5000, NULL);
+		blk_cmd_done();
+		if(retv<0)
+			return retv;
+		off += n;
+	}
 	return retv;
 }
 

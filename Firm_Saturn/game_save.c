@@ -107,32 +107,38 @@ typedef struct {
 #define MEMS_ALL 7
 #define BUPSAVE  8
 
+/* [SDRAM_OWN] step 2: the save data goes to the STM32 through the CD FIFO
+   (blk_save in res_util.c) instead of staying in the cart's SDRAM for the
+   STM32 to read; loads come back as FIFO blocks (blk_cmd). */
 static void bup_update(int flag)
 {
-	int cmd = 0;
-	int arg = 0;
-
 	if(flag==BUPSAVE){
-		cmd = SSCMD_SSAVE;
-	}else{
-		arg = flag;
-		cmd = SSCMD_SMEMS;
+		blk_save(SSCMD_SSAVE, 0, 0, (u8*)BUP_MEM_ADDR, 0x10000);
+		return;
 	}
 
-	SS_ARG = arg;
-	SS_CMD = cmd;
-	while(SS_CMD);
+	/* the 1KB save header lies inside the 64KB buffer: keep the buffer's
+	   copy current (the STM32's flush_smems did this in the cart before) */
+	int d = msav_blk - mblk_start;
+	if(d>=0 && d<64)
+		memcpy((u8*)(MEMS_BUFFER+d*1024), (u8*)MEMS_TMP, 1024);
+
+	/* -0x120: a CD transfer was open, so the STM32 flushed all of flag
+	   the old way (from the cart's SDRAM): nothing more to send */
+	if((flag&MEMS_HDR) && blk_save(SSCMD_SMEMS, 1, flag, (u8*)MEMS_HEADER, 8192)==-0x120)
+		return;
+	if((flag&MEMS_BUF) && blk_save(SSCMD_SMEMS, 4, flag, (u8*)MEMS_BUFFER, 0x10000)==-0x120)
+		return;
+	if(flag&MEMS_SAV)
+		blk_save(SSCMD_SMEMS, 2, flag, (u8*)MEMS_TMP, 1024);
 }
 
 
 static void mems_load(int blk)
 {
 	//printk("mems_load %04x\n", blk);
-	SS_ARG = blk;
-	SS_CMD = SSCMD_LMEMS;
-	while(SS_CMD);
+	blk_cmd(SSCMD_LMEMS, blk, 5000, NULL);
 }
-
 
 static void set_bitmap(u8 *bmp, int index, int val)
 {

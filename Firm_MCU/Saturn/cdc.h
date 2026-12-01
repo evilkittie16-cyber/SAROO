@@ -26,6 +26,7 @@
 #define SDRAM_SYSINFO 0x610a3000	// where the Saturn reads the settings
 #define SAT_IMGINFO   0x22080000	// Saturn addresses of the same buffers
 #define SAT_SYSINFO   0x220a3000
+#define SAT_SAVINFO   0x220a4000	// [SDRAM_OWN] step 2: save area as the Saturn sees it
 
 
 #define STIRQ_CDC  0x0001
@@ -432,6 +433,13 @@ int  blk_send_sysinfo(void);
 int  blk_file_read(void);
 int  blk_file_write(void);
 int  blk_load_save(void);
+void blk_save_write(int cmd);
+void blk_load_mems(int id);
+extern int blk_mode;
+int  flush_savefile(void);
+int  flush_smems(int flag);
+int  load_smems(int id);
+int  save_write_block(int cmd, u32 kind, u32 off, u32 flag, u32 last, u8 *data, int len);	// saturn_utils.c
 
 
 /******************************************************************************/

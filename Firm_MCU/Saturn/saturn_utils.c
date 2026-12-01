@@ -434,6 +434,7 @@ _next_section:
 
 /******************************************************************************/
 
+int blk_put_file(u32 dst, FIL *fp, int len);	// [SDRAM_OWN] ssblock.c
 #define SSAVE_FILE "/SAROO/SS_SAVE.BIN"
 #define SSAVE_ADDR (SAVINFO_ADDR+0x00000)
 
@@ -527,7 +528,7 @@ int load_savefile(char *gameid)
 			// found it
 			printk("Found savefile at %08x\n", i*0x10000);
 			f_lseek(&ss_fp, i*0x10000);
-			f_read(&ss_fp, (u8*)SSAVE_ADDR, 0x10000, &rv);
+			blk_put_file(SAT_SAVINFO, &ss_fp, 0x10000);	// [SDRAM_OWN] to the Saturn through the CD FIFO
 			return 0;
 		}
 	}
@@ -541,9 +542,10 @@ int load_savefile(char *gameid)
 	f_lseek(&ss_fp, i*16);
 	f_write(&ss_fp, fbuf+i*16, 16, &rv);
 	// write empty save
-	memset((u8*)SSAVE_ADDR, 0, 0x10000);
+	memset(fbuf, 0, 0x10000);			// [SDRAM_OWN] zeros from STM32 RAM
 	f_lseek(&ss_fp, i*0x10000);
-	f_write(&ss_fp, (u8*)SSAVE_ADDR, 0x10000, &rv);
+	f_write(&ss_fp, fbuf, 0x10000, &rv);
+	blk_put(SAT_SAVINFO, fbuf, 0x10000);		// [SDRAM_OWN] the empty save to the Saturn
 
 	fs_lock();
 	f_sync(&ss_fp);
@@ -589,10 +591,12 @@ int load_smems(int id)
 
 	f_lseek(&sm_fp, id*1024);
 	if(is_hdr){
-		f_read(&sm_fp, (u8*)SMEMS_HDR+8192, 1024, &rv);
+		if(blk_mode) blk_put_file(SAT_SAVINFO+0x12000, &sm_fp, 1024);	// [SDRAM_OWN] FIFO, or the old way if a CD transfer is open
+		else f_read(&sm_fp, (u8*)SMEMS_HDR+8192, 1024, &rv);
 		sm_index0 = id;
 	}else{
-		f_read(&sm_fp, (u8*)SMEMS_BUF, 64*1024, &rv);
+		if(blk_mode) blk_put_file(SAT_SAVINFO+0x13000, &sm_fp, 64*1024);	// [SDRAM_OWN]
+		else f_read(&sm_fp, (u8*)SMEMS_BUF, 64*1024, &rv);
 		sm_index1 = id;
 	}
 
@@ -640,6 +644,48 @@ int flush_smems(int flag)
 
 /******************************************************************************/
 
+
+/* [SDRAM_OWN] step 2: SSAVE / SMEMS data from the Saturn (ssblock.c
+   blk_save_write). kind (SMEMS): 1 header (8KB, file offset 0), 4 buffer
+   (64KB at block sm_index1), 2 save header (1KB at block sm_index0); off =
+   offset inside that block; last = final chunk, sync the file. The Saturn
+   copies the save header into the buffer itself (as flush_smems did here),
+   then sends header, buffer and save header in that order. */
+int save_write_block(int cmd, u32 kind, u32 off, u32 flag, u32 last, u8 *data, int len)
+{
+	u32 rv;
+	int pos = -1;
+	FIL *fp;
+
+	if(cmd==SSCMD_SSAVE){
+		if(ss_index==0)
+			return -1;
+		fp = &ss_fp;
+		if(off+len<=0x10000)
+			pos = ss_index*0x10000 + off;
+	}else{
+		fp = &sm_fp;
+		if(kind==1 && off+len<=8192)
+			pos = off;
+		else if(kind==4 && sm_index1 && off+len<=64*1024)
+			pos = sm_index1*1024 + off;
+		else if(kind==2 && sm_index0 && off+len<=1024)
+			pos = sm_index0*1024 + off;
+	}
+
+	fs_lock();
+	if(pos>=0 && len>0){
+		f_lseek(fp, pos);
+		f_write(fp, data, len, &rv);
+	}
+	if(last)
+		f_sync(fp);
+	fs_unlock();
+	if(last)
+		printk("Save written: cmd %d kind %d flag %d\n", cmd, kind, flag);
+
+	return (pos>=0 || len==0)? 0 : -1;
+}
 
 static FIL cover_fp;
 static int cover_inited = 0;
