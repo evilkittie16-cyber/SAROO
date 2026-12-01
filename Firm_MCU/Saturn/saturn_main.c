@@ -649,11 +649,17 @@ void ss_cmd_handle(void)
 		}
 
 		// 装载镜像
-		retv = load_disc(SS_ARG);
-		// [SDRAM_OWN] the per-game patch words (settings +0x100) go through the FIFO
-		blk_begin();
-		blk_send_sysinfo();
-		blk_end(retv, 0);
+		{
+		int index = SS_ARG;
+		retv = load_disc(index);
+		// [SDRAM_OWN] the per-game patch words (settings +0x100) go through the
+		// FIFO; not for 0xffff (stop only: the console's own CD block is on)
+		if(index!=0xffff){
+			blk_begin();
+			blk_send_sysinfo();
+			blk_end(retv, 0);
+		}
+		}
 		SS_ARG = retv;
 		SS_CMD = 0;
 

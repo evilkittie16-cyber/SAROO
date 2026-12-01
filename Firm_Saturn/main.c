@@ -834,8 +834,10 @@ int main_handle(int ctrl)
 		}
 
 		// 停止正在播放的背景音乐。
-		// [SDRAM_OWN] waits for the answer so nothing is left in the CD FIFO
-		blk_cmd(SSCMD_LOADDISC, 0xffff, 5000, NULL);
+		// [SDRAM_OWN] no answer for 0xffff: the console's own CD block is on
+		// here, so the SAROO's CD data port isn't visible anyway
+		SS_ARG = 0xffff;
+		SS_CMD = SSCMD_LOADDISC;
 
 		menu_status(&main_menu, TT("游戏启动中......"));
 		if(BUTTON_DOWN(ctrl, PAD_C)){
@@ -976,11 +978,9 @@ int _main(void)
 
 	detect_bios_type();
 
-	SS_ARG = 0;
-	SS_CMD = SSCMD_STARTUP;
-	/* [SDRAM_OWN] the game list comes through the CD FIFO (the STM32 leaves
-	   SS_CMD set after STARTUP, so no wait for it) */
-	blk_recv(5000, NULL);
+	/* [SDRAM_OWN] SSCMD_STARTUP moved below cdblock_off(): its answer (the game
+	   list) comes through the SAROO's CD data port, which the Saturn only sees
+	   once SAROO_EN is set */
 
 
 	conio_init();
@@ -1035,6 +1035,12 @@ int _main(void)
 	res_printk_putc = (printk_putc==sci_putc)? res_sci_putc : NULL;
 
 	cdblock_off();
+
+	/* [SDRAM_OWN] the game list comes through the CD FIFO (the STM32 leaves
+	   SS_CMD set after STARTUP, so no wait for it) */
+	SS_ARG = 0;
+	SS_CMD = SSCMD_STARTUP;
+	blk_recv(5000, NULL);
 
 	if((debug_flag&0x0003)==0x0003){
 		sci_shell();
