@@ -10,10 +10,22 @@
 #define FPGA_BASE 0x60000000
 
 #define FIRM_ADDR 0x61000000
-#define IMGINFO_ADDR 0x61080000
-#define SYSINFO_ADDR 0x610a3000
 #define SAVINFO_ADDR 0x610a4000
 #define TMPBUFF_ADDR 0x610c7000
+
+// [SDRAM_OWN] Phase 2: the game list and the settings live in the STM32's own
+// RAM (SRAM2/3, unused before). The Saturn gets them through the CD FIFO
+// (ssblock.c); the settings are also copied to the cart once at power-up.
+#define IMGINFO_ADDR  0x30020000	// game list, 112KB (was 0x61080000, 140KB)
+#define IMGINFO_SIZE  0x0001c000
+#define SYSINFO_ADDR  0x3003c000	// settings, 4KB (was 0x610a3000)
+#define IPCACHE_ADDR  0x3003d000	// cover index cache, 10KB (was 0x614e0000)
+#define REQBUF_ADDR   0x3003f800	// Saturn -> STM32 request payloads
+#define REQBUF_SIZE   0x00008800	// 34KB, to the end of SRAM3
+#define COVERHDR_ADDR 0x38000000	// cover.bin header, 64KB in SRAM4 (was 0x614f0000)
+#define SDRAM_SYSINFO 0x610a3000	// where the Saturn reads the settings
+#define SAT_IMGINFO   0x22080000	// Saturn addresses of the same buffers
+#define SAT_SYSINFO   0x220a3000
 
 
 #define STIRQ_CDC  0x0001
@@ -409,6 +421,17 @@ void gif_decode_exit(void);
 void cover_init(void);
 void load_cover(int index);
 void cover_send(int index);
+
+// [SDRAM_OWN] ssblock.c
+extern int total_disc;		// cdimg.c
+void blk_begin(void);
+int  blk_put(u32 dst, void *src, int len);
+int  blk_end(int retv, int aux);
+int  blk_send_imginfo(void);
+int  blk_send_sysinfo(void);
+int  blk_file_read(void);
+int  blk_file_write(void);
+int  blk_load_save(void);
 
 
 /******************************************************************************/

@@ -517,12 +517,11 @@ int bios_cd_cmd(int type)
 
 	if(type>0 && use_sys_bup==0){
 		// 光盘游戏。需要通知MCU加载SAVE。
-		memcpy((void*)(TMPBUFF_ADDR+0x10), (u8*)0x06002020, 16);
-		*(u8*)(TMPBUFF_ADDR+0x20) = 0;
-
-		SS_ARG = 0;
-		SS_CMD = SSCMD_LSAVE;
-		while(SS_CMD);
+		// [SDRAM_OWN] the game id goes to the STM32 through the CD FIFO
+		u32 gid[5];
+		memcpy(gid, (u8*)0x06002020, 16);
+		((u8*)gid)[16] = 0;
+		blk_request(SSCMD_LSAVE, gid, 17, NULL);
 	}
 
 	// 模拟执行1A3c()

@@ -153,8 +153,7 @@ void sci_shell(void)
 		}
 
 		CMD(listb){
-			SS_CMD = SSCMD_LISTBINS;
-			while(SS_CMD);
+			blk_cmd(SSCMD_LISTBINS, 0, 5000, NULL);
 		}
 		CMD(loadb){
 			int run_binary(int index, int run);

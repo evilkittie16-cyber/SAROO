@@ -620,13 +620,20 @@ void ss_cmd_handle(void)
 		break;
 	case SSCMD_LISTBIN:
 		// 列出bin信息
+		// [SDRAM_OWN] the list goes to the Saturn through the CD FIFO
 		retv = list_bins(1);
+		blk_begin();
+		blk_send_imginfo();
+		blk_end(retv, total_disc);
 		SS_ARG = retv;
 		SS_CMD = 0;
 		break;
 	case SSCMD_LISTDISC:
 		// 列出镜像信息
 		retv = list_disc(SS_ARG, 0);
+		blk_begin();
+		blk_send_imginfo();
+		blk_end(retv, total_disc);
 		SS_ARG = retv;
 		SS_CMD = 0;
 		break;
@@ -643,6 +650,10 @@ void ss_cmd_handle(void)
 
 		// 装载镜像
 		retv = load_disc(SS_ARG);
+		// [SDRAM_OWN] the per-game patch words (settings +0x100) go through the FIFO
+		blk_begin();
+		blk_send_sysinfo();
+		blk_end(retv, 0);
 		SS_ARG = retv;
 		SS_CMD = 0;
 
@@ -667,52 +678,14 @@ void ss_cmd_handle(void)
 		break;
 	}
 	case SSCMD_FILERD:
-	{
-		FIL fp;
-		int offset = *(u32*)(TMPBUFF_ADDR+0x00);
-		int size   = *(u32*)(TMPBUFF_ADDR+0x04);
-		int baddr  = *(u32*)(TMPBUFF_ADDR+0x08);
-		char *name = (char*)(TMPBUFF_ADDR+0x10);
-		int retv = f_open(&fp, name, FA_READ);
-		if(retv==FR_OK){
-			u32 rsize = 0;
-			f_lseek(&fp, offset);
-			if(size==0)
-				size = f_size(&fp);
-			u8 *rbuf = (u8*)((baddr&0x00ffffff)|0x61000000);
-			retv = f_read(&fp, rbuf, size, &rsize);
-			*(u32*)(TMPBUFF_ADDR+0x04) = rsize;
-			f_close(&fp);
-			SSLOG(_INFO, "\nSSCMD_FILERD: retv=%d rsize=%08x  %s\n", retv, rsize, name);
-		}
-		SS_ARG = -retv;
+		// [SDRAM_OWN] request and file data through the CD FIFO (ssblock.c)
+		SS_ARG = blk_file_read();
 		SS_CMD = 0;
 		break;
-	}
 	case SSCMD_FILEWR:
-	{
-		FIL fp;
-		int offset = *(u32*)(TMPBUFF_ADDR);
-		int size = *(u32*)(TMPBUFF_ADDR+0x04);
-		int baddr  = *(u32*)(TMPBUFF_ADDR+0x08);
-		char *name = (char*)(TMPBUFF_ADDR+0x10);
-		int flags = (offset==-1)? FA_CREATE_ALWAYS : FA_OPEN_ALWAYS;
-		int retv = f_open(&fp, name, flags|FA_WRITE);
-		if(retv==FR_OK){
-			u32 wsize = 0;
-			u8 *wbuf = (u8*)((baddr&0x00ffffff)|0x61000000);
-			if(offset<0)
-				offset = 0;
-			f_lseek(&fp, offset);
-			retv = f_write(&fp, wbuf, size, &wsize);
-			*(u32*)(TMPBUFF_ADDR+0x04) = wsize;
-			f_close(&fp);
-			SSLOG(_INFO, "\nSSCMD_FILEWR: retv=%d wsize=%08x  %s\n", retv, wsize, name);
-		}
-		SS_ARG = -retv;
+		SS_ARG = blk_file_write();
 		SS_CMD = 0;
 		break;
-	}
 	case SSCMD_SSAVE:
 		// 保存当前SAVE
 		retv = flush_savefile();
@@ -721,7 +694,8 @@ void ss_cmd_handle(void)
 		break;
 	case SSCMD_LSAVE:
 		// 加载指定SAVE
-		retv = load_savefile((char*)(TMPBUFF_ADDR+0x10));
+		// [SDRAM_OWN] the game id comes through the CD FIFO
+		retv = blk_load_save();
 		SS_ARG = retv;
 		SS_CMD = 0;
 		break;
@@ -813,6 +787,10 @@ void ss_cmd_handle(void)
 		buf_fad_size = 0;
 		// 镜像列表
 		list_disc(0, 0);
+		// [SDRAM_OWN] the list goes to the Saturn through the CD FIFO
+		blk_begin();
+		blk_send_imginfo();
+		blk_end(0, total_disc);
 
 		// 封面数据
 		cover_init();
@@ -843,24 +821,14 @@ void ss_cmd_handle(void)
 		}
 
 		TIM6->CR1 = 0x0005;
-		gif_decode_init();
+		// [SDRAM_OWN] no background GIF: it was drawn into the cart's SDRAM
 		break;
 	}
-	case SSCMD_SELECT: {
-		int index = SS_ARG;
-		printk("\nSelect %04x\n", index);
-		
-		if(index&0x8000){
-			gif_decode_exit();
-		}
-
-		if(index&0x4000){
-			gif_decode_init();
-		}else{
-			load_cover(index);
-		}
+	case SSCMD_SELECT:
+		// [SDRAM_OWN] covers come through SSCMD_COVER; the old SDRAM cover and
+		// the background GIF are gone
+		SS_CMD = 0;
 		break;
-	}
 	case SSCMD_COVER:
 		// [COVER_FIFO] the Saturn is in the game list: no background GIF; send
 		// the cover through the CD FIFO (clears SS_CMD when done)
@@ -1122,6 +1090,9 @@ void saturn_config(void)
 	*(u32*)(SYSINFO_ADDR+0x00) = get_build_date(); // 编译日期
 	*(u32*)(SYSINFO_ADDR+0x04) = lang_id;          // 菜单语言
 	*(u32*)(SYSINFO_ADDR+0x08) = debug_flags;      // 调试选项
+	// [SDRAM_OWN] the settings live in STM32 RAM now: copy them to the cart
+	// once, at power-up (the Saturn reads them when the menu starts)
+	memcpy((void*)SDRAM_SYSINFO, (void*)SYSINFO_ADDR, 0x1000);
 
 	// I2S
 	spi2_init();

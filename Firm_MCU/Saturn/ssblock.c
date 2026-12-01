@@ -1,0 +1,259 @@
+
+/*
+ * [SDRAM_OWN] Phase 2 of the Saturn-owned SDRAM plan: after power-up the
+ * STM32 no longer writes the Saturn's SDRAM (except the save area). Results
+ * that used to be written into the cart RAM go through the CD data FIFO as
+ * blocks; the Saturn copies each block to its address itself.
+ *
+ * STM32 -> Saturn stream (FIFO direction 0, as for covers):
+ *   block:  'B','K',0,0 | dst (big-endian) | len (big-endian) | data, padded to 4
+ *   end:    'B','E',0,0 | retv (big-endian) | aux (big-endian)
+ * The Saturn reads the CD data port 32 bits at a time, so everything is whole
+ * longs. Bytes keep their order in both directions.
+ *
+ * Saturn -> STM32 request (FIFO direction 1): the Saturn writes SS_ARG=0 and
+ * the command; the STM32 turns the FIFO round, writes SS_ARG=0x5AA5, and the
+ * Saturn writes a long with the payload length followed by the payload.
+ */
+
+#include "main.h"
+#include "ff.h"
+#include "cdc.h"
+
+int cover_fifo_push(u8 *p, int n);	// saturn_utils.c
+
+static void put_be32(u8 *p, u32 v)
+{
+	p[0] = v>>24; p[1] = v>>16; p[2] = v>>8; p[3] = v;
+}
+
+static int blk_hdr(u8 t, u32 a, u32 b)
+{
+	u8 h[12];
+	h[0] = 'B'; h[1] = t; h[2] = 0; h[3] = 0;
+	put_be32(h+4, a);
+	put_be32(h+8, b);
+	return cover_fifo_push(h, 12);
+}
+
+// FIFO: STM32 -> Saturn, data interrupt off, empty
+void blk_begin(void)
+{
+	int key = disable_irq();
+	ST_CTRL &= ~(STIRQ_DAT|0x0200);
+	ST_CTRL |=  0x0100;
+	ST_CTRL &= ~0x0100;
+	restore_irq(key);
+	FIFO_RCNT = 0;
+}
+
+int blk_put(u32 dst, void *src, int len)
+{
+	if(len<=0)
+		return 0;
+	if(blk_hdr('K', dst, len))
+		return -1;
+	return cover_fifo_push(src, (len+3)&~3);
+}
+
+static u8 blk_chunk[2048];
+
+// a block whose data comes from a file: len bytes from the current position
+int blk_put_file(u32 dst, FIL *fp, int len)
+{
+	u32 nread;
+
+	if(len<=0)
+		return 0;
+	if(blk_hdr('K', dst, len))
+		return -1;
+	len = (len+3)&~3;
+	while(len>0){
+		int n = (len>2048)? 2048 : len;
+		if(f_read(fp, blk_chunk, n, &nread)!=FR_OK)
+			nread = 0;
+		if(nread<n)
+			memset(blk_chunk+nread, 0, n-nread);
+		if(cover_fifo_push(blk_chunk, n))
+			return -1;
+		len -= n;
+	}
+	return 0;
+}
+
+int blk_end(int retv, int aux)
+{
+	return blk_hdr('E', retv, aux);
+}
+
+// Saturn -> STM32 payload into buf (max bytes). Returns its length, or -1.
+int blk_recv_req(u8 *buf, int max)
+{
+	int key = disable_irq();
+	ST_CTRL &= ~STIRQ_DAT;
+	ST_CTRL |=  0x0200;		// FIFO: Saturn -> STM32
+	ST_CTRL |=  0x0100;
+	ST_CTRL &= ~0x0100;
+	restore_irq(key);
+	FIFO_RCNT = 0;
+	SS_ARG = 0x5AA5;		// the Saturn may send now
+
+	u16 lw[2];
+	int got = 0, len = -1, wait = 0, i;
+	while(1){
+		int avail = FIFO_STAT&0x0fff;
+		if(avail&0x0800)
+			avail = 2048;
+		if(avail==0){
+			if(++wait > 4000000)
+				return -1;
+			continue;
+		}
+		wait = 0;
+		for(i=0; i<avail; i++){
+			u16 w = FIFO_DATA;
+			if(len<0){
+				lw[got++] = w;
+				if(got==2){
+					// the length long, bytes in Saturn (big-endian) order
+					u8 *b = (u8*)lw;
+					len = (b[0]<<24) | (b[1]<<16) | (b[2]<<8) | b[3];
+					if(len<0 || len>max)
+						return -1;
+					got = 0;
+					if(len==0)
+						return 0;
+				}
+			}else{
+				*(u16*)(buf+got) = w;
+				got += 2;
+				if(got >= ((len+3)&~3))
+					return len;
+			}
+		}
+	}
+}
+
+// back to STM32 -> Saturn for the answer; SS_ARG != 0x5AA5 tells the Saturn
+// the request has been read and it may start reading the answer
+void blk_turn(void)
+{
+	blk_begin();
+	SS_ARG = 0x0001;
+}
+
+static u32 get_be32(u8 *p)
+{
+	return (p[0]<<24) | (p[1]<<16) | (p[2]<<8) | p[3];
+}
+
+/******************************************************************************/
+
+extern int total_disc;
+
+// the game list: table of string offsets + the strings
+int blk_send_imginfo(void)
+{
+	int i, end = 0x2800;
+	int *disc_path = (int*)(IMGINFO_ADDR+4);
+
+	for(i=0; i<total_disc; i++){
+		int e = disc_path[i] + strlen((char*)(IMGINFO_ADDR+disc_path[i])) + 1;
+		if(e>end)
+			end = e;
+	}
+	if(blk_put(SAT_IMGINFO, (void*)IMGINFO_ADDR, 4+4*total_disc))
+		return -1;
+	return blk_put(SAT_IMGINFO+0x2800, (void*)(IMGINFO_ADDR+0x2800), end-0x2800);
+}
+
+int blk_send_sysinfo(void)
+{
+	return blk_put(SAT_SYSINFO, (void*)SYSINFO_ADDR, 0x1000);
+}
+
+/******************************************************************************/
+/* File read/write requests: payload = offset, size, dst/flags (big-endian),  */
+/* then the name (zero-terminated); FILEWR: the data follows at +0x80.        */
+/******************************************************************************/
+
+#define REQ_BUF  ((u8*)REQBUF_ADDR)
+
+int blk_file_read(void)
+{
+	FIL fp;
+	u32 rsize = 0;
+	int n = blk_recv_req(REQ_BUF, 0x80);
+	blk_turn();
+	if(n<16){
+		blk_end(-1, 0);
+		return -1;
+	}
+	int offset = get_be32(REQ_BUF+0);
+	int size   = get_be32(REQ_BUF+4);
+	u32 dst    = get_be32(REQ_BUF+8);
+	char *name = (char*)(REQ_BUF+12);
+	REQ_BUF[0x7f] = 0;
+
+	int retv = f_open(&fp, name, FA_READ);
+	if(retv==FR_OK){
+		int fsize = f_size(&fp);
+		if(offset>fsize)
+			offset = fsize;
+		if(size==0 || size>fsize-offset)
+			size = fsize-offset;
+		f_lseek(&fp, offset);
+		retv = blk_put_file(dst, &fp, size)? FR_DISK_ERR : FR_OK;
+		rsize = size;
+		f_close(&fp);
+	}
+	SSLOG(_INFO, "\nFILERD: retv=%d size=%08x  %s\n", retv, rsize, name);
+	blk_end(-retv, rsize);
+	return -retv;
+}
+
+int blk_file_write(void)
+{
+	FIL fp;
+	u32 wsize = 0;
+	int n = blk_recv_req(REQ_BUF, REQBUF_SIZE);
+	blk_turn();
+	if(n<0x80){
+		blk_end(-1, 0);
+		return -1;
+	}
+	int offset = get_be32(REQ_BUF+0);
+	int size   = get_be32(REQ_BUF+4);
+	char *name = (char*)(REQ_BUF+12);
+	REQ_BUF[0x7f] = 0;
+	if(size>n-0x80)
+		size = n-0x80;
+
+	int flags = (offset==-1)? FA_CREATE_ALWAYS : FA_OPEN_ALWAYS;
+	int retv = f_open(&fp, name, flags|FA_WRITE);
+	if(retv==FR_OK){
+		if(offset<0)
+			offset = 0;
+		f_lseek(&fp, offset);
+		retv = f_write(&fp, REQ_BUF+0x80, size, &wsize);
+		f_close(&fp);
+	}
+	SSLOG(_INFO, "\nFILEWR: retv=%d wsize=%08x  %s\n", retv, wsize, name);
+	blk_end(-retv, wsize);
+	return -retv;
+}
+
+// LSAVE: payload = the game id (as TMPBUFF+0x10 was)
+int blk_load_save(void)
+{
+	int n = blk_recv_req(REQ_BUF, 0x40);
+	blk_turn();
+	if(n<=0){
+		blk_end(-1, 0);
+		return -1;
+	}
+	REQ_BUF[(n<0x3f)? n : 0x3f] = 0;
+	int retv = load_savefile((char*)REQ_BUF);
+	blk_end(retv, 0);
+	return retv;
+}

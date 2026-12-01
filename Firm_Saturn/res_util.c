@@ -267,66 +267,222 @@ void scu_dmemcpy(void *dst, void *src, int size, int ch)
 
 /**********************************************************/
 
-int read_file (char *name, int offset, int size, void *buf)
+/*
+ * [SDRAM_OWN] Phase 2: block transfers with the STM32 through the CD data FIFO
+ * (Firm_MCU/Saturn/ssblock.c), so the STM32 never writes or reads the cart's
+ * SDRAM for the menu's data. STM32 -> Saturn: blocks of 'B','K',0,0 | dst |
+ * len | data, ended by 'B','E',0,0 | retv | aux; the Saturn copies each block
+ * to its address. Saturn -> STM32: write SS_ARG=0 and the command, wait for
+ * SS_ARG=0x5AA5, then send a length long and the payload. The CD data port is
+ * always used 32 bits at a time (16-bit reads lost words on hardware).
+ */
+#define CDC_DPORT32 (*(volatile u32*)0x25818000)
+
+static int blk_fifo_count(void)
 {
-	LE32W((void*)(TMPBUFF_ADDR+0x00), offset);
-	LE32W((void*)(TMPBUFF_ADDR+0x04), size);
-	strcpy((void*)(TMPBUFF_ADDR+0x10), name);
+	int s = SS_STAT;
+	return (s&0x0800)? 2048 : (s&0x07ff);
+}
 
-	u32 bus_addr = (u32)buf & 0x0fffffff;
-	if(bus_addr>=0x02000000 && bus_addr<0x03000000){
-		// buf位于MCU和SS可以直接访问的空间内。
-		LE32W((void*)(TMPBUFF_ADDR+0x08), bus_addr);
-	}else{
-		// buf不可直接访问，必须中转。
-		LE32W((void*)(TMPBUFF_ADDR+0x08), TMPBUFF_ADDR+0x0100);
+/* Receive blocks until the end block. Returns its retv; *aux gets its aux.
+   -0x100: nothing came within first_ms (an mcuapp.bin without this protocol),
+   -0x101: bad header, -0x102: the data stopped. */
+int blk_recv(int first_ms, u32 *aux)
+{
+	u32 h0, h1, h2, v;
+	int ms = first_ms;
+
+	reset_timer();
+	while(1){
+		while(blk_fifo_count()<6){
+			if(get_timer()>MS2TICK(ms))
+				return -0x100;
+		}
+		h0 = CDC_DPORT32;
+		h1 = CDC_DPORT32;
+		h2 = CDC_DPORT32;
+		if(h0==0x42450000){		// 'B','E': end
+			if(aux)
+				*aux = h2;
+			return (int)h1;
+		}
+		if(h0!=0x424b0000)		// 'B','K': data block
+			return -0x101;
+
+		u8 *dst = (u8*)h1;
+		int len = h2;
+		int longs = (len+3)>>2;
+		reset_timer();
+		while(longs){
+			int n = blk_fifo_count()/2;
+			if(n==0){
+				if(get_timer()>MS2TICK(1000))
+					return -0x102;
+				continue;
+			}
+			reset_timer();
+			if(n>longs)
+				n = longs;
+			longs -= n;
+			while(n--){
+				v = CDC_DPORT32;
+				if(len>=4 && ((u32)dst&3)==0){
+					*(u32*)dst = v;
+					dst += 4;
+					len -= 4;
+				}else{
+					int k;
+					for(k=24; k>=0 && len>0; k-=8){
+						*dst++ = v>>k;
+						len--;
+					}
+				}
+			}
+		}
+		ms = 1000;
+		reset_timer();
 	}
+}
 
+/* Send len bytes to the STM32 (FIFO already turned round), as whole longs. */
+static int blk_send(void *src, int len)
+{
+	u8 *p = (u8*)src;
+	while(len>0){
+		u32 v;
+		reset_timer();
+		while(blk_fifo_count()>2040){
+			if(get_timer()>MS2TICK(1000))
+				return -1;
+		}
+		if(((u32)p&3)==0 && len>=4){
+			v = *(u32*)p;
+		}else{
+			v = (p[0]<<24) | ((len>1?p[1]:0)<<16) | ((len>2?p[2]:0)<<8) | (len>3?p[3]:0);
+		}
+		CDC_DPORT32 = v;
+		p += 4;
+		len -= 4;
+	}
+	return 0;
+}
+
+/* Pop whatever an earlier transfer left in the FIFO (bounded: in the
+   Saturn -> STM32 direction the Saturn's reads don't pop). */
+static void blk_drain(void)
+{
+	int i;
+	for(i=0; i<1100 && blk_fifo_count()>=2; i++)
+		(void)CDC_DPORT32;
+}
+
+/* Wait until the STM32 has read the request and turned the FIFO round. */
+static int blk_wait_turn(void)
+{
+	reset_timer();
+	while(SS_ARG==0x5aa5){
+		if(get_timer()>MS2TICK(3000))
+			return -0x111;
+	}
+	return 0;
+}
+
+/* Issue cmd and send a payload of total bytes; the caller then sends them. */
+static int blk_req(int cmd, int total)
+{
+	blk_drain();	/* nothing old left over */
 
 	SS_ARG = 0;
-	SS_CMD = SSCMD_FILERD;
-	while(SS_CMD);
+	SS_CMD = cmd;
+	reset_timer();
+	while(SS_ARG!=0x5aa5){
+		if(get_timer()>MS2TICK(3000))
+			return -0x110;
+	}
+	CDC_DPORT32 = total;
+	return 0;
+}
 
-	int retv = (signed short)SS_ARG;
+static void blk_cmd_done(void)
+{
+	reset_timer();
+	while(SS_CMD && get_timer()<MS2TICK(1000));
+}
+
+/* Run a command whose answer is a block stream (list, game load ...). */
+int blk_cmd(int cmd, int arg, int first_ms, u32 *aux)
+{
+	blk_drain();
+	SS_ARG = arg;
+	SS_CMD = cmd;
+	int retv = blk_recv(first_ms, aux);
+	blk_cmd_done();
+	return retv;
+}
+
+
+/* Run a command with a payload (len bytes) whose answer is a block stream. */
+int blk_request(int cmd, void *payload, int len, u32 *aux)
+{
+	if(blk_req(cmd, len) || blk_send(payload, len) || blk_wait_turn())
+		return -0x110;
+	int retv = blk_recv(5000, aux);
+	blk_cmd_done();
+	return retv;
+}
+
+
+int read_file (char *name, int offset, int size, void *buf)
+{
+	u32 req[32];
+	u32 got = 0;
+
+	req[0] = offset;
+	req[1] = size;
+	req[2] = (u32)buf;
+	strncpy((char*)&req[3], name, 115);
+	((char*)req)[127] = 0;
+	int len = 12 + strlen((char*)&req[3]) + 1;
+
+	if(blk_req(SSCMD_FILERD, len) || blk_send(req, len) || blk_wait_turn())
+		return -1;
+	int retv = blk_recv(5000, &got);
+	blk_cmd_done();
 	if(retv<0)
 		return retv;
-
-	size = LE32((void*)(TMPBUFF_ADDR+0x04));
-	if(bus_addr<0x02000000 || bus_addr>=0x03000000){
-		memcpy(buf, (void*)(TMPBUFF_ADDR+0x0100), size);
-	}
-
-	return size;
+	return got;
 }
 
 
 int write_file(char *name, int offset, int size, void *buf)
 {
-	LE32W((void*)(TMPBUFF_ADDR), offset);
-	LE32W((void*)(TMPBUFF_ADDR+0x04), size);
-	strcpy((void*)(TMPBUFF_ADDR+0x10), name);
+	u32 req[32];
+	u32 put, total = 0;
+	u8 *p = (u8*)buf;
 
-	u32 bus_addr = (u32)buf & 0x0fffffff;
-	if(bus_addr>=0x02000000 && bus_addr<0x03000000){
-		// buf位于MCU和SS可以直接访问的空间内。
-		LE32W((void*)(TMPBUFF_ADDR+0x08), bus_addr);
-	}else{
-		// buf不可直接访问，必须中转。
-		LE32W((void*)(TMPBUFF_ADDR+0x08), TMPBUFF_ADDR+0x0100);
-		memcpy((void*)(TMPBUFF_ADDR+0x0100), buf, size);
-	}
+	/* the STM32's request buffer takes 0x80 bytes of header + 0x8000 of data */
+	do{
+		int n = (size>0x8000)? 0x8000 : size;
+		memset(req, 0, sizeof(req));
+		req[0] = offset;
+		req[1] = n;
+		strncpy((char*)&req[3], name, 115);
 
+		if(blk_req(SSCMD_FILEWR, 0x80+n) || blk_send(req, 0x80) || blk_send(p, n) || blk_wait_turn())
+			return -1;
+		put = 0;
+		int retv = blk_recv(5000, &put);
+		blk_cmd_done();
+		if(retv<0)
+			return retv;
 
-	SS_ARG = 0;
-	SS_CMD = SSCMD_FILEWR;
-	while(SS_CMD);
+		total += put;
+		p += n;
+		size -= n;
+		offset = ((offset<0)? 0 : offset) + n;
+	}while(size>0 && put>0);
 
-	int retv = (signed short)SS_ARG;
-	if(retv<0)
-		return retv;
-
-	size = LE32((void*)(TMPBUFF_ADDR+0x04));
-	return size;
+	return total;
 }
 
 

@@ -648,7 +648,7 @@ static int *ip_cache_ptr;
 
 static int find_cover(char *gid, int fsum)
 {
-	u8 *cover_buf = (u8*)0x614f0000;
+	u8 *cover_buf = (u8*)COVERHDR_ADDR;
 	int i;
 
 	for(i=0; i<2048; i++){
@@ -684,11 +684,11 @@ void cover_init(void)
 	}
 
 	// 读cover.bin的头部到0x6140f000处。
-	f_read(&cover_fp, (u8*)0x614f0000, 0x10000, &nread);
+	f_read(&cover_fp, (u8*)COVERHDR_ADDR, 0x10000, &nread);
 
 	// ip_cache，存放游戏index到cover的映射.
-	ip_cache_ptr = (int*)(0x614e0000);
-	memset((u8*)0x614e0000, 0, 2560*4);
+	ip_cache_ptr = (int*)(IPCACHE_ADDR);
+	memset((u8*)IPCACHE_ADDR, 0, 2560*4);
 	// 每个类别有一个指向ip_cache的指针.
 	for(i=0; i<12; i++){
 		ip_cache_table[i] = NULL;
@@ -874,7 +874,7 @@ static int cover_lookup(int index)
 // free space is read once, then that many words are written back to back with
 // no FPGA read in between (a FIFO_STAT read before every write lost words on
 // hardware). Gives up after ~0.5 s without room (the Saturn stopped reading).
-static int cover_fifo_push(u8 *p, int n)
+int cover_fifo_push(u8 *p, int n)
 {
 	int i = 0, k, words, room, wait;
 

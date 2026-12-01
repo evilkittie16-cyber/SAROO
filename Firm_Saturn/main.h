@@ -326,6 +326,10 @@ void mem_dump(char *str, void *addr, int size);
 
 int read_file (char *name, int offset, int size, void *buf);
 int write_file(char *name, int offset, int size, void *buf);
+/* [SDRAM_OWN] CD FIFO block transfers with the STM32 (res_util.c) */
+int blk_recv(int first_ms, u32 *aux);
+int blk_cmd(int cmd, int arg, int first_ms, u32 *aux);
+int blk_request(int cmd, void *payload, int len, u32 *aux);
 
 u32 BE32(void *ptr);
 u32 LE32(void *ptr);

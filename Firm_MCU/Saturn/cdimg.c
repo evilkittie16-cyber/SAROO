@@ -274,7 +274,7 @@ int list_bins(int show)
 
 	total_disc = 0;
 	pbptr = 0x2800;
-	memset(disc_path, 0x00, 0x23000-4);
+	memset(disc_path, 0x00, IMGINFO_SIZE-4);
 	*(int*)(IMGINFO_ADDR) = 0;
 
 	memset(&dir, 0, sizeof(dir));
@@ -294,6 +294,7 @@ int list_bins(int show)
 			continue;
 
 		if(!(info->fattrib & AM_DIR)){
+			if(total_disc>=0x9ff || pbptr+strlen(info->fname)+1>IMGINFO_SIZE) break;	// [SDRAM_OWN] list full
 			disc_path[total_disc] = pbptr;
 			strcpy(path_str+pbptr, info->fname);
 			pbptr += strlen(info->fname)+1;
@@ -340,7 +341,7 @@ int list_disc(int cid, int show)
 
 	total_disc = 0;
 	pbptr = 0x2800;
-	memset(disc_path, 0x00, 0x23000-4);
+	memset(disc_path, 0x00, IMGINFO_SIZE-4);
 	*(int*)(IMGINFO_ADDR) = 0;
 
 	memset(&dir, 0, sizeof(dir));
@@ -366,6 +367,7 @@ int list_disc(int cid, int show)
 			continue;
 
 		if(info->fattrib & AM_DIR){
+			if(total_disc>=0x9ff || pbptr+strlen(info->fname)+1>IMGINFO_SIZE) break;	// [SDRAM_OWN] list full
 			disc_path[total_disc] = pbptr;
 			strcpy(path_str+pbptr, info->fname);
 			pbptr += strlen(info->fname)+1;

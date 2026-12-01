@@ -330,6 +330,10 @@ void gif_timer(void)
 {
 	select_poll();
 
+	/* [SDRAM_OWN] the background GIF was drawn by the STM32 into the cart
+	   (0x22400000); it no longer writes there, so there is nothing to poll */
+	return;
+
 	if((TVSTAT&0x0008)==0)
 		return;
 
@@ -506,10 +510,8 @@ static void select_notify(int index)
 				in_list = 1;
 				cover_update(page*MENU_ITEMS + (index & ~SELECT_ENTER));
 			}else{
-				// leaving the list: SSCMD_SELECT restarts the background GIF
+				// leaving the list ([SDRAM_OWN] no background GIF any more)
 				in_list = 0;
-				SS_ARG = page*MENU_ITEMS + index;
-				SS_CMD = SSCMD_SELECT;
 			}
 		}else{
 			// cursor move: send later (select_poll, from gif_timer)
@@ -619,11 +621,8 @@ static int sel_handle(int ctrl)
 		if(sel_mode==0){
 			menu_status(menu, TT("游戏启动中......"));
 
-			SS_ARG = index;
-			SS_CMD = SSCMD_LOADDISC;
-			while(SS_CMD);
-
-			retv = SS_ARG;
+			// [SDRAM_OWN] the answer (patch settings) comes through the CD FIFO
+			retv = blk_cmd(SSCMD_LOADDISC, index, 5000, NULL);
 			if(retv==0){
 				retv = bios_cd_cmd(0);
 			}
@@ -648,9 +647,7 @@ static int sel_handle(int ctrl)
 		if(sel_mode==0){
 			int index = page*MENU_ITEMS + menu->current;
 
-			SS_ARG = index;
-			SS_CMD = SSCMD_LOADDISC;
-			while(SS_CMD);
+			blk_cmd(SSCMD_LOADDISC, index, 5000, NULL);
 
 			use_sys_load = 0;
 			my_cdplayer();
@@ -698,14 +695,11 @@ void select_game(void)
 
 void select_bins(void)
 {
-	SS_CMD = SSCMD_LISTBINS;
-	while(SS_CMD);
+	blk_cmd(SSCMD_LISTBINS, 0, 5000, NULL);
 
 	select_game();
 
-	SS_ARG = 0;
-	SS_CMD = SSCMD_LISTDISC;
-	while(SS_CMD);
+	blk_cmd(SSCMD_LISTDISC, 0, 5000, NULL);
 }
 
 
@@ -725,9 +719,7 @@ static int category_handle(int ctrl)
 	if(BUTTON_DOWN(ctrl, PAD_A)){
 		int index = menu->current;
 
-		SS_ARG = index;
-		SS_CMD = SSCMD_LISTDISC;
-		while(SS_CMD);
+		blk_cmd(SSCMD_LISTDISC, index, 5000, NULL);
 
 		select_game();
 		return MENU_RESTART;
@@ -842,8 +834,8 @@ int main_handle(int ctrl)
 		}
 
 		// 停止正在播放的背景音乐。
-		SS_ARG = 0xffff;
-		SS_CMD = SSCMD_LOADDISC;
+		// [SDRAM_OWN] waits for the answer so nothing is left in the CD FIFO
+		blk_cmd(SSCMD_LOADDISC, 0xffff, 5000, NULL);
 
 		menu_status(&main_menu, TT("游戏启动中......"));
 		if(BUTTON_DOWN(ctrl, PAD_C)){
@@ -986,6 +978,9 @@ int _main(void)
 
 	SS_ARG = 0;
 	SS_CMD = SSCMD_STARTUP;
+	/* [SDRAM_OWN] the game list comes through the CD FIFO (the STM32 leaves
+	   SS_CMD set after STARTUP, so no wait for it) */
+	blk_recv(5000, NULL);
 
 
 	conio_init();

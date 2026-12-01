@@ -640,6 +640,11 @@
               <FilePath>.\Saturn\saturn_utils.c</FilePath>
             </File>
             <File>
+              <FileName>ssblock.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>.\Saturn\ssblock.c</FilePath>
+            </File>
+            <File>
               <FileName>tinygif.c</FileName>
               <FileType>1</FileType>
               <FilePath>.\Saturn\tinygif.c</FilePath>
@@ -1352,6 +1357,11 @@
               <FileName>saturn_utils.c</FileName>
               <FileType>1</FileType>
               <FilePath>.\Saturn\saturn_utils.c</FilePath>
+            </File>
+            <File>
+              <FileName>ssblock.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>.\Saturn\ssblock.c</FilePath>
             </File>
             <File>
               <FileName>tinygif.c</FileName>
