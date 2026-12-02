@@ -1,10 +1,11 @@
 /*******************************************************************
-* Saturn OS kernel 0.7 (phase 4): desktop, windows, CD player and files, settings.
+* Saturn OS kernel 0.8 (phase 5): desktop, windows, CD player, settings, file manager.
 *
 * Loaded by the boot loader from KERNEL.BIN on /SAROO/DISK.VHD (the SAROO
 * starts it at power-on and reset, phase 3). Desktop icons:
 *
-*   Hard disk   a window with the files on DISK.VHD (FAT16, FatFs)
+*   Hard disk   the files on DISK.VHD (FAT16, FatFs): [OPEN] shows text files,
+*               [DELETE] (click twice), [NEW DIR]
 *   Games       a drawer window: a cover icon for every CD image on the SD
 *               card; open one to boot the game; reset during the game comes
 *               back here with the drawer open on that game (STATE.CFG)
@@ -33,7 +34,7 @@
 #include "ff.h"
 #include "cd.h"
 
-#define VERSION     "0.7"
+#define VERSION     "0.8"
 
 /* screen: 352 x 224 = 44 x 28 text cells of 8 x 8 */
 #define SCR_W       352
@@ -76,7 +77,7 @@
 #define T_YELLOW    JO_COLOR_INDEX_Yellow
 
 enum { I_DISK, I_GAMES, I_CD, I_SET, I_SAROO, N_ICONS };
-enum { W_DISK, W_GAMES, W_CD, W_SET, N_WIN };
+enum { W_DISK, W_GAMES, W_CD, W_SET, W_TEXT, N_WIN };
 
 typedef struct
 {
@@ -103,6 +104,7 @@ static window       win[N_WIN] =
     { 0, 7, 2, 37, 25, "GAMES" },
     { 0, 8, 4, 35, 22, "CD DRIVE" },
     { 0, 9, 6, 34, 12, "SETTINGS" },
+    { 0, 3, 2, 40, 25, "TEXT" },
 };
 static int          order[N_WIN], nopen, dirty = 1;
 static signed char  cover[ROWS][COLS];              /* front-most window of each cell, -1 desktop */
@@ -120,6 +122,14 @@ static const char  *const icon_name[N_ICONS] = { "HARD DISK", "GAMES", "CD DRIVE
 static entry        files[MAX_FILES];
 static int          nfiles, fcur, ftop;
 static char         path[64];
+static int          del_armed = -1, del_age;        /* [DELETE] waits for a second click */
+
+/* text viewer */
+#define TEXT_MAX    16384
+#define TEXT_LINES  1200
+static char         text_buf[TEXT_MAX + 1], text_title[40];
+static unsigned short text_line[TEXT_LINES];
+static int          text_nlines, text_top;
 static unsigned int free_mb;
 
 /* games window */
@@ -796,6 +806,7 @@ static void draw_disk(void)
         else
             putf(W_DISK, c, r + 3 + i, e == fcur ? T_BLUE : T_BLACK, "%s %-20s %8u", e == fcur ? ">" : " ", cut(files[e].name, 20), files[e].size);
     }
+    put(W_DISK, c, r + p->ch - 3, "[OPEN] [DELETE] [NEW DIR]", T_BLUE);
     putf(W_DISK, c, r + p->ch - 2, T_BLACK, "%d ITEMS", nfiles);
     put(W_DISK, p->c + p->cw - 13, r + p->ch - 2, "<PREV  NEXT>", T_BLUE);
 }
@@ -1100,9 +1111,158 @@ static void draw_set(void)
     put(W_SET, c, r + 10, "[SAVE]", T_BLUE);
 }
 
+/* ---- file manager ---- */
+
+static int is_text(const char *n)
+{
+    const char *d = n;
+    char e[4] = { 0, 0, 0, 0 };
+    int k;
+
+    while (*n)
+        if (*n++ == '.')
+            d = n;
+    if (d == n)
+        return 0;
+    for (k = 0; k < 3 && d[k]; k++)
+        e[k] = (char)(d[k] >= 'a' && d[k] <= 'z' ? d[k] - 32 : d[k]);
+    return (e[0] == 'T' && e[1] == 'X' && e[2] == 'T') || (e[0] == 'C' && e[1] == 'F' && e[2] == 'G') ||
+           (e[0] == 'L' && e[1] == 'O' && e[2] == 'G') || (e[0] == 'I' && e[1] == 'N' && e[2] == 'I');
+}
+
+/* split the text into screen lines of w characters */
+static void text_layout(int w)
+{
+    int i = 0, col = 0;
+
+    text_nlines = 0;
+    text_line[text_nlines++] = 0;
+    while (text_buf[i] && text_nlines < TEXT_LINES)
+    {
+        char ch = text_buf[i++];
+
+        if (ch == '\n' || ++col >= w)
+        {
+            text_line[text_nlines++] = (unsigned short)i;
+            col = 0;
+        }
+    }
+}
+
+static void open_text(const char *name)
+{
+    FIL  f;
+    UINT n = 0;
+    int  i;
+
+    if (f_open(&f, name, FA_READ) != FR_OK)
+    {
+        set_status("CAN'T OPEN THE FILE");
+        return;
+    }
+    f_read(&f, text_buf, TEXT_MAX, &n);
+    f_close(&f);
+    text_buf[n] = 0;
+    for (i = 0; i < (int)n; i++)                    /* tabs and CRs as spaces, other control codes as dots */
+        if (text_buf[i] == '\t' || text_buf[i] == '\r')
+            text_buf[i] = ' ';
+        else if ((unsigned char)text_buf[i] < 32 && text_buf[i] != '\n')
+            text_buf[i] = '.';
+    copy_str(text_title, name, sizeof(text_title));
+    win[W_TEXT].title = text_title;
+    text_layout(win[W_TEXT].cw - 2);
+    text_top = 0;
+    raise_win(W_TEXT);
+    if (n == TEXT_MAX)
+        set_status("SHOWING THE FIRST 16 KB");
+}
+
+static void file_open(void)
+{
+    if (nfiles == 0)
+        return;
+    if (files[fcur].dir)
+    {
+        if (f_chdir(files[fcur].name) == FR_OK)
+            read_dir();
+    }
+    else if (is_text(files[fcur].name))
+        open_text(files[fcur].name);
+    else
+        set_status("NO VIEWER FOR THIS FILE YET");
+}
+
+static void file_delete(void)
+{
+    if (nfiles == 0)
+        return;
+    if (path[0] == '/' && path[1] == 0 && same_str(files[fcur].name, "KERNEL.BIN"))
+    {
+        set_status("KERNEL.BIN IS PROTECTED");
+        return;
+    }
+    if (del_armed != fcur || del_age > 120)         /* first click: ask */
+    {
+        del_armed = fcur;
+        del_age = 0;
+        set_status("CLICK DELETE AGAIN TO CONFIRM");
+        return;
+    }
+    del_armed = -1;
+    if (f_unlink(files[fcur].name) == FR_OK)
+        set_status("DELETED");
+    else
+        set_status(files[fcur].dir ? "FOLDER NOT EMPTY" : "NOT DELETED");
+    read_dir();
+}
+
+static void file_new_dir(void)
+{
+    char name[16];
+    int  i;
+
+    for (i = 0; i < 100; i++)
+    {
+        if (i)
+            jo_sprintf(name, "NEWDIR%d", i);
+        else
+            jo_sprintf(name, "NEWDIR");
+        if (f_mkdir(name) == FR_OK)
+        {
+            set_status("FOLDER MADE");
+            read_dir();
+            return;
+        }
+    }
+    set_status("NO FOLDER MADE");
+}
+
+static void draw_text(void)
+{
+    window *p = &win[W_TEXT];
+    int i, c = p->c + 1, r = p->r, rows = p->ch - 4, len = jo_strlen(text_buf);
+
+    put(W_TEXT, p->c + 2, r, cut(p->title, p->cw - 4), title_color(W_TEXT));
+    for (i = 0; i < rows && text_top + i < text_nlines; i++)
+    {
+        int s = text_line[text_top + i], e = (text_top + i + 1 < text_nlines) ? text_line[text_top + i + 1] : len;
+        char line[48];
+        int k = 0;
+
+        while (s < e && k < p->cw - 2 && text_buf[s] != '\n')
+            line[k++] = text_buf[s++];
+        line[k] = 0;
+        put(W_TEXT, c, r + 2 + i, line, T_BLACK);
+    }
+    putf(W_TEXT, c, r + p->ch - 2, T_BLACK, "LINE %d/%d", text_top + 1, text_nlines);
+    put(W_TEXT, p->c + p->cw - 13, r + p->ch - 2, "<PREV  NEXT>", T_BLUE);
+}
+
 static void draw(void)
 {
-    int i;    if (dirty)
+    int i;
+
+    if (dirty)
     {
         build_cover();
         draw_frames();
@@ -1117,6 +1277,8 @@ static void draw(void)
             draw_games();
         else if (order[i] == W_SET)
             draw_set();
+        else if (order[i] == W_TEXT)
+            draw_text();
         else
             draw_cd();
     text_end();
@@ -1205,6 +1367,16 @@ static void page(int w, int dir)
             gcur = ngames ? ngames - 1 : 0;
         if (gcur < 0)
             gcur = 0;
+    }
+    else if (w == W_TEXT)
+    {
+        int rows = win[W_TEXT].ch - 4;
+
+        text_top += dir * rows;
+        if (text_top > text_nlines - rows)
+            text_top = text_nlines > rows ? text_nlines - rows : 0;
+        if (text_top < 0)
+            text_top = 0;
     }
     else if (w == W_CD && iso_files)
     {
@@ -1329,7 +1501,7 @@ static void cd_button(int b)
 /* input */
 
 enum { HIT_NONE = -1, HIT_DESK = 100, HIT_TITLE = 200, HIT_CLOSE = 300, HIT_PREV = 400, HIT_NEXT = 500,
-       HIT_BODY = 600, HIT_MOUNT = 700, HIT_CDBTN = 800, HIT_SET = 900, HIT_GAME = 1000, HIT_FILE = 2000, HIT_TRACK = 3000, HIT_ISO = 4000 };
+       HIT_BODY = 600, HIT_MOUNT = 700, HIT_CDBTN = 800, HIT_SET = 900, HIT_DBTN = 950, HIT_GAME = 1000, HIT_FILE = 2000, HIT_TRACK = 3000, HIT_ISO = 4000 };
 
 static int inside(int x, int y, int w, int h)
 {
@@ -1404,6 +1576,14 @@ static int hit(void)
             if (slot_shown[i] >= 0 && inside(sx - 4, sy - 4, 56, 80))
                 return HIT_GAME + slot_shown[i];
         }
+    if (w == W_DISK)
+    {
+        static const unsigned char dx[3] = { 0, 7, 16 }, dw[3] = { 6, 8, 9 };
+
+        for (i = 0; i < 3; i++)
+            if (inside((p->c + 1 + dx[i]) * 8, (p->r + p->ch - 3) * 8, dw[i] * 8, 8))
+                return HIT_DBTN + i;
+    }
     if (w == W_DISK)
         for (i = 0; i < DISK_ROWS; i++)
             if (ftop + i < nfiles && inside((p->c + 1) * 8, (p->r + 3 + i) * 8, (p->cw - 2) * 8, 8))
@@ -1493,6 +1673,8 @@ static void step(void)
     move_pointer();
     if (click_age < 99)
         ++click_age;
+    if (del_age < 999)
+        ++del_age;
     if (win[W_CD].open && ++cd_poll >= 20)          /* the CD status, three times a second */
     {
         cd_poll = 0;
@@ -1586,11 +1768,20 @@ static void step(void)
         if (twice)
             cd_play_track(h - HIT_TRACK);
     }
+    else if (h >= HIT_DBTN && h < HIT_DBTN + 3)
+    {
+        if (h == HIT_DBTN)
+            file_open();
+        else if (h == HIT_DBTN + 1)
+            file_delete();
+        else
+            file_new_dir();
+    }
     else if (h >= HIT_FILE && h < HIT_FILE + MAX_FILES)
     {
         fcur = h - HIT_FILE;
-        if (twice && files[fcur].dir && f_chdir(files[fcur].name) == FR_OK)
-            read_dir();
+        if (twice)
+            file_open();
     }
 }
 
