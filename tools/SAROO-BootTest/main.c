@@ -1,5 +1,5 @@
 /*******************************************************************
-* SAROO-BootTest 1.0: the OS phase 1 spike. Tests saroo_dev.h 4 (API
+* SAROO-BootTest 1.1: the OS phase 1 spike. Tests saroo_dev.h 4 (API
 * level 2): the game list, covers, booting a game from a program, and
 * switching between the SAROO's CD drive and the console's own.
 *
@@ -14,6 +14,14 @@
 *******************************************************************/
 #include <jo/jo.h>
 #include "saroo_dev.h"
+
+#if defined(JO_320)
+# define BT_MODE "320"
+#elif defined(JO_CLOCK_FIX)
+# define BT_MODE "352 FIX"
+#else
+# define BT_MODE "352"
+#endif
 
 #define COVER_BUF   ((unsigned char *)0x00200000u)  /* low work RAM, unused by this program */
 #define COVER_SIZE  (0x400u + 512u * 256u)
@@ -99,7 +107,7 @@ static void draw(void)
 {
     int i;
 
-    jo_printf(1, 1, "SAROO-BOOTTEST 1.0  API LEVEL %d     ", level);
+    jo_printf(1, 1, "BOOTTEST 1.1 %s  API LEVEL %d   ", BT_MODE, level);
     if (level < 2)
     {
         jo_printf(1, 3, "NEEDS A SAROO WITH API LEVEL 2");
@@ -127,7 +135,7 @@ static void draw(void)
             jo_printf(1, 4 + i, "                          ");
     }
     jo_printf(1, 23, "%d GAMES  COVER %dX%d          ", games, cover_wh > 0 ? cover_wh >> 16 : 0, cover_wh > 0 ? cover_wh & 0xFFFF : 0);
-    jo_printf(1, 24, "A: BOOT  B: REAL CD DRIVE  L/R: CATEGORY");
+    jo_printf(1, 24, "A:BOOT  B:REAL CD DRIVE  L/R:CATEGORY");
     jo_printf(1, 26, "%s", status);
     if (cover_wh > 0)
         jo_sprite_draw3D(icon_id, 100, -10, 500);
@@ -210,7 +218,7 @@ void jo_main(void)
     if (level >= 2)
     {
         categories = saroo_category_count();
-        saroo_logf("BootTest 1.0: API level %d, %d categories\n", level, categories);
+        saroo_logf("BootTest 1.1 (%s): API level %d, %d categories\n", BT_MODE, level, categories);
         list();
     }
     jo_core_add_callback(step);
