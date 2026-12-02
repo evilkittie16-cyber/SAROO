@@ -60,6 +60,7 @@ typedef struct
     u32  vcopy;                                     /* where the game's copy was found (0: none) */
     u32  nrec, nrec_writes;                         /* VDP2 registers seen written by the game, and the writes */
     u32  rec_pc[8];                                 /* where the first traps landed (bit 0: its store found) */
+    u32  game_vbi;                                  /* the game's VBLANK-IN handler, run at level 14 (0: none seen) */
 } snap_t;
 
 #define SNAP        ((volatile snap_t *)0x223BF000u)
@@ -67,9 +68,11 @@ typedef struct
 
 frame_t         mon_frame;
 volatile u32    mon_busy;
+u32             mon_game_vbi;                       /* the game's VBLANK-IN handler, called by vbi_entry */
 u32             mon_stack[2048];
 extern u32      mon_bss_start[], mon_bss_end[];
-extern void     ginst_entry(void), sinst_entry(void), caddr_entry(void), daddr_entry(void), nmi_entry(void), ubr_entry(void);
+extern void     ginst_entry(void), sinst_entry(void), caddr_entry(void), daddr_entry(void), nmi_entry(void), ubr_entry(void),
+                vbi_entry(void);
 
 void *memset(void *d, int c, unsigned int n)
 {
@@ -1453,6 +1456,7 @@ static void snapshot(const frame_t *f)
     s->nrec_writes = nrec_writes;
     for (i = 0; i < 8; i++)
         s->rec_pc[i] = i < nrec_pc ? rec_pc[i] : 0;
+    s->game_vbi = mon_game_vbi;
     s->magic = SNAP_MAGIC;
 }
 
@@ -1488,6 +1492,22 @@ void mon_install(u32 vbr)
     ubc_apply();                                    /* the VDP2 register writes recorded from the start */
 }
 
+/* The game's VBLANK-IN handler (vector 0x40) run through vbi_entry (crt.S)
+   at interrupt level 14, so the VDP2 register writes it makes can be trapped
+   as they happen: put back in place whenever the game sets its own. */
+static void vbi_hook(u32 vbr)
+{
+    u32 v;
+
+    if (!readable(vbr + 0x100) || (vbr & 3))
+        return;
+    v = R32(vbr + 0x100);
+    if (v == (u32)vbi_entry || !v || (v & 1) || !readable(v))
+        return;
+    mon_game_vbi = v;
+    R32(vbr + 0x100) = (u32)vbi_entry;
+}
+
 /* from crt.S, with the game's state in f */
 void mon_main(frame_t *f)
 {
@@ -1496,6 +1516,7 @@ void mon_main(frame_t *f)
 
     mon_busy = 1;
     ubc_off();
+    vbi_hook(f->vbr);
     if (f->type == 12 && (brcr & 0x0080) && !watch_on)  /* the game wrote a VDP2 register: noted, and on */
     {
         int found = rec_trap(f), i;

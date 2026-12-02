@@ -131,7 +131,33 @@ ignore:
 	rte
 	nop
 
+! The game's VBLANK-IN handler, run at interrupt level 14 instead of 15. The
+! user break is a level-15 interrupt, so while a game's VBLANK handler (level
+! 15, where games copy their VDP2 registers) runs it can't come in, and its
+! traps for those writes land after the handler, too late to find the store.
+! Nothing else on the Saturn is at level 15, so 14 changes nothing else. A
+! frame (the game's handler, SR with I=14) is built on the stack above the
+! one the interrupt pushed, and rte goes to the handler; its own rte then
+! returns from the interrupt. mon_vbi_hook (mon.c) keeps the vector here.
+	.global	_vbi_entry
+_vbi_entry:
+	add	#-8, r15		! room for the frame: PC, SR
+	mov.l	r0, @-r15
+	mov.l	r1, @-r15		! r1, r0, PC, SR, then the interrupt's PC, SR
+	stc	sr, r0
+	and	#0x0F, r0		! I = 0 (S, T kept)
+	or	#0xE0, r0		! I = 14
+	mov.l	r0, @(12, r15)
+	mov.l	game_vbi_p, r0
+	mov.l	@r0, r0
+	mov.l	r0, @(8, r15)
+	mov.l	@r15+, r1
+	mov.l	@r15+, r0
+	rte
+	nop
+
 	.align	2
+game_vbi_p:	.long	_mon_game_vbi
 busy_p:		.long	_mon_busy
 frame_p:	.long	_mon_frame
 stack_p:	.long	_mon_stack + 8192

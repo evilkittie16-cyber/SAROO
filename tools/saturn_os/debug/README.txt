@@ -32,7 +32,11 @@ break controller's channel B traps each CPU write; not SCU DMA). At a stop
 it also looks in work RAM for a copy of them (SGL games keep one). Its own
 screen changes 34 registers, and only those are put back when the game runs
 on: from the recorded writes, else the copy. The VDP2 view and DEBUG.LOG say
-how many were recorded. While a watch is set, recording pauses.
+how many were recorded. While a watch is set, recording pauses. The user
+break is a level-15 interrupt, the level games' VBLANK handlers run at
+(where they copy their VDP2 registers), so the debugger runs the game's
+VBLANK-IN handler at level 14 instead (nothing else uses 15); otherwise the
+traps would wait until the handler ended.
 
 Breakpoints are an invalid instruction written over the game's code while it
 runs. A step puts them on the next instruction(s); code in the BIOS ROM is

@@ -108,6 +108,8 @@ int dbg_last_stop(char *buf, int size)
             p += jo_sprintf(p, " %08X%c", s[2 + 24 + 16 + 72 + 3 + i] & ~1u, (s[2 + 24 + 16 + 72 + 3 + i] & 1) ? '+' : '-');
         p += jo_sprintf(p, "\r\n");
     }
+    if (s[2 + 24 + 16 + 72 + 11])
+        p += jo_sprintf(p, "GAME'S VBLANK HANDLER %08X: RUN AT LEVEL 14 SO ITS WRITES CAN BE TRAPPED\r\n", s[2 + 24 + 16 + 72 + 11]);
     {
         const volatile unsigned short *v = (const volatile unsigned short *)(SNAP_BASE + (2 + 24 + 16) * 4);
         int r, k;
