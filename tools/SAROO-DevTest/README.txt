@@ -1,6 +1,9 @@
-SAROO-DevTest 1.6
+SAROO-DevTest 1.7
 =================
-Tests saroo_dev.h 3 (tools/saroo_dev) on a SAROO with the phase 5.1
+1.7: rebuilt with jo engine's clock change fix (on some boots the picture
+     rolled after the 352-pixel mode's clock switch); the tests are as in 1.6.
+
+Tests saroo_dev.h (tools/saroo_dev) on a SAROO with the phase 5.1 or later
 firmware: the function table and API level, saroo_log / saroo_logf, writing
 a 512 KB file to the SD card and reading it back (timed and checked),
 writing at an offset, a missing file (must fail, not hang), the FPGA's

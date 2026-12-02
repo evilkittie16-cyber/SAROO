@@ -166,3 +166,5 @@ console reset still finds the SAROO) and puts it back when done.
 
 1.12 (2026-12-02): release for phase 4. Refresh page row 8: RESETS now/at start, the reset line's level, and the memory map
 register now/at start (phase 4 layout: MAP 2 = SAROO in CS1, CS0 free RAM). Debug readouts of 1.11b removed.
+1.13 (2026-12-02): rebuilt with jo engine's clock change fix (on some boots the picture rolled after the 352-pixel
+mode's clock switch); the tests are as in 1.12.

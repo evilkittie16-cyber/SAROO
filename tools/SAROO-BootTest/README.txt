@@ -1,5 +1,10 @@
-SAROO-BootTest 1.0
+SAROO-BootTest 1.2
 ==================
+1.2: rebuilt with jo engine's clock change fix (on some boots the picture
+     rolled after the 352-pixel mode's clock switch).
+1.1: the build's video mode is shown in the title; the help line fits 40
+     columns.
+
 The OS phase 1 spike: a homebrew program that lists the games on the SD
 card, shows their covers and boots one, through saroo_dev.h 4 (API level 2,
 saturn-owned-sdram firmware with the OS calls).
