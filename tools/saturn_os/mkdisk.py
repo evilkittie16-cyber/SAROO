@@ -9,7 +9,7 @@ The SAROO's saroo_dev.h reads it as 512-byte sectors.
 
   python mkdisk.py create DISK.VHD [--size-mb 2047] [--label "SATURN OS"]
   python mkdisk.py put    DISK.VHD KERNEL.BIN path\\to\\0.bin   (add or replace)
-  python mkdisk.py ls     DISK.VHD
+  python mkdisk.py ls     DISK.VHD [FOLDER]
 
 Names are 8.3 (FAT short names) in the root directory; Windows can add
 anything else once it has mounted the image.
@@ -150,9 +150,27 @@ class Fat16:
         self.flush()
         print('%-12s %9d bytes, %d clusters' % (name.upper(), len(data), need))
 
-    def ls(self):
-        for i in range(0, len(self.dir), 32):
-            e = self.dir[i:i + 32]
+    def read_chain(self, c):
+        data = bytearray()
+        while 2 <= c < 0xFFF8:
+            data += self.read(self.data + (c - 2) * self.spc, self.spc)
+            c = self.entry(c)
+        return data
+
+    def ls(self, sub=None):
+        d = self.dir
+        if sub:                                         # one folder level below the root
+            for i in range(0, len(self.dir), 32):
+                e = self.dir[i:i + 32]
+                nm = (e[0:8].decode('ascii', 'replace').rstrip() +
+                      ('.' + e[8:11].decode('ascii', 'replace').rstrip() if e[8:11].strip() else ''))
+                if e[0] not in (0, 0xE5) and e[11] & 0x10 and nm.upper() == sub.strip('/\\').upper():
+                    d = self.read_chain(le16(e, 26))
+                    break
+            else:
+                raise SystemExit('no folder %s' % sub)
+        for i in range(0, len(d), 32):
+            e = d[i:i + 32]
             if e[0] == 0:
                 break
             if e[0] == 0xE5 or e[11] == 0x0F:
@@ -241,8 +259,8 @@ def main(a):
     elif len(a) == 4 and a[0] == 'put':
         with open(a[3], 'rb') as f:
             Fat16(a[1]).put(a[2], f.read())
-    elif len(a) == 2 and a[0] == 'ls':
-        Fat16(a[1]).ls()
+    elif len(a) in (2, 3) and a[0] == 'ls':
+        Fat16(a[1]).ls(a[2] if len(a) == 3 else None)
     else:
         print(__doc__)
         return 1

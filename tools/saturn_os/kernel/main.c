@@ -1,11 +1,12 @@
 /*******************************************************************
-* Saturn OS kernel 0.8 (phase 5): desktop, windows, CD player, settings, file manager.
+* Saturn OS kernel 0.9 (phase 5): desktop, windows, CD player, settings, file manager,
+* WAV player.
 *
 * Loaded by the boot loader from KERNEL.BIN on /SAROO/DISK.VHD (the SAROO
 * starts it at power-on and reset, phase 3). Desktop icons:
 *
 *   Hard disk   the files on DISK.VHD (FAT16, FatFs): [OPEN] shows text files,
-*               [DELETE] (click twice), [NEW DIR]
+*               [DELETE] (click twice), [NEW DIR]; WAV files open the player
 *   Games       a drawer window: a cover icon for every CD image on the SD
 *               card; open one to boot the game; reset during the game comes
 *               back here with the drawer open on that game (STATE.CFG)
@@ -33,8 +34,9 @@
 #include "saroo_dev.h"
 #include "ff.h"
 #include "cd.h"
+#include "wav.h"
 
-#define VERSION     "0.8"
+#define VERSION     "0.9"
 
 /* screen: 352 x 224 = 44 x 28 text cells of 8 x 8 */
 #define SCR_W       352
@@ -77,7 +79,7 @@
 #define T_YELLOW    JO_COLOR_INDEX_Yellow
 
 enum { I_DISK, I_GAMES, I_CD, I_SET, I_SAROO, N_ICONS };
-enum { W_DISK, W_GAMES, W_CD, W_SET, W_TEXT, N_WIN };
+enum { W_DISK, W_GAMES, W_CD, W_SET, W_TEXT, W_PLAY, N_WIN };
 
 typedef struct
 {
@@ -105,6 +107,7 @@ static window       win[N_WIN] =
     { 0, 8, 4, 35, 22, "CD DRIVE" },
     { 0, 9, 6, 34, 12, "SETTINGS" },
     { 0, 3, 2, 40, 25, "TEXT" },
+    { 0, 8, 9, 32, 9, "PLAYER" },
 };
 static int          order[N_WIN], nopen, dirty = 1;
 static signed char  cover[ROWS][COLS];              /* front-most window of each cell, -1 desktop */
@@ -127,7 +130,7 @@ static int          del_armed = -1, del_age;        /* [DELETE] waits for a seco
 /* text viewer */
 #define TEXT_MAX    16384
 #define TEXT_LINES  1200
-static char         text_buf[TEXT_MAX + 1], text_title[40];
+static char         text_buf[TEXT_MAX + 1], text_title[40], play_title[40];
 static unsigned short text_line[TEXT_LINES];
 static int          text_nlines, text_top;
 static unsigned int free_mb;
@@ -1177,6 +1180,37 @@ static void open_text(const char *name)
         set_status("SHOWING THE FIRST 16 KB");
 }
 
+static int has_ext(const char *n, const char *ext)  /* ext in capitals, 3 letters */
+{
+    const char *d = 0;
+    int k;
+
+    for (; *n; ++n)
+        if (*n == '.')
+            d = n + 1;
+    if (!d)
+        return 0;
+    for (k = 0; k < 3; k++)
+        if ((d[k] >= 'a' && d[k] <= 'z' ? d[k] - 32 : d[k]) != ext[k])
+            return 0;
+    return d[3] == 0;
+}
+
+static void open_wav(const char *name)
+{
+    int r = wav_open(name);
+
+    if (r != 0)
+    {
+        set_status(r == -3 ? "NOT A PCM WAV (8/16 BIT)" : "CAN'T OPEN THE FILE");
+        return;
+    }
+    copy_str(play_title, name, sizeof(play_title));
+    win[W_PLAY].title = play_title;
+    raise_win(W_PLAY);
+    wav_play();
+}
+
 static void file_open(void)
 {
     if (nfiles == 0)
@@ -1188,6 +1222,8 @@ static void file_open(void)
     }
     else if (is_text(files[fcur].name))
         open_text(files[fcur].name);
+    else if (has_ext(files[fcur].name, "WAV"))
+        open_wav(files[fcur].name);
     else
         set_status("NO VIEWER FOR THIS FILE YET");
 }
@@ -1258,6 +1294,19 @@ static void draw_text(void)
     put(W_TEXT, p->c + p->cw - 13, r + p->ch - 2, "<PREV  NEXT>", T_BLUE);
 }
 
+static void draw_play(void)
+{
+    window *p = &win[W_PLAY];
+    int c = p->c + 1, r = p->r;
+    unsigned int pos = wav_position_s(), len = wav_length_s();
+
+    put(W_PLAY, p->c + 2, r, cut(p->title, p->cw - 4), title_color(W_PLAY));
+    put(W_PLAY, c, r + 2, wav_info(), T_BLACK);
+    putf(W_PLAY, c, r + 4, T_BLACK, "%s  %02u:%02u / %02u:%02u", wav_is_playing() ? "PLAYING" : "STOPPED",
+         pos / 60, pos % 60, len / 60, len % 60);
+    put(W_PLAY, c, r + 6, "[PLAY] [PAUSE] [STOP]", T_BLUE);
+}
+
 static void draw(void)
 {
     int i;
@@ -1279,6 +1328,8 @@ static void draw(void)
             draw_set();
         else if (order[i] == W_TEXT)
             draw_text();
+        else if (order[i] == W_PLAY)
+            draw_play();
         else
             draw_cd();
     text_end();
@@ -1309,6 +1360,8 @@ static void close_win(int w)
         save_state(0);
     if (w == W_CD)
         cd_back_to_saroo();
+    if (w == W_PLAY)
+        wav_close();
     drop_win(w);
 }
 
@@ -1425,6 +1478,7 @@ static void back(void)
 
 static void boot_game(void)
 {
+    wav_close();
     save_state(1);
     saroo_logf("Saturn OS %s: booting %s\n", VERSION, gname[gcur]);
     set_status("BOOTING...");
@@ -1501,7 +1555,7 @@ static void cd_button(int b)
 /* input */
 
 enum { HIT_NONE = -1, HIT_DESK = 100, HIT_TITLE = 200, HIT_CLOSE = 300, HIT_PREV = 400, HIT_NEXT = 500,
-       HIT_BODY = 600, HIT_MOUNT = 700, HIT_CDBTN = 800, HIT_SET = 900, HIT_DBTN = 950, HIT_GAME = 1000, HIT_FILE = 2000, HIT_TRACK = 3000, HIT_ISO = 4000 };
+       HIT_BODY = 600, HIT_MOUNT = 700, HIT_CDBTN = 800, HIT_SET = 900, HIT_DBTN = 950, HIT_PBTN = 970, HIT_GAME = 1000, HIT_FILE = 2000, HIT_TRACK = 3000, HIT_ISO = 4000 };
 
 static int inside(int x, int y, int w, int h)
 {
@@ -1576,6 +1630,14 @@ static int hit(void)
             if (slot_shown[i] >= 0 && inside(sx - 4, sy - 4, 56, 80))
                 return HIT_GAME + slot_shown[i];
         }
+    if (w == W_PLAY)
+    {
+        static const unsigned char px[3] = { 0, 7, 15 }, pw[3] = { 6, 7, 6 };
+
+        for (i = 0; i < 3; i++)
+            if (inside((p->c + 1 + px[i]) * 8, (p->r + 6) * 8, pw[i] * 8, 8))
+                return HIT_PBTN + i;
+    }
     if (w == W_DISK)
     {
         static const unsigned char dx[3] = { 0, 7, 16 }, dw[3] = { 6, 8, 9 };
@@ -1675,6 +1737,7 @@ static void step(void)
         ++click_age;
     if (del_age < 999)
         ++del_age;
+    wav_step();
     if (win[W_CD].open && ++cd_poll >= 20)          /* the CD status, three times a second */
     {
         cd_poll = 0;
@@ -1767,6 +1830,15 @@ static void step(void)
         cd_sel = h - HIT_TRACK - 1;
         if (twice)
             cd_play_track(h - HIT_TRACK);
+    }
+    else if (h >= HIT_PBTN && h < HIT_PBTN + 3)
+    {
+        if (h == HIT_PBTN)
+            wav_play();
+        else if (h == HIT_PBTN + 1)
+            wav_pause();
+        else
+            wav_stop();
     }
     else if (h >= HIT_DBTN && h < HIT_DBTN + 3)
     {
