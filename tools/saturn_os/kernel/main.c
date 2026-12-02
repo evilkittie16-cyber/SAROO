@@ -16,7 +16,8 @@
 *               console's own drive; track list, play, pause, stop;
 *               [FILES] shows a data disc's folders and files (ISO9660)
 *   Settings    desktop colour, pointer speed, backdrop and its style (fit,
-*               fill, stretch, centre, tile), screen (320 or 352 x 224 or
+*               fill, stretch, centre, tile), TV edge (SAFE: a row and a
+*               column in from the edges, for TVs that crop), screen (320 or 352 x 224 or
 *               240), game start (reset or fast); [SAVE] writes SETTINGS.CFG
 *               (a new screen mode restarts the OS in place, in about a
 *               second: the pixel clock change resets the video chips)
@@ -51,7 +52,7 @@
 #include "mod.h"
 #include "cmem.h"
 
-#define VERSION     "0.17"
+#define VERSION     "0.18"
 
 /* screen: 320 or 352 x 224 or 240 (Settings), text cells of 8 x 8: up to 44 x 30 */
 #define COLS_MAX    44
@@ -86,7 +87,12 @@ extern char         _etext[], _edata[];                 /* the linker's __etext,
 #define MAX_FILES   200
 #define DISK_ROWS   15
 #define CD_ROWS     11
-#define ICON_Y(i)   (8 + (i) * 40)                  /* desktop icon tops */
+/* TV EDGE = SAFE (set_edge 1): everything a row and a column in from the edges, for TVs that crop the picture */
+#define EDGE        set_edge
+#define TOP_ROW     EDGE                            /* the menu bar */
+#define STATUS_ROW  (ROWS - 1 - EDGE)
+#define ICON_X      (16 + EDGE * 8)
+#define ICON_Y(i)   (8 + EDGE * 8 + (i) * (EDGE ? 38 : 40))     /* desktop icon tops */
 
 #define THUMBS      ((jo_color *)0x22100000u)       /* cart RAM (CS0), past the reset copy */
 #define COVER_BUF   ((unsigned char *)0x00200000u)  /* low work RAM */
@@ -137,9 +143,9 @@ static char         label[24], status[44];
 static window       win[N_WIN] =
 {
     { 0, 9, 3, 34, 22, "HARD DISK" },
-    { 0, 7, 1, 37, 26, "GAMES" },
+    { 0, 7, 1, 37, 25, "GAMES" },
     { 0, 8, 4, 35, 22, "CD DRIVE" },
-    { 0, 9, 3, 34, 20, "SETTINGS" },
+    { 0, 9, 3, 34, 22, "SETTINGS" },
     { 0, 3, 2, 40, 25, "TEXT" },
     { 0, 8, 9, 32, 9, "PLAYER" },
     { 0, 2, 1, 40, 26, "PICTURE" },
@@ -207,8 +213,8 @@ static int          niso, iso_files, iso_sel, iso_top, iso_depth;
 static unsigned int iso_dir_lba[ISO_DEPTH], iso_dir_size[ISO_DEPTH];
 static char         iso_path[64];
 
-/* settings (SETTINGS.CFG: COLOUR=n, POINTER=n, FASTSTART=n, SCREEN=n, STYLE=n, BACKDROP=path) */
-static int          set_colour, set_ptr = 1, set_fast, set_screen = 1, cur_screen = 1, restarted, set_style = PIC_FIT;
+/* settings (SETTINGS.CFG: COLOUR=n, POINTER=n, FASTSTART=n, SCREEN=n, STYLE=n, EDGE=n, BACKDROP=path) */
+static int          set_colour, set_ptr = 1, set_fast, set_screen = 1, cur_screen = 1, restarted, set_style = PIC_FIT, set_edge;
 static char         set_backdrop[96], pic_file[96];
 static const char  *const style_names[PIC_STYLES] = { "FIT", "FILL", "STRETCH", "CENTRE", "TILE" };
 
@@ -567,13 +573,13 @@ static void gad_item(int owner, int c, int r, int w, const char *text, int hit)
 }
 
 /* a menu title on the screen's title line: shown pressed while its menu is open */
-static void gad_mtitle(int c, const char *text, int hit, int open)
+static void gad_mtitle(int c, int r, const char *text, int hit, int open)
 {
-    gadget *g = gad_add(-1, G_MTITLE, hit, c * 8, 0, (jo_strlen(text) + 2) * 8, 8);
+    gadget *g = gad_add(-1, G_MTITLE, hit, c * 8, r * 8, (jo_strlen(text) + 2) * 8, 8);
 
     if (g)
         g->state = open;
-    put(-1, c + 1, 0, text, open ? T_BLACK : T_WHITE);
+    put(-1, c + 1, r, text, open ? T_BLACK : T_WHITE);
 }
 
 static int gad_same(const gadget *a, const gadget *b)
@@ -716,11 +722,11 @@ static void draw_frames(void)
     if (backdrop_ok)
     {
         jo_dma_copy(BACKDROP, NBG1_VRAM, 1024u * (unsigned int)SCR_H);
-        fill(0, 0, SCR_W, 8, desk_cols[set_colour]);                       /* the title line */
+        fill(0, TOP_ROW * 8, SCR_W, 8, desk_cols[set_colour]);             /* the title line */
         for (i = 0; i < N_ICONS; i++)                                       /* the icon names */
-            fill(8, (ICON_Y(i) + 34) / 8 * 8, (int)jo_strlen(icon_name[i]) * 8, 8, desk_cols[set_colour]);
+            fill(8 + EDGE * 8, (ICON_Y(i) + 34) / 8 * 8, (int)jo_strlen(icon_name[i]) * 8, 8, desk_cols[set_colour]);
         if (status[0])
-            fill(0, (ROWS - 1) * 8, (int)jo_strlen(status) * 8, 8, desk_cols[set_colour]);
+            fill(EDGE * 8, STATUS_ROW * 8, (int)jo_strlen(status) * 8, 8, desk_cols[set_colour]);
     }
     for (i = 0; i < ngads_drawn; i++)                                       /* the menu titles */
         if (gads_drawn[i].win < 0)
@@ -1008,6 +1014,7 @@ static void load_settings(void)
     set_ptr = setting(buf, "POINTER", 1, 2);
     set_fast = setting(buf, "FASTSTART", 0, 1);
     set_screen = setting(buf, "SCREEN", 1, 3);
+    set_edge = setting(buf, "EDGE", 0, 1);
     set_style = setting(buf, "STYLE", PIC_FIT, PIC_STYLES - 1);
     setting_str(buf, "BACKDROP", set_backdrop, sizeof(set_backdrop));
 }
@@ -1033,8 +1040,8 @@ static int save_settings(void)
 
     if (!mounted || cd_real)
         return -1;
-    jo_sprintf(buf, "COLOUR=%d\r\nPOINTER=%d\r\nFASTSTART=%d\r\nSCREEN=%d\r\nSTYLE=%d\r\nBACKDROP=%s\r\n",
-               set_colour, set_ptr, set_fast, set_screen, set_style, set_backdrop);
+    jo_sprintf(buf, "COLOUR=%d\r\nPOINTER=%d\r\nFASTSTART=%d\r\nSCREEN=%d\r\nSTYLE=%d\r\nEDGE=%d\r\nBACKDROP=%s\r\n",
+               set_colour, set_ptr, set_fast, set_screen, set_style, set_edge, set_backdrop);
     if (f_open(&f, "/SETTINGS.CFG", FA_WRITE | FA_CREATE_ALWAYS) != FR_OK)
         return -1;
     f_write(&f, buf, jo_strlen(buf), &n);
@@ -1219,8 +1226,8 @@ static void open_menu(int m)
     menu_open = m;
     p->cw = w + 4;
     p->ch = n + 2;
-    p->c = menu_col[m] + p->cw > COLS ? COLS - p->cw : menu_col[m];
-    p->r = 1;
+    p->c = menu_col[m] + EDGE + p->cw > COLS ? COLS - p->cw : menu_col[m] + EDGE;
+    p->r = TOP_ROW + 1;
     raise_win(W_MENU);
 }
 
@@ -1306,22 +1313,22 @@ static void draw_desktop(void)
     {
         int y = ICON_Y(i);
 
-        sprite_for(-1, icon_id[i], 16, y, ICON, ICON, 500);
+        sprite_for(-1, icon_id[i], ICON_X, y, ICON, ICON, 500);
         if (i == desk_sel)
-            sprite_for(-1, dframe_id, 8, y - 4, 48, 44, 510);
-        put(-1, 1, (y + 34) / 8, icon_name[i], i == desk_sel ? T_YELLOW : T_WHITE);
+            sprite_for(-1, dframe_id, ICON_X - 8, y - 2, 48, 44, 510);  /* (2 down: clear of the name above) */
+        put(-1, 1 + EDGE, (y + 34) / 8, icon_name[i], i == desk_sel ? T_YELLOW : T_WHITE);
     }
     for (i = 0; i < N_MENUS; i++)                   /* the menu bar */
-        gad_mtitle(menu_col[i], menu_title[i], HIT_MTITLE + i, menu_open == i);
+        gad_mtitle(menu_col[i] + EDGE, TOP_ROW, menu_title[i], HIT_MTITLE + i, menu_open == i);
     {
         unsigned int tenths = cmem_free_bytes() / 104858u;     /* free cart RAM, in 0.1 MB */
         char buf[16];
 
         jo_sprintf(buf, "%u.%u MB FREE", tenths / 10u, tenths % 10u);
-        put(-1, COLS - jo_strlen(buf), 0, buf, T_WHITE);
+        put(-1, COLS - EDGE - jo_strlen(buf), TOP_ROW, buf, T_WHITE);
     }
     if (status[0])
-        put(-1, 0, ROWS - 1, status, T_YELLOW);
+        put(-1, EDGE, STATUS_ROW, status, T_YELLOW);
 }
 
 static int title_color(int w)
@@ -1377,7 +1384,7 @@ static void draw_games(void)
             sprite_for(W_GAMES, frame_id, x - 4, y - 4, FR_W, FR_H, 510);
         put(W_GAMES, x / 8, (y + 64) / 8 + 1, cut(gname[g], 6), g == gcur ? T_BLUE : T_BLACK);
     }
-    put(W_GAMES, c, r + p->ch - 4, ngames ? cut(gname[gcur], p->cw - 2) : "NO GAMES FOUND", T_BLACK);
+    put(W_GAMES, c, r + p->ch - 3, ngames ? cut(gname[gcur], p->cw - 2) : "NO GAMES FOUND", T_BLACK);
     putf(W_GAMES, c, r + p->ch - 2, T_BLACK, "PAGE %d/%d", gcur / PAGE + 1, (ngames + PAGE - 1) / PAGE);
     gad_button(W_GAMES, c + 12, r + p->ch - 2, "<", HIT_PREV + W_GAMES, 0);
     gad_button(W_GAMES, c + 16, r + p->ch - 2, ">", HIT_NEXT + W_GAMES, 0);
@@ -1654,7 +1661,9 @@ static void draw_set(void)
     gad_cycle(W_SET, c + 15, r + 6, 16, screen_names[set_screen], HIT_SET + 4);
     if (set_screen != cur_screen)
         put(W_SET, c, r + 7, "SAVE SWITCHES THE SCREEN", T_BLACK);
-    put(W_SET, c, r + 9, "BACKDROP", T_BLACK);
+    put(W_SET, c, r + 9, "TV EDGE", T_BLACK);
+    gad_cycle(W_SET, c + 15, r + 9, 16, set_edge ? "SAFE" : "FULL", HIT_SET + 12);
+    put(W_SET, c, r + 11, "BACKDROP", T_BLACK);
     if (set_backdrop[0])
     {
         const char *b = set_backdrop, *s;
@@ -1662,19 +1671,19 @@ static void draw_set(void)
         for (s = b; *s; s++)                        /* the file name, without its folders */
             if (*s == '/')
                 b = s + 1;
-        put(W_SET, c + 10, r + 9, cut(b, 15), T_BLACK);
-        gad_button(W_SET, c + 26, r + 9, "OFF", HIT_SET + 10, 0);
+        put(W_SET, c + 10, r + 11, cut(b, 15), T_BLACK);
+        gad_button(W_SET, c + 26, r + 11, "OFF", HIT_SET + 10, 0);
     }
     else
-        put(W_SET, c + 10, r + 9, "NONE", T_BLACK);
-    put(W_SET, c, r + 11, "BACKDROP STYLE", T_BLACK);
-    gad_cycle(W_SET, c + 15, r + 11, 16, style_names[set_style], HIT_SET + 6);
-    put(W_SET, c, r + 12, "SET IT FROM THE PICTURE VIEWER", T_BLACK);
-    gad_check(W_SET, c, r + 14, "FAST GAME START", set_fast, HIT_SET + 8);
-    put(W_SET, c, r + 15, set_fast ? "NO RESET: TRY IT PER GAME" : "OFF: THE CONSOLE RESETS (SAFE)", T_BLACK);
+        put(W_SET, c + 10, r + 11, "NONE", T_BLACK);
+    put(W_SET, c, r + 13, "BACKDROP STYLE", T_BLACK);
+    gad_cycle(W_SET, c + 15, r + 13, 16, style_names[set_style], HIT_SET + 6);
+    put(W_SET, c, r + 14, "SET IT FROM THE PICTURE VIEWER", T_BLACK);
+    gad_check(W_SET, c, r + 16, "FAST GAME START", set_fast, HIT_SET + 8);
+    put(W_SET, c, r + 17, set_fast ? "NO RESET: TRY IT PER GAME" : "OFF: THE CONSOLE RESETS (SAFE)", T_BLACK);
     if (set_fast && level < 4)
-        put(W_SET, c, r + 16, "FAST NEEDS SAROO API LEVEL 4", T_BLACK);
-    gad_button(W_SET, c, r + 18, "SAVE", HIT_SET + 11, 0);
+        put(W_SET, c, r + 18, "FAST NEEDS SAROO API LEVEL 4", T_BLACK);
+    gad_button(W_SET, c, r + 20, "SAVE", HIT_SET + 11, 0);
 }
 
 /* ---- file manager ---- */
@@ -2352,10 +2361,14 @@ static void fit_windows(void)
 
         if (w->cw > COLS)
             w->cw = COLS;
-        if (w->c + w->cw > COLS)
-            w->c = COLS - w->cw;
-        if (w->r + w->ch > ROWS - 1)                /* the status line stays free */
-            w->r = ROWS - 1 - w->ch > 0 ? ROWS - 1 - w->ch : 0;
+        if (w->c + w->cw > COLS - EDGE)             /* inside the margins (SAFE: a column each side) */
+            w->c = COLS - EDGE - w->cw;
+        if (w->c < EDGE)
+            w->c = w->cw <= COLS - 2 * EDGE ? EDGE : 0;
+        if (w->r + w->ch > STATUS_ROW)              /* the status line stays free if it can */
+            w->r = STATUS_ROW - w->ch;
+        if (w->r < TOP_ROW + 1)                     /* below the menu bar (a tall one covers the status line) */
+            w->r = TOP_ROW + 1;
     }
 }
 
@@ -2441,7 +2454,7 @@ static int hit(void)
             if (gads[i].win < 0 && inside(gads[i].x, gads[i].y, gads[i].hw, gads[i].h))
                 return gads[i].hit;
         for (i = 0; i < N_ICONS; i++)
-            if (inside(4, ICON_Y(i) - 4, 56, 40))
+            if (inside(ICON_X - 12, ICON_Y(i) - 2, 56, 40))
                 return HIT_DESK + i;
         return HIT_NONE;
     }
@@ -2554,14 +2567,14 @@ static void drag_step(void)
         drag = -1;
         return;
     }
-    if (c < 0)
-        c = 0;
     if (c > COLS - p->cw)
         c = COLS - p->cw;
-    if (r < 1)
-        r = 1;
-    if (r > ROWS - 2)
-        r = ROWS - 2;
+    if (c < 0)
+        c = 0;
+    if (r < TOP_ROW + 1)                            /* not over the menu bar */
+        r = TOP_ROW + 1;
+    if (r > STATUS_ROW - 1)                         /* its title bar stays on screen */
+        r = STATUS_ROW - 1;
     if (c != p->c || r != p->r)
     {
         p->c = c;
@@ -2639,8 +2652,8 @@ static void step(void)
         int m;
 
         for (m = 0; m < N_MENUS; m++)               /* moving across the titles switches menus */
-            if (m != menu_open && ptr_y < 8 && ptr_x >= menu_col[m] * 8 &&
-                ptr_x < (menu_col[m] + jo_strlen(menu_title[m]) + 2) * 8)
+            if (m != menu_open && ptr_y >= TOP_ROW * 8 && ptr_y < TOP_ROW * 8 + 8 && ptr_x >= (menu_col[m] + EDGE) * 8 &&
+                ptr_x < (menu_col[m] + EDGE + jo_strlen(menu_title[m]) + 2) * 8)
                 open_menu(m);
         if (jo_is_input_key_down(0, JO_KEY_B) || jo_is_input_key_down(0, JO_KEY_C) || jo_is_pad1_key_down(JO_KEY_START))
         {
@@ -2720,7 +2733,7 @@ static void step(void)
         if (twice)
             boot_game();
     }
-    else if (h >= HIT_SET && h < HIT_SET + 12)
+    else if (h >= HIT_SET && h < HIT_SET + 14)
     {
         int b = h - HIT_SET;
 
@@ -2742,6 +2755,12 @@ static void step(void)
         }
         else if (b == 8 || b == 9)
             set_fast ^= 1;
+        else if (b == 12 || b == 13)                /* TV EDGE: the margins at once */
+        {
+            set_edge ^= 1;
+            fit_windows();
+            dirty = 1;
+        }
         else if (b == 10)
         {
             set_backdrop[0] = 0;
