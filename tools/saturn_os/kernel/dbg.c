@@ -100,6 +100,14 @@ int dbg_last_stop(char *buf, int size)
     /* then: the registers the game was seen writing (these beat the copy), and its writes */
     p += jo_sprintf(p, "RECORDED FROM THE GAME'S WRITES: %u REGISTERS, %u WRITES\r\n",
                     s[2 + 24 + 16 + 72 + 1], s[2 + 24 + 16 + 72 + 2]);
+    /* then: where the first traps landed (bit 0 set: the store behind it was found) */
+    if (s[2 + 24 + 16 + 72 + 3])
+    {
+        p += jo_sprintf(p, "TRAPS AT (+: STORE FOUND)");
+        for (i = 0; i < 8 && s[2 + 24 + 16 + 72 + 3 + i]; i++)
+            p += jo_sprintf(p, " %08X%c", s[2 + 24 + 16 + 72 + 3 + i] & ~1u, (s[2 + 24 + 16 + 72 + 3 + i] & 1) ? '+' : '-');
+        p += jo_sprintf(p, "\r\n");
+    }
     {
         const volatile unsigned short *v = (const volatile unsigned short *)(SNAP_BASE + (2 + 24 + 16) * 4);
         int r, k;

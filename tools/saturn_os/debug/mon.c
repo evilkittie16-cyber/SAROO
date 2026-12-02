@@ -59,6 +59,7 @@ typedef struct
     u16  vregs[0x90];                               /* the VDP2 registers as read at the stop (or from the game's copy) */
     u32  vcopy;                                     /* where the game's copy was found (0: none) */
     u32  nrec, nrec_writes;                         /* VDP2 registers seen written by the game, and the writes */
+    u32  rec_pc[8];                                 /* where the first traps landed (bit 0: its store found) */
 } snap_t;
 
 #define SNAP        ((volatile snap_t *)0x223BF000u)
@@ -424,54 +425,172 @@ static void rec_put(u32 a, u16 v)
     rec[o] = v;
 }
 
-static int rec_store(const frame_t *f, u32 pc)      /* 1: a word or long store to the VDP2 registers at pc */
+/* The trap comes a few instructions after the store, and never between a
+   branch and its delay slot: in a copy loop it lands at the loop's top or
+   exit, with the pointer already moved on (Metal Slug: mov.w r2,@r4; bf/s;
+   add #2,r4). So the store is looked for around the trap, and the
+   instructions run since it are replayed for the registers it used: an
+   add #imm to its pointer is taken off again; any other change to the
+   pointer or the value, and that write is skipped rather than guessed. */
+#define REC_BACK    8                               /* instructions looked at before the trap */
+#define REC_AHEAD   5                               /* and from it on (a loop's top) */
+static u32  rec_pc[8];                              /* the first places traps landed, for DEBUG.LOG */
+static int  nrec_pc;
+
+/* what op does to register r: 0 nothing, 1 changes it, 2 adds *imm to it */
+static int reg_effect(u16 op, u32 r, s32 *imm)
+{
+    u32 n = (op >> 8) & 15, m = (op >> 4) & 15, lo = op & 15, lb = op & 255;
+
+    switch (op >> 12)
+    {
+    case 0x0:
+        if (n != r)                                 /* mov.x @(R0,Rm),Rn; stc; sts; movt */
+            return 0;
+        return lo == 0xC || lo == 0xD || lo == 0xE || lb == 0x02 || lb == 0x12 || lb == 0x22 ||
+               lb == 0x0A || lb == 0x1A || lb == 0x2A || lb == 0x29;
+    case 0x2:
+        if (n == r && (lo == 4 || lo == 5 || lo == 6))
+        {
+            *imm = lo == 4 ? -1 : lo == 5 ? -2 : -4;
+            return 2;
+        }
+        return n == r && (lo == 9 || lo == 0xA || lo == 0xB || lo == 0xD);
+    case 0x3:
+        return n == r && (lo == 4 || lo == 8 || lo == 0xA || lo == 0xB || lo == 0xC || lo == 0xE || lo == 0xF);
+    case 0x4:
+        if (n != r)
+            return 0;
+        if (lb == 0x02 || lb == 0x03 || lb == 0x12 || lb == 0x13 || lb == 0x22 || lb == 0x23)
+        {
+            *imm = -4;
+            return 2;
+        }
+        if (lb == 0x06 || lb == 0x07 || lb == 0x16 || lb == 0x17 || lb == 0x26 || lb == 0x27)
+        {
+            *imm = 4;
+            return 2;
+        }
+        return lb == 0x00 || lb == 0x01 || lb == 0x04 || lb == 0x05 || lb == 0x08 || lb == 0x09 ||
+               lb == 0x10 || lb == 0x18 || lb == 0x19 || lb == 0x20 || lb == 0x21 || lb == 0x24 ||
+               lb == 0x25 || lb == 0x28 || lb == 0x29 || lo == 0xF;
+    case 0x5:
+    case 0x9:
+    case 0xD:
+    case 0xE:
+        return n == r;
+    case 0x6:
+        if (n == r)
+            return 1;
+        if (m == r && (lo == 4 || lo == 5 || lo == 6))
+        {
+            *imm = lo == 4 ? 1 : lo == 5 ? 2 : 4;
+            return 2;
+        }
+        return 0;
+    case 0x7:
+        if (n != r)
+            return 0;
+        *imm = (s8)(op & 255);
+        return 2;
+    case 0x8:
+        return r == 0 && (n == 4 || n == 5);
+    case 0xC:
+        return r == 0 && ((n >= 4 && n <= 7) || n == 9 || n == 0xA || n == 0xB);
+    default:
+        return 0;
+    }
+}
+
+static int replay(u32 from, u32 to, u32 base, int vreg, int xreg, s32 *delta)    /* 0: can't tell */
+{
+    u32 pc;
+
+    for (pc = from; pc != to; pc += 2)
+    {
+        u16 o;
+        s32 imm = 0;
+        int e;
+
+        if (!readable(pc) || pc - from > 64)
+            return 0;
+        o = CODE(pc);
+        if (base < 16)
+        {
+            e = reg_effect(o, base, &imm);
+            if (e == 1)
+                return 0;
+            if (e == 2)
+                *delta += imm;
+        }
+        if (reg_effect(o, (u32)vreg, &imm) || (xreg >= 0 && reg_effect(o, (u32)xreg, &imm)))
+            return 0;
+    }
+    return 1;
+}
+
+/* the store at s, then the instructions from..to and from2..to2 (not
+   including the ends): 1 if it was a word or long store to the VDP2
+   registers, recorded */
+static int rec_store(const frame_t *f, u32 s, u32 from, u32 to, u32 from2, u32 to2)
 {
     u16 op;
-    u32 n, m, a, v;
-    int lng;
+    u32 n, m, a, v, x, base;
+    int lng, vreg, xreg;
+    s32 delta = 0;
 
-    if (!readable(pc) || (pc & 1))
+    if (!readable(s) || !readable(s + 1) || (s & 1))
         return 0;
-    op = CODE(pc);
+    op = CODE(s);
     n = (op >> 8) & 15;
     m = (op >> 4) & 15;
-    v = f->r[m];
+    vreg = (int)m;
+    xreg = -1;
+    x = 0;
     switch (op >> 12)
     {
     case 0x2:                                       /* mov.w/l Rm,@Rn and @-Rn (Rn already decremented) */
         if ((op & 15) != 1 && (op & 15) != 2 && (op & 15) != 5 && (op & 15) != 6)
             return 0;
-        a = f->r[n];
+        base = n;
         lng = (op & 15) == 2 || (op & 15) == 6;
         break;
     case 0x0:                                       /* mov.w/l Rm,@(R0,Rn) */
         if ((op & 15) != 5 && (op & 15) != 6)
             return 0;
-        a = f->r[0] + f->r[n];
+        base = n;
+        xreg = 0;
         lng = (op & 15) == 6;
         break;
     case 0x1:                                       /* mov.l Rm,@(disp,Rn) */
-        a = f->r[n] + (op & 15u) * 4;
+        base = n;
+        x = (op & 15u) * 4;
         lng = 1;
         break;
     case 0x8:                                       /* mov.w R0,@(disp,Rn) */
         if (n != 1)
             return 0;
-        a = f->r[m] + (op & 15u) * 2;
-        v = f->r[0];
+        base = m;
+        x = (op & 15u) * 2;
+        vreg = 0;
         lng = 0;
         break;
     case 0xC:                                       /* mov.w/l R0,@(disp,GBR) */
         if (n != 1 && n != 2)
             return 0;
         lng = n == 2;
-        a = f->gbr + (op & 255u) * (lng ? 4u : 2u);
-        v = f->r[0];
+        base = 16;                                  /* GBR: no instruction here changes it */
+        x = (op & 255u) * (lng ? 4u : 2u);
+        vreg = 0;
         break;
     default:
         return 0;
     }
-    if ((a & 0x1FFFFE00u) != 0x05F80000u)
+    if (!replay(from, to, base, vreg, xreg, &delta) || !replay(from2, to2, base, vreg, xreg, &delta))
+        return 0;                                   /* (replayed: what changed the registers since) */
+    a =(base < 16 ? f->r[base] : f->gbr) - (u32)delta + x + (xreg >= 0 ? f->r[0] : 0u);
+    v = f->r[vreg];
+    if ((a & 0x1FFFFE00u) != 0x05F80000u || (a & 0x1FFu) >= N_VREGS * 2u)
         return 0;
     if (lng)
     {
@@ -481,6 +600,41 @@ static int rec_store(const frame_t *f, u32 pc)      /* 1: a word or long store t
     else
         rec_put(a, (u16)v);
     return 1;
+}
+
+static int rec_trap(const frame_t *f)               /* the store behind this trap: 1 if found and recorded */
+{
+    u32 t = f->pc, s, b, e, top;
+    int k;
+
+    for (k = 1; k <= REC_BACK; k++)                 /* before the trap: it ran, then everything up to the trap */
+        if (rec_store(f, t - (u32)k * 2, t - (u32)k * 2 + 2, t, t, t))
+            return 1;
+    for (k = 0; k < REC_AHEAD; k++)                 /* from the trap on: a loop's store, then its branch back */
+    {
+        u16 o;
+
+        s = t + (u32)k * 2;
+        for (b = s + 2; b < s + 12 && readable(b + 3); b += 2)
+        {
+            o = CODE(b);
+            if ((o & 0xFD00) == 0x8D00 || (o & 0xFD00) == 0x8900 || (o >> 12) == 0xA)
+                break;                              /* bt(/s), bf(/s), bra: a branch with its target known */
+        }
+        if (b >= s + 12 || !readable(b + 3))
+            continue;
+        o = CODE(b);
+        if ((o >> 12) == 0xA)
+            top = b + 4 + (u32)(((s32)((u32)o << 20)) >> 19);
+        else
+            top = b + 4 + (u32)((s32)(s8)(o & 255) * 2);
+        e = b + ((o & 0x0400) || (o >> 12) == 0xA ? 4u : 2u);   /* delayed: the slot too */
+        if (top > t || top + 64 < t)                /* back to the loop's top, at or before the trap */
+            continue;
+        if (rec_store(f, s, s + 2, e, top, t))      /* the rest of the loop, then its top up to the trap */
+            return 1;
+    }
+    return 0;
 }
 
 static void screen_on(void)
@@ -956,16 +1110,13 @@ static void draw(const frame_t *f)
     {
         if (vreadable > 0)
             p = s_cpy(b, "VDP2 REGISTERS: READ BACK");
-        else if (nrec)                              /* how many the game was seen writing, then the copy */
+        else if (nrec_writes)                       /* how many the game was seen writing, of its writes */
         {
             p = s_cpy(b, "VDP2: ");
             p = s_dec(p, nrec);
-            p = s_cpy(p, " RECORDED");
-            if (vcopy)
-            {
-                p = s_cpy(p, ", COPY ");
-                p = s_hex(p, vcopy, 8);
-            }
+            p = s_cpy(p, " REGS RECORDED, ");
+            p = s_dec(p, (s32)nrec_writes);
+            p = s_cpy(p, " WRITES");
         }
         else if (vcopy)
         {
@@ -1300,6 +1451,8 @@ static void snapshot(const frame_t *f)
     s->vcopy = vcopy;
     s->nrec = (u32)nrec;
     s->nrec_writes = nrec_writes;
+    for (i = 0; i < 8; i++)
+        s->rec_pc[i] = i < nrec_pc ? rec_pc[i] : 0;
     s->magic = SNAP_MAGIC;
 }
 
@@ -1345,8 +1498,12 @@ void mon_main(frame_t *f)
     ubc_off();
     if (f->type == 12 && (brcr & 0x0080) && !watch_on)  /* the game wrote a VDP2 register: noted, and on */
     {
-        if (!rec_store(f, f->pc - 2))
-            rec_store(f, f->pc - 4);
+        int found = rec_trap(f), i;
+
+        for (i = 0; i < nrec_pc && rec_pc[i] != (f->pc | (u32)found); i++)
+            ;
+        if (i == nrec_pc && nrec_pc < 8)
+            rec_pc[nrec_pc++] = f->pc | (u32)found;     /* (bit 0: a store was found for it) */
         nrec_writes++;
         if (!(ubc_step && (brcr & 0x8000)))
         {
