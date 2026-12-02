@@ -559,13 +559,22 @@ void crash_dump(REGS *r, int type)
 	if(busy)
 		while(1);
 	busy = 1;
-	/* red: colour 0 and the VDP2 back screen colour (most programs' background;
-	   jo engine's black screen is the back screen), and the display on */
-	REG16(0x25f00000) = 0x001f;
+	/* red screen: interrupts off (so the program's vblank code can't undo it),
+	   every background layer and the sprites off, a single back screen colour
+	   (not per line) set to red, the display on */
 	{
-		u32 bk = ((REG16(0x25f800ac) & 7) << 16) | REG16(0x25f800ae);	/* BKTAU/BKTAL */
-		REG16(0x25e00000 + ((bk << 1) & 0x7fffe)) = 0x801f;
-		REG16(0x25f80000) |= 0x8000;					/* TVMD DISP */
+		u32 sr, bk;
+		__asm volatile ( "stc sr,%0" : "=r" (sr) );
+		sr |= 0xf0;
+		__asm volatile ( "ldc %0,sr" : : "r" (sr) );
+		REG16(0x25f80020) = 0;					/* BGON: no layers */
+		REG16(0x25f800f0) = 0; REG16(0x25f800f2) = 0;		/* PRISA-D: sprites */
+		REG16(0x25f800f4) = 0; REG16(0x25f800f6) = 0;		/*   priority 0 = hidden */
+		REG16(0x25f800ac) &= 0x7fff;				/* BKCLMD: one colour */
+		bk = ((REG16(0x25f800ac) & 7) << 16) | REG16(0x25f800ae);
+		REG16(0x25e00000 + ((bk << 1) & 0x7fffe)) = 0x801f;	/* back screen red */
+		REG16(0x25f00000) = 0x001f;				/* colour 0 red */
+		REG16(0x25f80000) |= 0x8000;				/* TVMD: display on */
 	}
 
 	name = (t==ISR_GEN_INST)? "ILLEGAL INSTRUCTION" : (t==ISR_SLOT_INST)? "ILLEGAL SLOT INSTRUCTION" :
