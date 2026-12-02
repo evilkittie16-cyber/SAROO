@@ -549,6 +549,16 @@ void boot_fast_body(int category, int index)
 	/* the 320 mode clock (VDPs, SCU and slave reset). It also resets the cart
 	   timing (ASR0), so it is called from RAM like 0x04c8: back in the cart
 	   with the BIOS timing, the next fetch was garbage (hardware: hung here) */
+	{	/* the interrupt state after a reset (saved by _main): the clock change
+		   waits on it (hardware: hung here with everything masked) */
+		u32 sr, ims = *(u32*)(IMGINFO_ADDR+0x22fe4);
+		*(u32*)(0x06000348) = ims;
+		*(u32*)(0x25fe00a0) = ims;
+		__asm volatile ( "stc sr,%0" : "=r" (sr) );
+		sr = (sr & ~0xf0) | (*(u32*)(IMGINFO_ADDR+0x22fe0) & 0xf0);
+		__asm volatile ( "ldc %0,sr" : : "r" (sr) );
+		saroo_logf("fast start: 3b sr %08x scu mask %08x\n", sr, ims);
+	}
 	memcpy((u8*)0x00280000, _call_clock320, 96);
 	go = (void*)0x00280000;
 	go(0);

@@ -1027,6 +1027,7 @@ int _main(void)
 		u32 sr;
 		__asm volatile ( "stc sr,%0" : "=r" (sr) );
 		*(u32*)(IMGINFO_ADDR+0x22fe0) = sr;
+		*(u32*)(IMGINFO_ADDR+0x22fe4) = *(u32*)(0x06000348);	/* the BIOS's copy of the SCU interrupt mask */
 	}
 
 	detect_bios_type();
