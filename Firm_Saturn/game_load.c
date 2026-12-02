@@ -488,7 +488,8 @@ void res_fill_table(void)
 	*(u32*)(0x02000f20) = (u32)res_boot_disc;
 	*(u32*)(0x02000f28) = (u32)res_get_cover;
 	*(u32*)(0x02000f2c) = (u32)res_cd_select;
-	*(u32*)(0x02000f18) = 2;		// API level: 1 = saroo_logf, crash dumps, FPGA timer free for programs; 2 = + games (list, boot, cover), CD drive select
+	*(u32*)(0x02000f24) = (u32)res_mount_disc;	// level 3 (was the menu's conio_getc, dead once a program runs)
+	*(u32*)(0x02000f18) = 3;		// API level: 1 = saroo_logf, crash dumps, FPGA timer free for programs; 2 = + games (list, boot, cover), CD drive select; 3 = + mount a game without booting it
 	*(u32*)(0x02000f40) = 0x53523035;	// 'SR05': the table is there (kept for programs built against level 0)
 
 	// [PHASE5] crash dumps: point the master's and the slave's exception

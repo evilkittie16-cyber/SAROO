@@ -1,5 +1,5 @@
 /*******************************************************************
-* Saturn OS kernel 0.4 (phase 4): the desktop with windows.
+* Saturn OS kernel 0.5 (phase 4): the desktop with windows and a CD player.
 *
 * Loaded by the boot loader from KERNEL.BIN on /SAROO/DISK.VHD (the SAROO
 * starts it at power-on and reset, phase 3). Desktop icons:
@@ -8,6 +8,9 @@
 *   Games       a drawer window: a cover icon for every CD image on the SD
 *               card; open one to boot the game; reset during the game comes
 *               back here with the drawer open on that game (STATE.CFG)
+*   CD drive    the CD player: the disc in the SAROO's drive (a game image
+*               mounted from the Games drawer with [MOUNT]) or in the
+*               console's own drive; track list, play, pause, stop
 *   SAROO       resets into the SAROO's own menu
 *
 * The pad's d-pad (or a Shuttle Mouse in port 1) moves the pointer.
@@ -25,8 +28,9 @@
 #include <jo/jo.h>
 #include "saroo_dev.h"
 #include "ff.h"
+#include "cd.h"
 
-#define VERSION     "0.4"
+#define VERSION     "0.5"
 
 /* screen: 352 x 224 = 44 x 28 text cells of 8 x 8 */
 #define SCR_W       352
@@ -47,6 +51,8 @@
 #define NAME_LEN    40
 #define MAX_FILES   200
 #define DISK_ROWS   15
+#define CD_ROWS     11
+#define ICON_Y(i)   (16 + (i) * 48)                 /* desktop icon tops */
 
 #define THUMBS      ((jo_color *)0x22100000u)       /* cart RAM (CS0), past the reset copy */
 #define COVER_BUF   ((unsigned char *)0x00200000u)  /* low work RAM */
@@ -66,8 +72,8 @@
 #define T_BLUE      JO_COLOR_INDEX_Blue
 #define T_YELLOW    JO_COLOR_INDEX_Yellow
 
-enum { I_DISK, I_GAMES, I_SAROO, N_ICONS };
-enum { W_DISK, W_GAMES, N_WIN };
+enum { I_DISK, I_GAMES, I_CD, I_SAROO, N_ICONS };
+enum { W_DISK, W_GAMES, W_CD, N_WIN };
 
 typedef struct
 {
@@ -92,6 +98,7 @@ static window       win[N_WIN] =
 {
     { 0, 9, 3, 34, 22, "HARD DISK" },
     { 0, 7, 2, 37, 25, "GAMES" },
+    { 0, 8, 4, 35, 22, "CD DRIVE" },
 };
 static int          order[N_WIN], nopen, dirty = 1;
 static signed char  cover[ROWS][COLS];              /* front-most window of each cell, -1 desktop */
@@ -103,7 +110,7 @@ static unsigned char tcol[ROWS][COLS], tcol_old[ROWS][COLS];
 /* desktop */
 static jo_color     icon_px[N_ICONS][ICON * ICON];
 static int          icon_id[N_ICONS], desk_sel;
-static const char  *const icon_name[N_ICONS] = { "HARD DISK", "GAMES", "SAROO" };
+static const char  *const icon_name[N_ICONS] = { "HARD DISK", "GAMES", "CD DRIVE", "SAROO" };
 
 /* hard disk window */
 static entry        files[MAX_FILES];
@@ -113,9 +120,16 @@ static unsigned int free_mb;
 
 /* games window */
 static jo_color     frame_px[FR_W * FR_H], slot_px[TH_W * TH_H];
-static int          frame_id, slot_id[PAGE], slot_shown[PAGE];
+static int          frame_id, slot_id[PAGE], slot_shown[PAGE], dframe_id;
+static jo_color     dframe_px[48 * 48];
 static char         gname[MAX_GAMES][NAME_LEN];
 static int          categories, category, ngames, gcur, gpage = -1;
+
+/* CD drive window */
+static unsigned int cd_toc_buf[CD_TOC_WORDS];
+static int          cd_real, cd_have_toc, cd_first, cd_last, cd_sel, cd_top;
+static int          cd_st = -1, cd_track, cd_fad, cd_poll;
+static char         cd_name[NAME_LEN];
 
 /* pointer */
 static jo_color     ptr_px[16 * 16];
@@ -358,6 +372,16 @@ static void make_sprites(void)
     rect(p, ICON, 3, 16, 29, 17, JO_COLOR_RGB(150, 90, 20));
     rect(p, ICON, 12, 11, 20, 13, JO_COLOR_RGB(80, 40, 10));
     rect(p, ICON, 12, 20, 20, 22, JO_COLOR_RGB(80, 40, 10));
+    p = icon_px[I_CD];                              /* a silver disc with a hole */
+    for (y = 0; y < ICON; y++)
+        for (x = 0; x < ICON; x++)
+        {
+            int dx = 2 * x - 31, dy = 2 * y - 31, d = dx * dx + dy * dy;
+
+            if (d <= 29 * 29 && d >= 6 * 6)
+                p[y * ICON + x] = (d < 12 * 12) ? JO_COLOR_RGB(150, 150, 170) :
+                                  ((dx + dy) > 20 ? JO_COLOR_RGB(255, 255, 255) : JO_COLOR_RGB(200, 200, 215));
+        }
     p = icon_px[I_SAROO];                           /* a dark cartridge with a label */
     rect(p, ICON, 5, 4, 27, 28, JO_COLOR_RGB(50, 50, 60));
     rect(p, ICON, 9, 8, 23, 18, JO_COLOR_RGB(240, 240, 240));
@@ -378,6 +402,17 @@ static void make_sprites(void)
         jo_img img = { FR_W, FR_H, frame_px };
 
         frame_id = jo_sprite_add(&img);
+    }
+
+    rect(dframe_px, 48, 0, 0, 48, 48, clear);       /* desktop selection frame */
+    rect(dframe_px, 48, 0, 0, 48, 2, C_SEL);
+    rect(dframe_px, 48, 0, 46, 48, 48, C_SEL);
+    rect(dframe_px, 48, 0, 0, 2, 48, C_SEL);
+    rect(dframe_px, 48, 46, 0, 48, 48, C_SEL);
+    {
+        jo_img img = { 48, 48, dframe_px };
+
+        dframe_id = jo_sprite_add(&img);
     }
 
     rect(slot_px, TH_W, 0, 0, TH_W, TH_H, JO_COLOR_RGB(60, 60, 70));
@@ -438,7 +473,7 @@ static void save_state(int games_open)
     char buf[32];
     UINT n;
 
-    if (!mounted)
+    if (!mounted || cd_real)                        /* no disk while the console drive is selected */
         return;
     if (games_open)
         jo_sprintf(buf, "G %d %d\r\n", category, gcur);
@@ -631,12 +666,12 @@ static void draw_desktop(void)
 
     for (i = 0; i < N_ICONS; i++)
     {
-        int y = 24 + i * 56;
+        int y = ICON_Y(i);
 
         sprite_for(-1, icon_id[i], 16, y, ICON, ICON, 500);
         if (i == desk_sel)
-            sprite_for(-1, frame_id, 4, y - 4, FR_W, FR_H, 510);
-        put(-1, 1, (y + 40) / 8, icon_name[i], i == desk_sel ? T_YELLOW : T_WHITE);
+            sprite_for(-1, dframe_id, 8, y - 6, 48, 48, 510);
+        put(-1, 1, (y + 34) / 8, icon_name[i], i == desk_sel ? T_YELLOW : T_WHITE);
     }
     putf(-1, 0, 0, T_WHITE, "SATURN OS %s  %s  BOOT %d", VERSION, mounted ? label : "NO DISK", boots);
     if (status[0])
@@ -695,13 +730,132 @@ static void draw_games(void)
     }
     put(W_GAMES, c, r + p->ch - 3, ngames ? cut(gname[gcur], p->cw - 2) : "NO GAMES FOUND", T_BLACK);
     putf(W_GAMES, c, r + p->ch - 2, T_BLACK, "PAGE %d/%d", gcur / PAGE + 1, (ngames + PAGE - 1) / PAGE);
+    put(W_GAMES, c + 11, r + p->ch - 2, "[MOUNT]", T_BLUE);
     put(W_GAMES, p->c + p->cw - 13, r + p->ch - 2, "<PREV  NEXT>", T_BLUE);
+}
+
+/* ---- the CD drive window ---- */
+
+static void cd_read_toc(void)
+{
+    cd_have_toc = 0;
+    cd_sel = cd_top = 0;
+    if (cd_toc(cd_toc_buf) != 0)
+        return;
+    cd_first = (cd_toc_buf[CD_TOC_FIRST] >> 16) & 0xff;
+    cd_last = (cd_toc_buf[CD_TOC_LAST] >> 16) & 0xff;
+    if (cd_first < 1 || cd_first > 99 || cd_last < cd_first || cd_last > 99)
+        return;
+    cd_have_toc = 1;
+    cd_sel = cd_first - 1;
+}
+
+static int cd_track_fad(int t)                      /* start of track t (1..99), lead-out after the last */
+{
+    if (t > cd_last)
+        return CD_FAD(cd_toc_buf[CD_TOC_LEADOUT]);
+    return CD_FAD(cd_toc_buf[t - 1]);
+}
+
+static void cd_refresh(void)
+{
+    if (cd_status(&cd_st, &cd_track, &cd_fad) != 0)
+        cd_st = -1;
+}
+
+static void cd_use(int real)
+{
+    if (real != cd_real)
+    {
+        saroo_cd_select(real);
+        cd_real = real;
+        if (real)
+            copy_str(cd_name, "CONSOLE DRIVE", NAME_LEN);
+    }
+    cd_init();
+    cd_read_toc();
+    cd_refresh();
+}
+
+static void cd_back_to_saroo(void)                  /* the hard disk works again (stops a real disc) */
+{
+    if (cd_real)
+    {
+        saroo_cd_select(0);
+        cd_real = 0;
+        cd_have_toc = 0;
+        cd_name[0] = 0;
+    }
+}
+
+static void cd_play_track(int t)
+{
+    if (!cd_have_toc || t < cd_first || t > cd_last)
+        return;
+    if (CD_IS_DATA(cd_toc_buf[t - 1]))
+    {
+        set_status("TRACK IS DATA, NOT AUDIO");
+        return;
+    }
+    cd_sound_on();
+    cd_play(cd_track_fad(t), cd_track_fad(t + 1));
+    cd_sel = t - 1;
+    set_status("");
+    cd_refresh();
+}
+
+static void mmss(char *buf, int frames)             /* 75 frames a second */
+{
+    int s = frames / 75;
+
+    jo_sprintf(buf, "%02d:%02d", s / 60, s % 60);
+}
+
+static void draw_cd(void)
+{
+    window *p = &win[W_CD];
+    int i, c = p->c + 1, r = p->r;
+    char t1[8], t2[8];
+    const char *st;
+
+    put(W_CD, p->c + 2, r, p->title, title_color(W_CD));
+    put(W_CD, c, r + 1, cd_name[0] ? cut(cd_name, p->cw - 2) : "NO DISC MOUNTED (GAMES: MOUNT)", T_BLUE);
+    st = cd_st == CD_PLAY ? "PLAYING" : cd_st == CD_PAUSE ? "PAUSED" : cd_st == CD_STANDBY ? "STOPPED" :
+         cd_st == CD_OPEN ? "TRAY OPEN" : cd_st == CD_NODISC ? "NO DISC" : cd_st == CD_SEEK ? "SEEKING" :
+         cd_st < 0 ? "NO ANSWER" : "BUSY";
+    if (cd_st == CD_PLAY || cd_st == CD_PAUSE)
+    {
+        int t = cd_track >= cd_first && cd_track <= cd_last ? cd_track : cd_sel + 1;
+
+        mmss(t1, cd_fad - cd_track_fad(t) > 0 ? cd_fad - cd_track_fad(t) : 0);
+        putf(W_CD, c, r + 2, T_BLACK, "%s  TRACK %02d  %s", st, t, t1);
+    }
+    else
+        putf(W_CD, c, r + 2, T_BLACK, "%s", st);
+    if (cd_have_toc)
+        for (i = 0; i < CD_ROWS; i++)
+        {
+            int t = cd_first + cd_top + i;
+
+            if (t > cd_last)
+                break;
+            mmss(t2, cd_track_fad(t + 1) - cd_track_fad(t));
+            putf(W_CD, c, r + 4 + i, t - 1 == cd_sel ? T_BLUE : T_BLACK, "%s %02d  %s  %s",
+                 t - 1 == cd_sel ? ">" : " ", t, CD_IS_DATA(cd_toc_buf[t - 1]) ? "DATA " : "AUDIO", t2);
+        }
+    else
+        put(W_CD, c, r + 4, "NO TRACK LIST", T_BLACK);
+    put(W_CD, c, r + p->ch - 5, "[PLAY] [PAUSE] [STOP] [<<] [>>]", T_BLUE);
+    put(W_CD, c, r + p->ch - 3, "[SAROO DRIVE]  [CONSOLE DRIVE]", cd_real ? T_BLACK : T_BLUE);
+    if (cd_real)
+        put(W_CD, c, r + p->ch - 2, "HARD DISK OFF WHILE CONSOLE DRIVE", T_BLACK);
+    else
+        put(W_CD, p->c + p->cw - 13, r + p->ch - 2, "<PREV  NEXT>", T_BLUE);
 }
 
 static void draw(void)
 {
     int i;
-
     if (dirty)
     {
         build_cover();
@@ -713,8 +867,10 @@ static void draw(void)
     for (i = 0; i < nopen; i++)
         if (order[i] == W_DISK)
             draw_disk();
-        else
+        else if (order[i] == W_GAMES)
             draw_games();
+        else
+            draw_cd();
     text_end();
     jo_sprite_draw3D(ptr_id, CX(ptr_x, 16), CY(ptr_y, 16), 400);   /* last: on top */
 }
@@ -741,11 +897,25 @@ static void close_win(int w)
 {
     if (w == W_GAMES)
         save_state(0);
+    if (w == W_CD)
+        cd_back_to_saroo();
     drop_win(w);
 }
 
 static void open_icon(int i)
 {
+    if ((i == I_DISK || i == I_GAMES) && cd_real)
+    {
+        cd_back_to_saroo();
+        set_status("BACK ON THE SAROO DRIVE");
+    }
+    if (i == I_CD)
+    {
+        if (!win[W_CD].open)
+            cd_use(cd_real);
+        raise_win(W_CD);
+        return;
+    }
     if (i == I_DISK)
     {
         if (!mounted)
@@ -783,6 +953,16 @@ static void page(int w, int dir)
         if (gcur < 0)
             gcur = 0;
     }
+    else if (w == W_CD)
+    {
+        int n = cd_have_toc ? cd_last - cd_first + 1 : 0;
+
+        cd_top += dir * CD_ROWS;
+        if (cd_top > n - CD_ROWS)
+            cd_top = n > CD_ROWS ? n - CD_ROWS : 0;
+        if (cd_top < 0)
+            cd_top = 0;
+    }
     else if (w == W_DISK)
     {
         ftop += dir * DISK_ROWS;
@@ -813,11 +993,67 @@ static void boot_game(void)
     set_status("BOOT FAILED");
 }
 
+static void mount_game(void)
+{
+    cd_back_to_saroo();
+    set_status("MOUNTING...");
+    if (saroo_mount_game(category, gcur) != 0)
+    {
+        set_status("MOUNT FAILED (NEEDS SAROO API LEVEL 3)");
+        return;
+    }
+    copy_str(cd_name, gname[gcur], NAME_LEN);
+    saroo_logf("Saturn OS %s: mounted %s\n", VERSION, cd_name);
+    cd_use(0);
+    set_status("");
+    raise_win(W_CD);
+}
+
+static void cd_button(int b)
+{
+    int t = cd_sel + 1, k;
+
+    switch (b)
+    {
+    case 0:                                         /* play (or carry on after a pause) */
+        if (cd_st == CD_PAUSE)
+        {
+            cd_sound_on();
+            cd_resume();
+        }
+        else
+            cd_play_track(t);
+        break;
+    case 1:
+        cd_pause();
+        break;
+    case 2:
+        cd_stop();
+        break;
+    case 3:                                         /* previous / next audio track */
+    case 4:
+        for (k = t + (b == 3 ? -1 : 1); cd_have_toc && k >= cd_first && k <= cd_last; k += (b == 3 ? -1 : 1))
+            if (!CD_IS_DATA(cd_toc_buf[k - 1]))
+            {
+                cd_play_track(k);
+                break;
+            }
+        break;
+    case 5:
+        cd_use(0);
+        break;
+    case 6:
+        cd_use(1);
+        break;
+    }
+    cd_refresh();
+}
+
 /* ------------------------------------------------------------------ */
 /* input */
 
 enum { HIT_NONE = -1, HIT_DESK = 100, HIT_TITLE = 200, HIT_CLOSE = 300, HIT_PREV = 400, HIT_NEXT = 500,
-       HIT_BODY = 600, HIT_GAME = 1000, HIT_FILE = 2000 };
+       HIT_BODY = 600, HIT_MOUNT = 700, HIT_CDBTN = 800, HIT_GAME = 1000, HIT_FILE = 2000, HIT_TRACK = 3000 };
 
 static int inside(int x, int y, int w, int h)
 {
@@ -833,7 +1069,7 @@ static int hit(void)
     if (w < 0)
     {
         for (i = 0; i < N_ICONS; i++)
-            if (inside(4, 20 + i * 56, 56, 56))
+            if (inside(4, ICON_Y(i) - 4, 56, 48))
                 return HIT_DESK + i;
         return HIT_NONE;
     }
@@ -848,6 +1084,20 @@ static int hit(void)
         return HIT_PREV + w;
     if (inside((p->c + p->cw - 6) * 8, (p->r + p->ch - 2) * 8, 40, 8))
         return HIT_NEXT + w;
+    if (w == W_CD)
+    {
+        static const unsigned char bx[7] = { 0, 7, 15, 22, 27, 0, 15 }, bw[7] = { 6, 7, 6, 4, 4, 13, 15 };
+        int c = p->c + 1;
+
+        for (i = 0; i < 7; i++)
+            if (inside((c + bx[i]) * 8, (p->r + p->ch - (i < 5 ? 5 : 3)) * 8, bw[i] * 8, 8))
+                return HIT_CDBTN + i;
+        for (i = 0; i < CD_ROWS; i++)
+            if (cd_have_toc && cd_first + cd_top + i <= cd_last && inside(c * 8, (p->r + 4 + i) * 8, (p->cw - 2) * 8, 8))
+                return HIT_TRACK + cd_first + cd_top + i;
+    }
+    if (w == W_GAMES && inside((p->c + 12) * 8, (p->r + p->ch - 2) * 8, 56, 8))
+        return HIT_MOUNT;
     if (w == W_GAMES)
         for (i = 0; i < PAGE; i++)
         {
@@ -946,6 +1196,11 @@ static void step(void)
     move_pointer();
     if (click_age < 99)
         ++click_age;
+    if (win[W_CD].open && ++cd_poll >= 20)          /* the CD status, three times a second */
+    {
+        cd_poll = 0;
+        cd_refresh();
+    }
     if (drag >= 0)
     {
         drag_step();
@@ -1001,6 +1256,16 @@ static void step(void)
         gcur = h - HIT_GAME;
         if (twice)
             boot_game();
+    }
+    else if (h == HIT_MOUNT && ngames > 0)
+        mount_game();
+    else if (h >= HIT_CDBTN && h < HIT_CDBTN + 7)
+        cd_button(h - HIT_CDBTN);
+    else if (h >= HIT_TRACK && h < HIT_TRACK + 100)
+    {
+        cd_sel = h - HIT_TRACK - 1;
+        if (twice)
+            cd_play_track(h - HIT_TRACK);
     }
     else if (h >= HIT_FILE && h < HIT_FILE + MAX_FILES)
     {

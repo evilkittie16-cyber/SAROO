@@ -481,6 +481,17 @@ void res_boot_disc(int category, int index)
 	while(1);
 }
 
+/* [OS] API level 3: mounts game index of category in the SAROO's CD drive
+   without booting it: the CD block emulation then has that disc (TOC, CD
+   audio tracks, data sectors), as for the CD player. Returns 0 or < 0. */
+int res_mount_disc(int category, int index)
+{
+	int retv = blk_cmd(SSCMD_LISTDISC, category, 5000, NULL);
+	if(retv<0)
+		return retv;
+	return blk_cmd(SSCMD_LOADDISC, index, 5000, NULL);
+}
+
 /* 1: the console's own CD drive (the SAROO steps aside: no file or disk
    calls until 0), 0: the SAROO's emulated drive. */
 int res_cd_select(int real)

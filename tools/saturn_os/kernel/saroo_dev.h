@@ -70,7 +70,7 @@ static inline int saroo_present(void)
 
 /* What the firmware offers: -1 no SAROO table, 0 phase 5 (files, log),
    1 + saroo_logf, crash dumps, FRT left alone, 2 + games (list, cover,
-   boot) and CD drive select. */
+   boot) and CD drive select, 3 + mount a game without booting it. */
 static inline int saroo_api_level(void)
 {
     if (!saroo_present())
@@ -283,6 +283,18 @@ static inline int saroo_boot_game(int category, int i)
     return -2;
 }
 
+typedef int  (*saroo_mount_fn)(int category, int index);
+
+/* Mounts game i of category in the SAROO's CD drive without booting it (API
+   level 3): the CD block then has that disc, so a program can read its TOC,
+   play its CD audio tracks with CD block commands, or read its sectors.
+   Returns 0, or < 0. */
+static inline int saroo_mount_game(int category, int i)
+{
+    if (saroo_api_level() < 3)
+        return -1;
+    return ((saroo_mount_fn)SAROO_TABLE[0x24 / 4])(category, i);
+}
 /* Resets the console into the SAROO's own menu (auto-boot skipped once).
    Needs the firmware with auto-boot (phase 3 or newer). */
 static inline int saroo_reboot_to_menu(void)

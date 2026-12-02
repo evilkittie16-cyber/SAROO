@@ -390,6 +390,7 @@ int  res_get_cover(int index, void *buf, int size);
 int  res_take_boot_request(int *category, int *index);
 void res_boot_disc(int category, int index);
 int  res_cd_select(int real);
+int  res_mount_disc(int category, int index);	// [OS] API level 3
 
 
 u32 crc32(u8 *buf, int len, u32 crc);
