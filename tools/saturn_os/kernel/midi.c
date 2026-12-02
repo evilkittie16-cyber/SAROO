@@ -22,8 +22,9 @@
 #define SMPC_SF     (*(volatile unsigned char *)0x20100063u)
 
 #include "cmem.h"
+#include "snd.h"
 
-static unsigned char *midi_buf;                     /* the whole file, in cart RAM (cmem) while it is open */
+static unsigned char *midi_buf;                    /* the whole file, in cart RAM (cmem) while it is open */
 #define FILE_BUF    midi_buf
 
 #define FIRST_SLOT  2
@@ -408,6 +409,7 @@ void midi_close(void)
     is_open = 0;
     cmem_free(midi_buf);                            /* the cart RAM back to the pool */
     midi_buf = 0;
+    snd_return();                                   /* and the SCSP to jo's driver */
 }
 
 int midi_is_open(void) { return is_open; }
@@ -418,6 +420,7 @@ void midi_play(void)
 {
     if (!is_open || playing)
         return;
+    snd_borrow();                                   /* the SCSP from jo's driver until the file closes */
     sound_cpu_off();
     MVOL = 0x020F;
     clear_slots();

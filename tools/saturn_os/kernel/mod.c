@@ -35,7 +35,12 @@
 #define SMPC_COM    (*(volatile unsigned char *)0x2010001Fu)
 #define SMPC_SF     (*(volatile unsigned char *)0x20100063u)
 #include "cmem.h"
+#include "snd.h"
 #define pc_keyon(c) ((void)0)
+#endif
+#ifdef MOD_PC_TEST
+#define snd_borrow()    ((void)0)
+#define snd_return()    ((void)0)
 #endif
 
 static unsigned char *mod_buf;                      /* the file, in cart RAM (cmem) while it is open */
@@ -1078,6 +1083,7 @@ int mod_open(const char *name)
     if (!r)
     {
         headroom = nch <= 4 ? 0 : nch <= 8 ? 8 : nch <= 16 ? 18 : 26;  /* TL steps of 0.375 dB */
+        snd_borrow();                               /* the SCSP from jo's driver while the module is open */
         sound_cpu_off();
         all_slots_off();
         if (!upload_samples())
@@ -1087,6 +1093,7 @@ int mod_open(const char *name)
     {
         cmem_free(mod_buf);
         mod_buf = 0;
+        snd_return();
         return r;
     }
     reset_song();
@@ -1102,6 +1109,7 @@ void mod_close(void)
     is_open = 0;
     cmem_free(mod_buf);                             /* the cart RAM back to the pool */
     mod_buf = 0;
+    snd_return();                                   /* and the SCSP to jo's driver */
 }
 
 int mod_is_open(void) { return is_open; }

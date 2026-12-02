@@ -25,4 +25,8 @@ jo_engine_2026.1_local.diff  core.c, vdp2.c, vdp1_command_pipeline.c, jo/core.h
    the compiled centre.
    Programs that don't call it build to the same register values as before.
 
+3. JO_NO_FS_INIT (2026.8, opt-in): jo_core_init() doesn't start jo's CD file
+   system. The kernel compiles the file system module only because jo's
+   audio stream sits in it; its files come from the hard disk through FatFs.
+
 Apply from the jo_engine folder with: git apply --unsafe-paths, or by hand.

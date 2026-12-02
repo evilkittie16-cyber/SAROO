@@ -51,8 +51,9 @@
 #include "midi.h"
 #include "mod.h"
 #include "cmem.h"
+#include "snd.h"
 
-#define VERSION     "0.19J"
+#define VERSION     "0.20"
 
 /* screen: 320 or 352 x 224 or 240 (Settings), text cells of 8 x 8: up to 44 x 30 */
 #define COLS_MAX    44
@@ -145,7 +146,7 @@ static window       win[N_WIN] =
     { 0, 9, 3, 34, 22, "HARD DISK" },
     { 0, 7, 1, 37, 25, "GAMES" },
     { 0, 8, 4, 35, 22, "CD DRIVE" },
-    { 0, 9, 4, 34, 15, "SETTINGS" },
+    { 0, 9, 4, 34, 17, "SETTINGS" },
     { 0, 3, 2, 40, 25, "TEXT" },
     { 0, 8, 9, 32, 9, "PLAYER" },
     { 0, 2, 1, 40, 26, "PICTURE" },
@@ -213,8 +214,8 @@ static int          niso, iso_files, iso_sel, iso_top, iso_depth;
 static unsigned int iso_dir_lba[ISO_DEPTH], iso_dir_size[ISO_DEPTH];
 static char         iso_path[64];
 
-/* settings (SETTINGS.CFG: COLOUR=n, POINTER=n, FASTSTART=n, SCREEN=n, STYLE=n, EDGE=n, BACKDROP=path) */
-static int          set_colour, set_ptr = 1, set_fast, set_screen = 1, cur_screen = 1, restarted, set_style = PIC_FIT, set_edge, set_tab;   /* set_tab: the Settings tab shown */
+/* settings (SETTINGS.CFG: COLOUR=n, POINTER=n, FASTSTART=n, SCREEN=n, STYLE=n, EDGE=n, SOUNDS=n, BACKDROP=path) */
+static int          set_colour, set_ptr = 1, set_fast, set_screen = 1, cur_screen = 1, restarted, set_style = PIC_FIT, set_edge, set_tab, set_sounds = 1;   /* set_tab: the Settings tab shown */
 static char         set_backdrop[96], pic_file[96];
 static const char  *const style_names[PIC_STYLES] = { "FIT", "FILL", "STRETCH", "CENTRE", "TILE" };
 
@@ -1019,6 +1020,7 @@ static void load_settings(void)
     set_fast = setting(buf, "FASTSTART", 0, 1);
     set_screen = setting(buf, "SCREEN", 1, 3);
     set_edge = setting(buf, "EDGE", 0, 1);
+    set_sounds = setting(buf, "SOUNDS", 1, 1);
     set_style = setting(buf, "STYLE", PIC_FIT, PIC_STYLES - 1);
     setting_str(buf, "BACKDROP", set_backdrop, sizeof(set_backdrop));
 }
@@ -1044,8 +1046,8 @@ static int save_settings(void)
 
     if (!mounted || cd_real)
         return -1;
-    jo_sprintf(buf, "COLOUR=%d\r\nPOINTER=%d\r\nFASTSTART=%d\r\nSCREEN=%d\r\nSTYLE=%d\r\nEDGE=%d\r\nBACKDROP=%s\r\n",
-               set_colour, set_ptr, set_fast, set_screen, set_style, set_edge, set_backdrop);
+    jo_sprintf(buf, "COLOUR=%d\r\nPOINTER=%d\r\nFASTSTART=%d\r\nSCREEN=%d\r\nSTYLE=%d\r\nEDGE=%d\r\nSOUNDS=%d\r\nBACKDROP=%s\r\n",
+               set_colour, set_ptr, set_fast, set_screen, set_style, set_edge, set_sounds, set_backdrop);
     if (f_open(&f, "/SETTINGS.CFG", FA_WRITE | FA_CREATE_ALWAYS) != FR_OK)
         return -1;
     f_write(&f, buf, jo_strlen(buf), &n);
@@ -1285,6 +1287,7 @@ static void req_open(int kind, const char *title, const char *l1, const char *l2
     p->r = (ROWS - p->ch) / 2;
     p->title = req_title;
     raise_win(W_REQ);
+    snd_chime();
 }
 
 static void req_close(void)
@@ -1699,6 +1702,7 @@ static void draw_set(void)
         put(W_SET, c, r + 9, set_fast ? "NO RESET: TRY IT PER GAME" : "OFF: THE CONSOLE RESETS (SAFE)", T_BLACK);
         if (set_fast && level < 4)
             put(W_SET, c, r + 10, "FAST NEEDS SAROO API LEVEL 4", T_BLACK);
+        gad_check(W_SET, c, r + 12, "INTERFACE SOUNDS", set_sounds, HIT_SET + 14);
     }
     gad_button(W_SET, c, r + p->ch - 2, "SAVE", HIT_SET + 11, 0);
 }
@@ -2164,6 +2168,7 @@ static void to_saroo(void)
 {
     save_state(0);
     saroo_logf("Saturn OS %s: to the SAROO menu\n", VERSION);
+    snd_off();                                      /* the 68000 off, as at power-on */
     if (cart_mb > 16)
         saroo_romctl(0);                            /* the upper 16 MB off again, as at power-on */
     saroo_reboot_to_menu();
@@ -2318,6 +2323,7 @@ static void boot_game(void)
     save_state(1);
     saroo_logf("Saturn OS %s: booting %s\n", VERSION, gname[gcur]);
     set_status("BOOTING...");
+    snd_off();                                      /* the 68000 off, as at power-on */
     if (cart_mb > 16)
         saroo_romctl(0);                            /* games see the cart as at power-on (AA24 off) */
     if (set_fast && level >= 4)
@@ -2600,6 +2606,14 @@ static void drag_step(void)
     }
 }
 
+/* a click on a control (not on a list line or a game: those select) gets the click sound */
+static int is_control(int h)
+{
+    return (h >= HIT_CLOSE && h < HIT_CLOSE + N_WIN) || (h >= HIT_PREV && h < HIT_BODY) || (h >= HIT_MOUNT && h < HIT_GAME) ||
+           (h >= HIT_GAD && h < HIT_GAD + MAX_GADS) || (h >= HIT_REQ && h < HIT_MENU + N_MENUS * 16) ||
+           (h >= HIT_MTITLE && h < HIT_MTITLE + N_MENUS);
+}
+
 static void step(void)
 {
     int h, w, hw, twice;
@@ -2652,6 +2666,8 @@ static void step(void)
             return;
         h = hit();
         held_hit = h;
+        if (is_control(h))
+            snd_click();
         if (h == HIT_REQ || h == HIT_REQ + 1)
             req_answer(h == HIT_REQ);
         else if (h == HIT_CLOSE + W_REQ)
@@ -2682,7 +2698,10 @@ static void step(void)
         h = hit();
         close_menu();
         if (h >= HIT_MENU && h < HIT_MENU + N_MENUS * 16)
+        {
+            snd_click();
             menu_action((h - HIT_MENU) / 16, (h - HIT_MENU) % 16);
+        }
         return;
     }
     if (jo_is_pad1_key_down(JO_KEY_START))         /* START: the menus */
@@ -2713,6 +2732,8 @@ static void step(void)
     click_item = twice ? -1 : h;
     click_age = 0;
     held_hit = h;                                   /* drawn pressed while A is held */
+    if (is_control(h))
+        snd_click();
 
     hw = owner_at(ptr_x, ptr_y);                    /* a click on a window behind brings it to the front */
     if (hw >= 0 && hw != front())
@@ -2772,6 +2793,12 @@ static void step(void)
         }
         else if (b == 8 || b == 9)
             set_fast ^= 1;
+        else if (b == 14)                           /* interface sounds */
+        {
+            set_sounds ^= 1;
+            snd_set_sounds(set_sounds);
+            snd_click();
+        }
         else if (b >= 20)                           /* a tab */
             set_tab = b - 20;
         else if (b == 12 || b == 13)                /* TV EDGE: the margins at once */
@@ -2906,6 +2933,7 @@ void jo_main(void)
     fit_windows();
     jo_core_set_tv_mode((unsigned short)scr_w, (unsigned short)scr_h);
     jo_core_init(C_DESK);
+    snd_init(set_sounds);                           /* jo's sound driver runs: the interface sounds */
     if (!__jo_vdp2_nbg1_bitmap_reserved)            /* the window layer (256 KB of VDP2 VRAM) */
         __jo_vdp2_reserve_nbg1_bitmap();
     make_sprites();

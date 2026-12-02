@@ -1,5 +1,5 @@
 ﻿diff --git "a/C:\\Users\\charl\\Desktop\\joengine-2026.8\\jo_engine\\core.c.orig" "b/C:\\Users\\charl\\Desktop\\joengine-2026.8\\jo_engine\\core.c"
-index 3466654..4159d70 100644
+index 3466654..956d1cc 100644
 --- "a/C:\\Users\\charl\\Desktop\\joengine-2026.8\\jo_engine\\core.c.orig"
 +++ "b/C:\\Users\\charl\\Desktop\\joengine-2026.8\\jo_engine\\core.c"
 @@ -673,6 +673,46 @@ void                    __jo_core_set_screens_order(jo_scroll_screen screen1, ..
@@ -71,6 +71,17 @@ index 3466654..4159d70 100644
      jo_list_init(&__vblank_callbacks);
      jo_list_init(&__callbacks);
  #ifdef JO_COMPILE_WITH_DUAL_CPU_SUPPORT
+@@ -722,7 +768,9 @@ void			    jo_core_init(const jo_color back_color)
+     if (!is_memory_ok)
+         jo_core_error("Please reduce JO_GLOBAL_MEMORY_SIZE_FOR_MALLOC");
+ #endif
+-#ifdef JO_COMPILE_WITH_FS_SUPPORT
++#if defined(JO_COMPILE_WITH_FS_SUPPORT) && !defined(JO_NO_FS_INIT)
++    // (local change, Saturn OS: JO_NO_FS_INIT compiles the module, for the audio stream that sits in it, without
++    // starting the CD file system: the program reads its files by itself)
+     if (jo_fs_init() == 0)
+     {
+ #ifdef JO_DEBUG
 diff --git "a/C:\\Users\\charl\\Desktop\\joengine-2026.8\\jo_engine\\vdp2.c.orig" "b/C:\\Users\\charl\\Desktop\\joengine-2026.8\\jo_engine\\vdp2.c"
 index c4b553f..208dd1f 100644
 --- "a/C:\\Users\\charl\\Desktop\\joengine-2026.8\\jo_engine\\vdp2.c.orig"

@@ -1,142 +1,35 @@
 /*
  * Saturn OS: WAV player (public domain).
  *
- * Plays a PCM WAV file from the hard disk through the SCSP, driven from the
- * SH-2 (the 68000 is switched off). One SCSP voice per channel loops over a
- * buffer of WAV_BUF samples in sound RAM; while one half plays, the other is
- * refilled from the file. The play position comes from the SAROO's
- * microsecond timer. WAV is little-endian, the SCSP big-endian: 16-bit
- * samples are byte-swapped, 8-bit ones (unsigned in WAV) get their sign bit
- * flipped. Rates other than 44.1 kHz play by pitch (OCT/FNS).
+ * Plays a PCM WAV file (8 or 16 bits, mono or stereo, 4000 to 88200 Hz) from
+ * the hard disk through jo engine's audio stream: the 68000 sound driver plays
+ * a ring of samples in sound RAM and counts what it played, so the timing
+ * comes from the sound CPU, not from the frames. Every frame the free room of
+ * the ring is filled from the file. WAV is little-endian and interleaved, the
+ * stream wants big-endian 16-bit (or signed 8-bit) samples, the left channel's
+ * then the right one's: the samples are converted on the way.
  */
 #include "wav.h"
-#include "saroo_dev.h"
+#include "snd.h"
 
-#define SND_RAM     0x25A00000u
-#define SLOT(n)     ((volatile unsigned short *)(0x25B00000u + (n) * 0x20u))
-#define MVOL        (*(volatile unsigned short *)0x25B00400u)
-#define SMPC_COM    (*(volatile unsigned char *)0x2010001Fu)
-#define SMPC_SF     (*(volatile unsigned char *)0x20100063u)
+#define RING        32768                           /* samples per channel in the stream's ring */
+#define CHUNK       2048                            /* frames read and written at a time */
+#define FEED        ((unsigned char *)0x00240000u)  /* low work RAM: one chunk of file data (<= 8 KB) */
 
-#define WAV_BUF     32768u                          /* samples per channel in sound RAM */
-#define WAV_HALF    (WAV_BUF / 2)
-#define BUF_L       0x10000u                        /* sound RAM offsets of the two channel buffers */
-#define BUF_R       0x20000u
-#define FEED        ((unsigned char *)0x00240000u)  /* low work RAM: one half of file data (<= 64 KB) */
+#define BLOCK       4096                            /* the stream counts what it played in blocks of samples */
 
 static FIL          f;
-static int          is_open, playing;
+static int          is_open, playing, at_end;
 static unsigned int ch, bits, rate, block, data_off, data_len;
-static unsigned int start_frame, fed, refills, start_us;
+static unsigned int start_frame, fed;               /* fed: frames given to the stream since it opened */
+static unsigned int real_end;                       /* fed when the data ended: silence follows it */
 static char         info[48];
+static short        out16[CHUNK * 2];               /* one chunk, planar: left samples then right samples */
 
 static unsigned int rd16(const unsigned char *p) { return p[0] | (p[1] << 8); }
-
-/* frames played since start_us (seconds and the rest apart: no 32-bit overflow) */
-static unsigned int played_frames(void)
-{
-    unsigned int ms = (saroo_time_us() - start_us) / 1000u;
-
-    return ms / 1000u * rate + ms % 1000u * rate / 1000u;
-}
 static unsigned int rd32(const unsigned char *p) { return rd16(p) | (rd16(p + 2) << 16); }
 
-static void sound_cpu_off(void)                     /* SMPC SNDOFF: the 68000 stops; the SCSP runs on */
-{
-    int i;
-
-    for (i = 0; i < 100000 && (SMPC_SF & 1); i++)
-        ;
-    SMPC_SF = 1;
-    SMPC_COM = 0x07;
-    for (i = 0; i < 100000 && (SMPC_SF & 1); i++)
-        ;
-}
-
-static void key(int on)
-{
-    unsigned int n;
-
-    for (n = 0; n < 2; n++)
-        SLOT(n)[0] = (unsigned short)((SLOT(n)[0] & ~0x1800u) | ((on && n < ch) ? 0x0800u : 0));
-    SLOT(0)[0] = (unsigned short)(SLOT(0)[0] | 0x1000u);   /* KYONEX: apply the key bits */
-}
-
-static void voice_setup(void)
-{
-    int r = (int)(rate * 1024u / 44100u), oct = 0, fns;
-    unsigned int n;
-
-    while (r < 1024)
-    {
-        r *= 2;
-        --oct;
-    }
-    while (r >= 2048)
-    {
-        r /= 2;
-        ++oct;
-    }
-    fns = r - 1024;
-    for (n = 0; n < 2; n++)
-    {
-        volatile unsigned short *s = SLOT(n);
-        unsigned int sa = n ? BUF_R : BUF_L;
-        int pan = ch == 1 ? 0x00 : (n ? 0x0F : 0x1F);   /* centre, or right / left */
-
-        s[0] = (unsigned short)((1u << 5) | (bits == 8 ? 0x10u : 0) | (sa >> 16));  /* forward loop */
-        s[1] = (unsigned short)(sa & 0xFFFF);
-        s[2] = 0;                                   /* loop start */
-        s[3] = (unsigned short)(WAV_BUF - 1);       /* loop end */
-        s[4] = 0x001F;                              /* attack at once, no decay */
-        s[5] = (0xF << 10) | 0x1F;                  /* no key scaling, fast release */
-        s[6] = 0x0000;                              /* full level */
-        s[7] = 0;
-        s[8] = (unsigned short)(((oct & 0xF) << 11) | fns);
-        s[9] = 0;
-        s[10] = 0;
-        s[11] = (unsigned short)(0xE000 | (pan << 8));  /* direct out, full */
-    }
-    MVOL = 0x020F;
-}
-
-/* one half (h = 0, 1) of the sound RAM buffers from the file; silence past the end */
-static void feed_half(int h)
-{
-    unsigned int frames = WAV_HALF, want, got_frames, i;
-    UINT got = 0;
-    volatile unsigned char *l8 = (volatile unsigned char *)(SND_RAM + BUF_L) + h * WAV_HALF;
-    volatile unsigned char *r8 = (volatile unsigned char *)(SND_RAM + BUF_R) + h * WAV_HALF;
-    volatile unsigned short *l16 = (volatile unsigned short *)(SND_RAM + BUF_L) + h * WAV_HALF;
-    volatile unsigned short *r16 = (volatile unsigned short *)(SND_RAM + BUF_R) + h * WAV_HALF;
-
-    want = (fed < data_len / block) ? data_len / block - fed : 0;
-    if (want > frames)
-        want = frames;
-    if (want)
-        f_read(&f, FEED, want * block, &got);
-    got_frames = got / block;
-    for (i = 0; i < frames; i++)
-    {
-        const unsigned char *p = FEED + i * block;
-
-        if (bits == 16)
-        {
-            unsigned short a = i < got_frames ? (unsigned short)((p[1] << 8) | p[0]) : 0;
-
-            l16[i] = a;
-            if (ch == 2)
-                r16[i] = i < got_frames ? (unsigned short)((p[3] << 8) | p[2]) : 0;
-        }
-        else
-        {
-            l8[i] = i < got_frames ? (unsigned char)(p[0] ^ 0x80) : 0;
-            if (ch == 2)
-                r8[i] = i < got_frames ? (unsigned char)(p[1] ^ 0x80) : 0;
-        }
-    }
-    fed += frames;
-}
+static unsigned int total_frames(void) { return data_len / block; }
 
 int wav_open(const char *name)
 {
@@ -175,7 +68,7 @@ int wav_open(const char *name)
         }
         pos += 8 + len + (len & 1);
     }
-    if (!data_off || (ch != 1 && ch != 2) || (bits != 8 && bits != 16) || rate < 4000 || rate > 96000)
+    if (!data_off || (ch != 1 && ch != 2) || (bits != 8 && bits != 16) || rate < 4000 || rate > 88200)
     {
         f_close(&f);
         return -3;
@@ -201,37 +94,117 @@ const char *wav_info(void) { return is_open ? info : ""; }
 
 unsigned int wav_length_s(void)
 {
-    return is_open ? data_len / block / rate : 0;
+    return is_open ? total_frames() / rate : 0;
+}
+
+static unsigned int played_frames(void)
+{
+    unsigned int p = jo_audio_stream_played();
+
+    return p < fed ? p : fed;
 }
 
 unsigned int wav_position_s(void)
 {
-    unsigned int now;
-
     if (!is_open)
         return 0;
-    if (!playing)
-        return start_frame / rate;
-    now = start_frame + played_frames();
-    return now / rate;
+    return (start_frame + (playing ? played_frames() : 0)) / rate;
+}
+
+/* up to frames frames from the file into the stream; 0 at the end of the data */
+static unsigned int feed(unsigned int frames)
+{
+    unsigned int left = total_frames() - (start_frame + fed), i;
+    UINT got = 0;
+
+    if (frames > left)
+        frames = left;
+    if (frames > CHUNK)
+        frames = CHUNK;
+    if (!frames || f_read(&f, FEED, frames * block, &got) != FR_OK)
+        return 0;
+    frames = got / block;
+    for (i = 0; i < frames; i++)
+    {
+        const unsigned char *p = FEED + i * block;
+
+        if (bits == 16)
+        {
+            out16[i] = (short)((p[1] << 8) | p[0]);                        /* little-endian in, big-endian out */
+            if (ch == 2)
+                out16[frames + i] = (short)((p[3] << 8) | p[2]);
+        }
+        else                                        /* 8 bits: unsigned in WAV, signed in the stream */
+        {
+            ((signed char *)out16)[i] = (signed char)(p[0] ^ 0x80);
+            if (ch == 2)
+                ((signed char *)out16)[frames + i] = (signed char)(p[1] ^ 0x80);
+        }
+    }
+    if (frames && !jo_audio_stream_write(out16, frames))
+        return 0;
+    fed += frames;
+    return frames;
+}
+
+/* the ring filled as far as there is room: the data, then silence to the
+   end of its block and one block more (the ring loops: without it the old
+   samples would play again before the stream closes) */
+static void fill(void)
+{
+    unsigned int room = jo_audio_stream_room();
+
+    while (room >= 256)
+    {
+        unsigned int n;
+
+        if (!at_end)
+        {
+            n = feed(room);
+            if (!n)
+            {
+                at_end = 1;
+                real_end = fed;
+                continue;
+            }
+        }
+        else
+        {
+            unsigned int goal = (real_end + BLOCK - 1) / BLOCK * BLOCK + BLOCK;
+
+            if (fed >= goal)
+                break;
+            n = goal - fed;
+            if (n > room)
+                n = room;
+            if (n > CHUNK)
+                n = CHUNK;
+            jo_memset(out16, 0, sizeof(out16));
+            if (!jo_audio_stream_write(out16, n))
+                break;
+            fed += n;
+        }
+        room = room > n ? room - n : 0;
+    }
 }
 
 void wav_play(void)
 {
     if (!is_open || playing)
         return;
-    if (start_frame >= data_len / block)
+    if (!snd_owned())                               /* (a player that borrowed the chip is closed first) */
+        snd_return();
+    if (start_frame >= total_frames())
         start_frame = 0;
-    sound_cpu_off();
-    key(0);
+    if (!jo_audio_stream_open(bits == 16 ? JoAudioStreamPcm16 : JoAudioStreamPcm8, (int)ch, (int)rate, RING))
+        return;
+    jo_audio_stream_set_volume(JO_MAX_AUDIO_VOLUME);
     f_lseek(&f, data_off + start_frame * block);
-    fed = start_frame;
-    feed_half(0);
-    feed_half(1);
-    refills = 0;
-    voice_setup();
-    key(1);
-    start_us = saroo_time_us();
+    fed = 0;
+    at_end = 0;
+    real_end = 0;
+    fill();                                         /* the ring full before it starts */
+    jo_audio_stream_play();
     playing = 1;
 }
 
@@ -240,34 +213,24 @@ void wav_pause(void)                                /* stops, keeping the positi
     if (!playing)
         return;
     start_frame += played_frames();
-    key(0);
+    jo_audio_stream_close();
     playing = 0;
 }
 
 void wav_stop(void)
 {
     if (playing)
-        key(0);
+        jo_audio_stream_close();
     playing = 0;
     start_frame = 0;
 }
 
-/* call every frame: refills the half that has just finished playing */
+/* every frame: the ring topped up; at the end, stop once everything was played */
 void wav_step(void)
 {
-    unsigned int played;
-
     if (!playing)
         return;
-    played = played_frames();
-    if (start_frame + played >= data_len / block)
-    {
+    fill();
+    if (at_end && played_frames() >= real_end)      /* the last real sample played; silence plays now */
         wav_stop();
-        return;
-    }
-    while (played >= (refills + 1) * WAV_HALF)      /* half (refills & 1) is done: its next frames */
-    {
-        feed_half((int)(refills & 1));
-        ++refills;
-    }
 }
