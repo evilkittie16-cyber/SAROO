@@ -1092,9 +1092,11 @@ void saturn_config(void)
 	// 检查是否有bootrom. 如果有,就加载到FPGA中
 	// [PHASE4] The SAROO image goes to SDRAM bank 2: the Saturn runs it from
 	// CS1 and the BIOS finds its header in CS0 through the FPGA's boot mirror.
-	// Map: mirror + CS1 window + mirror back on at a Saturn reset. Bank 2 stays
-	// selected for the settings and saves below; ss_hw_init puts bank 0 back.
-	SS_MAP = 0x0007;
+	// Map: mirror + CS1 window. No re-arm at a Saturn reset (bit 2): the cart's
+	// reset line also pulses when the CD block is switched on or off; the boot
+	// stub keeps a copy of the cart header in CS0 for resets instead. Bank 2
+	// stays selected for the settings and saves below; ss_hw_init puts bank 0 back.
+	SS_MAP = 0x0003;
 	sdram_bank(SDRAM_BANK_SAROO);
 	retv = f_open(&fp, "/SAROO/ssfirm.bin", FA_READ);
 	if(retv){

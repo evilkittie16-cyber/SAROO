@@ -496,6 +496,15 @@ static void fill_selmenu(void)
 	}else{
 		sprintf(sel_menu.title, TT("选择文件(%d/%d)"), disp_page, total_page);
 	}
+	{
+		/* [PHASE4] debug: Saturn resets counted by the FPGA (monitor sel 30) and the memory
+		   map register, after the page number: R<resets> M<map> (4b wants M6) */
+		u32 rc;
+		int n = strlen(sel_menu.title);
+		REG16(0x25807020) = 30;
+		rc = (REG16(0x25807020)<<16) | REG16(0x25807022);
+		sprintf(sel_menu.title+n, " R%d M%d", (int)rc, REG16(0x25807024)&7);
+	}
 }
 
 

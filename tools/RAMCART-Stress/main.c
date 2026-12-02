@@ -81,7 +81,7 @@ typedef struct
 
 enum { KIND_NONE, KIND_1MB, KIND_4MB, KIND_UNKNOWN };
 enum { T_PROBE, T_ALIAS, T_ADDR, T_CACHED, T_RANDOM, T_INV, T_CHK16, T_RETAIN, T_DMA, T_CODE, T_XRAM, T_AA24, T_CS1, T_COUNT };
-enum { S_PENDING, S_RUNNING, S_PASS, S_FAIL, S_SKIP, S_NOSAROO, S_NOROMCTL, S_MIRROR, S_UNSTABLE, S_NOCS1 };
+enum { S_PENDING, S_RUNNING, S_PASS, S_FAIL, S_SKIP, S_NOSAROO, S_NOROMCTL, S_MIRROR, S_UNSTABLE, S_NOCS1, S_MIRRORON };
 enum { PH_START, PH_FILL, PH_WAIT, PH_VERIFY, PH_RANDOM, PH_CODE, PH_XRAM, PH_DONE, PH_NOCART };
 
 static const char *test_name[T_COUNT] =		/* 1.11: test 13's name depends on the layout */
@@ -122,6 +122,11 @@ static unsigned int     xr_size;
 #define CS0LOW_SIZE     KB(4096)
 static unsigned int     map_orig;       /* the map register when the program started */
 static int             layout_4b;      /* 1: phase 4b layout */
+static unsigned int     rst_at_start;   /* 1.11a: Saturn resets counted when the program started */
+/* 1.11c: the 4b boot stub keeps a copy of the cart header (and the 0x02000F00 entry) in CS0's first 4KB, so a
+   console reset finds the SAROO again. Test 13 saves those 4KB and puts them back when it is done. */
+#define CS0_HDR_LONGS   1024u
+static unsigned int     cs0_hdr_keep[CS0_HDR_LONGS];
 /* 1.10a: step markers for test 13. jo_printf writes straight into VDP2 VRAM, so the last marker stays on screen even
    if the bus hangs right after it. */
 static void             cs1_mark(const char *s)
@@ -1121,8 +1126,19 @@ static void             draw_ref_page(void)
     jo_printf_with_color(1, 7, JO_COLOR_INDEX_White, "LEN MIN %-4u MAX %-4u CLK (10NS) ", mon_read(14), mon_read(15));
     /* 1.10: phase 4a FPGA watches the Saturn reset line (SS_RST): resets seen since power-up and its level now
        (an older FPGA shows 0 and LOW) */
-    jo_printf_with_color(1, 8, JO_COLOR_INDEX_White, "SATURN RESETS %-5u RESET LINE %s ", mon_read(30),
-                         mon_read(31) ? "HIGH" : "LOW ");
+    /* 1.11b: and what the 4b boot stub saw: the map before and after it wrote 6 ({before, after, 'P4B!'} at
+       0x240A2FF0 in CS1, readable while the CS1 window is on) */
+    {
+        const volatile unsigned int *pr = (const volatile unsigned int *)0x240A2FF0u;
+        const int   win = is_saroo() && (MAP_REG & 2u);
+
+        if (win && pr[2] == 0x50344221u)
+            jo_printf_with_color(1, 8, JO_COLOR_INDEX_White, "RST %u/%u %s MAP %u/%u STUB %X>%X    ", mon_read(30),
+                                 rst_at_start, mon_read(31) ? "HI" : "LO", MAP_REG & 7u, map_orig, pr[0] & 7u, pr[1] & 7u);
+        else
+            jo_printf_with_color(1, 8, JO_COLOR_INDEX_White, "RST %u/%u %s MAP %u/%u STUB --     ", mon_read(30),
+                                 rst_at_start, mon_read(31) ? "HI" : "LO", is_saroo() ? (MAP_REG & 7u) : 0u, map_orig);
+    }
     jo_printf_with_color(1, 9, JO_COLOR_INDEX_Yellow, "SDRAM REFRESHES BY SLOT            ");
     jo_printf_with_color(1, 10, JO_COLOR_INDEX_White, "E SATURN CYCLE %-10u          ", mon_read(24));
     jo_printf_with_color(1, 11, JO_COLOR_INDEX_White, "H CACHE HIT    %-10u          ", mon_read(26));
@@ -1398,9 +1414,21 @@ static void             step(void)
                     test_status[T_CS1] = S_NOSAROO;
                 return;
             }
+            if (layout_4b && (MAP_REG & 1u))
+            {
+                /* 1.11a: boot mirror on: CS0's first 1MB is the SAROO's image, don't touch it */
+                finish_test();
+                if (test_errors[T_CS1] == 0)
+                    test_status[T_CS1] = S_MIRRORON;
+                return;
+            }
             if (layout_4b)
             {
                 /* 1.11: SAROO in CS1: test the freed CS0 low 4 MB instead */
+                unsigned int k;
+
+                for (k = 0; k < CS0_HDR_LONGS; k++)
+                    cs0_hdr_keep[k] = ((const volatile unsigned int *)CS0LOW_BASE)[k];
                 pos = 0;
                 xr_base = CS0LOW_BASE;
                 xr_size = CS0LOW_SIZE;
@@ -1440,6 +1468,13 @@ static void             step(void)
             {
                 cs1_check_id();
                 MAP_REG = (unsigned short)map_orig;
+            }
+            else
+            {
+                unsigned int k;
+
+                for (k = 0; k < CS0_HDR_LONGS; k++)     /* 1.11c: the SAROO's cart header copy back */
+                    ((volatile unsigned int *)CS0LOW_BASE)[k] = cs0_hdr_keep[k];
             }
             finish_test();
         }
@@ -1529,7 +1564,7 @@ static void             draw(void)
     unsigned int        percent;
 
     jo_set_printf_color_index(JO_COLOR_INDEX_White);
-    jo_printf(1, 1, "RAM CART STRESS 1.11       RUN %u", run_count);
+    jo_printf(1, 1, "RAM CART STRESS 1.11C      RUN %u", run_count);
     switch (cart_kind)
     {
     case KIND_4MB:
@@ -1602,6 +1637,9 @@ static void             draw(void)
             break;
         case S_MIRROR:
             jo_printf_with_color(18, 3 + i, JO_COLOR_INDEX_Yellow, "NO AA24 (MIRROR)");
+            break;
+        case S_MIRRORON:
+            jo_printf_with_color(18, 3 + i, JO_COLOR_INDEX_Yellow, "SKIP: MIRROR ON ");
             break;
         case S_NOCS1:
             jo_printf_with_color(18, 3 + i, JO_COLOR_INDEX_Yellow, "FPGA: NO CS1 MAP");
@@ -1773,7 +1811,10 @@ void                    jo_main(void)
     if (is_saroo())
     {
         map_orig = MAP_REG & 7u;            /* 1.11 */
-        layout_4b = ((map_orig & 3u) == 2u);
+        rst_at_start = mon_read(30);
+        /* 1.11a: CS1 window already on = the SAROO lives in CS1: never write it. CS0 low 4MB only when the boot
+           mirror is off (with it on, CS0's first 1MB is the SAROO's image too). */
+        layout_4b = ((map_orig & 2u) != 0u);
         if (layout_4b)
             test_name[T_CS1] = "CS0 LOW 4MB";
     }

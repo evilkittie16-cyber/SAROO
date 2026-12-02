@@ -78,12 +78,24 @@ _stub_head_end:
 
 _cs1_start:
 	! [PHASE4] Running in CS1 now. Switch CS0 to plain RAM: FPGA memory map =
-	! CS1 window (bit 1) + boot mirror back on at a Saturn reset (bit 2), boot
-	! mirror (bit 0) off. Then copy the head above to CS0 0x22000F00, so
-	! 0x02000F00 (branch + homebrew function table) keeps working.
+	! CS1 window (bit 1) only; boot mirror (bit 0) off, and no re-arm on a
+	! Saturn reset (bit 2): on this board the cart's reset line also pulses
+	! when the CD block is switched on or off (menu and game start). Instead
+	! the cart header and the head above (0x000-0xF6B: header, the branch at
+	! 0xF00, the homebrew function table, the jump into CS1) are copied to CS0
+	! RAM at 0x22000000: a console reset boots the SAROO from that copy, as
+	! long as nothing has overwritten CS0's first 4KB; 0x02000F00 keeps
+	! working for homebrew and the CD player's START.
 	mov.l	map_ptr, r0
-	mov		#6, r1
+	mov.w	@r0, r2				! [PHASE4] debug: the map before (expect 3)
+	mov		#2, r1
 	mov.w	r1, @r0
+	mov.w	@r0, r1				! [PHASE4] debug: and after (expect 2)
+	mov.l	probe_ptr, r3		! store {before, after, 'P4B!'} at 0x240A2FF0 (CS1,
+	mov.l	r2, @r3				! unused, below the settings) for RAMCART-Stress
+	mov.l	r1, @(4,r3)
+	mov.l	probe_magic, r1
+	mov.l	r1, @(8,r3)
 	mov.l	head_src, r1
 	mov.l	head_dst, r2
 	mov.l	head_end, r3
@@ -208,9 +220,11 @@ asr0_ptr:   .long 0x25fe00b0
 asr0_val:   .long SAROO_ASR0
 ccr_ptr:    .long 0xfffffe92	! SH-2 cache control register
 map_ptr:    .long 0x25807024	! [PHASE4] FPGA memory map register
-head_src:   .long start			! [PHASE4] the head, as linked (CS1)
-head_dst:   .long 0x22000F00		! [PHASE4] its copy in CS0 RAM (cache-through)
+head_src:   .long __ip_start		! [PHASE4] the header + head, as linked (CS1 0x04000000)
+head_dst:   .long 0x22000000		! [PHASE4] their copy in CS0 RAM (cache-through)
 head_end:   .long _stub_head_end
+probe_ptr:  .long 0x240A2FF0		! [PHASE4] debug note for RAMCART-Stress (free: between the game list and the settings)
+probe_magic: .long 0x50344221		! 'P4B!'
 
 
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
