@@ -1554,7 +1554,7 @@ static void             draw(void)
     unsigned int        percent;
 
     jo_set_printf_color_index(JO_COLOR_INDEX_White);
-    jo_printf(1, 1, "RAM CART STRESS 1.12       RUN %u", run_count);
+    jo_printf(1, 1, "RAM CART STRESS 1.13       RUN %u", run_count);
     switch (cart_kind)
     {
     case KIND_4MB:

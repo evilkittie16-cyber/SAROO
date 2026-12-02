@@ -1,5 +1,5 @@
 /*******************************************************************
-* SAROO-BootTest 1.1: the OS phase 1 spike. Tests saroo_dev.h 4 (API
+* SAROO-BootTest 1.2: the OS phase 1 spike. Tests saroo_dev.h 4 (API
 * level 2): the game list, covers, booting a game from a program, and
 * switching between the SAROO's CD drive and the console's own.
 *
@@ -18,7 +18,7 @@
 #if defined(JO_320)
 # define BT_MODE "320"
 #elif defined(JO_CLOCK_FIX)
-# define BT_MODE "352 FIX2"
+# define BT_MODE "352"
 #else
 # define BT_MODE "352"
 #endif
@@ -107,7 +107,7 @@ static void draw(void)
 {
     int i;
 
-    jo_printf(1, 1, "BOOTTEST 1.1 %s  API LEVEL %d   ", BT_MODE, level);
+    jo_printf(1, 1, "BOOTTEST 1.2 %s  API LEVEL %d   ", BT_MODE, level);
     if (level < 2)
     {
         jo_printf(1, 3, "NEEDS A SAROO WITH API LEVEL 2");
@@ -218,7 +218,7 @@ void jo_main(void)
     if (level >= 2)
     {
         categories = saroo_category_count();
-        saroo_logf("BootTest 1.1 (%s): API level %d, %d categories\n", BT_MODE, level, categories);
+        saroo_logf("BootTest 1.2 (%s): API level %d, %d categories\n", BT_MODE, level, categories);
         list();
     }
     jo_core_add_callback(step);
