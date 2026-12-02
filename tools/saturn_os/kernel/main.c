@@ -1,12 +1,12 @@
 /*******************************************************************
 * Saturn OS kernel 0.10 (phase 5): desktop, windows, CD player, settings, file manager,
-* WAV player, picture viewer.
+* WAV and MIDI player, picture viewer.
 *
 * Loaded by the boot loader from KERNEL.BIN on /SAROO/DISK.VHD (the SAROO
 * starts it at power-on and reset, phase 3). Desktop icons:
 *
 *   Hard disk   the files on DISK.VHD (FAT16, FatFs): [OPEN] shows text files,
-*               [DELETE] (click twice), [NEW DIR]; WAV files open the player, BMP and TGA the
+*               [DELETE] (click twice), [NEW DIR]; WAV and MID files open the player, BMP and TGA the
 *               picture viewer
 *   Games       a drawer window: a cover icon for every CD image on the SD
 *               card; open one to boot the game; reset during the game comes
@@ -37,8 +37,9 @@
 #include "cd.h"
 #include "wav.h"
 #include "pic.h"
+#include "midi.h"
 
-#define VERSION     "0.10"
+#define VERSION     "0.11"
 
 /* screen: 352 x 224 = 44 x 28 text cells of 8 x 8 */
 #define SCR_W       352
@@ -1214,9 +1215,29 @@ static int has_ext(const char *n, const char *ext)  /* ext in capitals, 3 letter
     return d[3] == 0;
 }
 
+static void open_midi(const char *name)
+{
+    int r;
+
+    wav_close();
+    r = midi_open(name);
+    if (r != 0)
+    {
+        set_status(r == -2 ? "SMPTE MIDI TIMING NOT SUPPORTED" : r == -4 ? "MIDI FILE TOO BIG" : "NOT A MIDI FILE");
+        return;
+    }
+    copy_str(play_title, name, sizeof(play_title));
+    win[W_PLAY].title = play_title;
+    raise_win(W_PLAY);
+    midi_play();
+}
+
 static void open_wav(const char *name)
 {
-    int r = wav_open(name);
+    int r;
+
+    midi_close();
+    r = wav_open(name);
 
     if (r != 0)
     {
@@ -1261,6 +1282,8 @@ static void file_open(void)
         open_text(files[fcur].name);
     else if (has_ext(files[fcur].name, "WAV"))
         open_wav(files[fcur].name);
+    else if (has_ext(files[fcur].name, "MID"))
+        open_midi(files[fcur].name);
     else if (has_ext(files[fcur].name, "BMP") || has_ext(files[fcur].name, "TGA"))
         open_pic(files[fcur].name);
     else
@@ -1337,12 +1360,23 @@ static void draw_play(void)
 {
     window *p = &win[W_PLAY];
     int c = p->c + 1, r = p->r;
-    unsigned int pos = wav_position_s(), len = wav_length_s();
+    unsigned int pos, len;
 
     put(W_PLAY, p->c + 2, r, cut(p->title, p->cw - 4), title_color(W_PLAY));
-    put(W_PLAY, c, r + 2, wav_info(), T_BLACK);
-    putf(W_PLAY, c, r + 4, T_BLACK, "%s  %02u:%02u / %02u:%02u", wav_is_playing() ? "PLAYING" : "STOPPED",
-         pos / 60, pos % 60, len / 60, len % 60);
+    if (midi_is_open())
+    {
+        pos = midi_position_s();
+        put(W_PLAY, c, r + 2, midi_info(), T_BLACK);
+        putf(W_PLAY, c, r + 4, T_BLACK, "%s  %02u:%02u", midi_is_playing() ? "PLAYING" : "STOPPED", pos / 60, pos % 60);
+    }
+    else
+    {
+        pos = wav_position_s();
+        len = wav_length_s();
+        put(W_PLAY, c, r + 2, wav_info(), T_BLACK);
+        putf(W_PLAY, c, r + 4, T_BLACK, "%s  %02u:%02u / %02u:%02u", wav_is_playing() ? "PLAYING" : "STOPPED",
+             pos / 60, pos % 60, len / 60, len % 60);
+    }
     put(W_PLAY, c, r + 6, "[PLAY] [PAUSE] [STOP]", T_BLUE);
 }
 
@@ -1410,7 +1444,10 @@ static void close_win(int w)
     if (w == W_CD)
         cd_back_to_saroo();
     if (w == W_PLAY)
+    {
         wav_close();
+        midi_close();
+    }
     drop_win(w);
 }
 
@@ -1528,6 +1565,7 @@ static void back(void)
 static void boot_game(void)
 {
     wav_close();
+    midi_close();
     save_state(1);
     saroo_logf("Saturn OS %s: booting %s\n", VERSION, gname[gcur]);
     set_status("BOOTING...");
@@ -1787,6 +1825,7 @@ static void step(void)
     if (del_age < 999)
         ++del_age;
     wav_step();
+    midi_step();
     if (win[W_CD].open && ++cd_poll >= 20)          /* the CD status, three times a second */
     {
         cd_poll = 0;
@@ -1882,12 +1921,14 @@ static void step(void)
     }
     else if (h >= HIT_PBTN && h < HIT_PBTN + 3)
     {
+        int m = midi_is_open();
+
         if (h == HIT_PBTN)
-            wav_play();
+            m ? midi_play() : wav_play();
         else if (h == HIT_PBTN + 1)
-            wav_pause();
+            m ? midi_pause() : wav_pause();
         else
-            wav_stop();
+            m ? midi_stop() : wav_stop();
     }
     else if (h >= HIT_DBTN && h < HIT_DBTN + 3)
     {
