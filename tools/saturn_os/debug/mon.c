@@ -61,6 +61,9 @@ typedef struct
     u32  nrec, nrec_writes;                         /* VDP2 registers seen written by the game, and the writes */
     u32  rec_pc[8];                                 /* where the first traps landed (bit 0: its store found) */
     u32  game_vbi;                                  /* the game's VBLANK-IN handler, run at level 14 (0: none seen) */
+    u32  sreg_rec, sreg_ram, sreg_guess;            /* the screen's registers: recorded, from the game's RAM, guessed */
+    u16  guessed[16];                               /* the guessed ones' offsets */
+    u16  left[16];                                  /* the ones the screen left alone (only for looks, not known) */
 } snap_t;
 
 #define SNAP        ((volatile snap_t *)0x223BF000u)
@@ -289,37 +292,42 @@ static void measure(void)                           /* the game's clock (BIOS) a
 /* The only VDP2 registers the debugger's screen writes (TVMD aside, which
    reads back), and what it writes: NBG0 alone, on top, plain. Everything
    else keeps the game's value, and only these are put back when it runs on.
-   BGON is last. */
-static const u16 sregs[][2] =
+   The third column: 1 = needed for the screen to show at all, written even
+   if the game's value isn't known (then guessed from its copy in RAM);
+   0 = only for looks (other layers, sprites, colour effects hidden),
+   written only if the game's value is known, so it can be put back. BGON
+   is last. */
+static const u16 sregs[][3] =
 {
-    { 0x0E, 0x1000 },                               /* RAMCTL: 2048 colours, banks not split (reads back) */
-    { 0x10, 0x04FF },                               /* CYCA0L: T0 NBG0 names, T1 NBG0 characters */
-    { 0x12, 0xFFFF },                               /* CYCA0U */
-    { 0x22, 0 },                                    /* MZCTL: no mosaic */
-    { 0x28, 0 },                                    /* CHCTLA: NBG0 16 colours, 1x1 cells */
-    { 0x30, 0xC000 },                               /* PNCN0: 1-word names, 12-bit character numbers */
-    { 0x3A, 0 },                                    /* PLSZ: 1x1 planes */
-    { 0x3C, 0 },                                    /* MPOFN */
-    { 0x40, (MAP_OFF / 0x2000u) * 0x0101u },        /* MPABN0, MPCDN0: the one page */
-    { 0x42, (MAP_OFF / 0x2000u) * 0x0101u },
-    { 0x70, 0 }, { 0x72, 0 }, { 0x74, 0 }, { 0x76, 0 },    /* NBG0 scroll 0 */
-    { 0x78, 1 }, { 0x7A, 0 }, { 0x7C, 1 }, { 0x7E, 0 },    /* zoom 1.0 */
-    { 0x98, 0 },                                    /* ZMCTL */
-    { 0x9A, 0 },                                    /* SCRCTL: no line or cell scroll */
-    { 0xAC, 0 },                                    /* back screen: one colour */
-    { 0xAE, BACK_OFF / 2u },
-    { 0xD0, 0 },                                    /* WCTLA: no windows on NBG0 */
-    { 0xE2, 0 },                                    /* SDCTL: no shadow */
-    { 0xE4, 7 },                                    /* CRAOFA: NBG0 in colour bank 7 */
-    { 0xE8, 0 },                                    /* LNCLEN: no line colour */
-    { 0xEA, 0 },                                    /* SFPRMD */
-    { 0xEC, 0 },                                    /* CCCTL: no colour calculation */
-    { 0xF0, 0 }, { 0xF2, 0 }, { 0xF4, 0 }, { 0xF6, 0 },    /* sprite priorities 0: hidden */
-    { 0xF8, 7 },                                    /* PRINA: NBG0 at the top */
-    { 0x110, 0 },                                   /* CLOFEN: no colour offset */
-    { 0x20, 1 },                                    /* BGON: NBG0 only */
+    { 0x0E, 0x1000, 1 },                            /* RAMCTL: 2048 colours, banks not split (reads back) */
+    { 0x10, 0x04FF, 1 },                            /* CYCA0L: T0 NBG0 names, T1 NBG0 characters */
+    { 0x12, 0xFFFF, 1 },                            /* CYCA0U */
+    { 0x22, 0, 0 },                                 /* MZCTL: no mosaic */
+    { 0x28, 0, 1 },                                 /* CHCTLA: NBG0 16 colours, 1x1 cells */
+    { 0x30, 0xC000, 1 },                            /* PNCN0: 1-word names, 12-bit character numbers */
+    { 0x3A, 0, 1 },                                 /* PLSZ: 1x1 planes */
+    { 0x3C, 0, 1 },                                 /* MPOFN */
+    { 0x40, (MAP_OFF / 0x2000u) * 0x0101u, 1 },     /* MPABN0, MPCDN0: the one page */
+    { 0x42, (MAP_OFF / 0x2000u) * 0x0101u, 1 },
+    { 0x70, 0, 1 }, { 0x72, 0, 1 }, { 0x74, 0, 1 }, { 0x76, 0, 1 },    /* NBG0 scroll 0 */
+    { 0x78, 1, 1 }, { 0x7A, 0, 1 }, { 0x7C, 1, 1 }, { 0x7E, 0, 1 },    /* zoom 1.0 */
+    { 0x98, 0, 0 },                                 /* ZMCTL */
+    { 0x9A, 0, 1 },                                 /* SCRCTL: no line or cell scroll */
+    { 0xAC, 0, 0 },                                 /* back screen: one colour */
+    { 0xAE, BACK_OFF / 2u, 0 },
+    { 0xD0, 0, 0 },                                 /* WCTLA: no windows on NBG0 */
+    { 0xE2, 0, 0 },                                 /* SDCTL: no shadow */
+    { 0xE4, 7, 1 },                                 /* CRAOFA: NBG0 in colour bank 7 */
+    { 0xE8, 0, 0 },                                 /* LNCLEN: no line colour */
+    { 0xEA, 0, 0 },                                 /* SFPRMD */
+    { 0xEC, 0, 0 },                                 /* CCCTL: no colour calculation */
+    { 0xF0, 0, 0 }, { 0xF2, 0, 0 }, { 0xF4, 0, 0 }, { 0xF6, 0, 0 },    /* sprite priorities 0: hidden */
+    { 0xF8, 7, 1 },                                 /* PRINA: NBG0 at the top */
+    { 0x110, 0, 0 },                                /* CLOFEN: no colour offset */
+    { 0x20, 1, 1 },                                 /* BGON: NBG0 only */
 };
 #define N_SREGS     (int)(sizeof sregs / sizeof sregs[0])
+static u8   sreg_on[N_SREGS];                       /* written by the screen this stop (set by screen_on) */
 
 static void screen_regs(void)
 {
@@ -328,7 +336,8 @@ static void screen_regs(void)
 
     wait_vblank();
     for (c = 0; c < N_SREGS; c++)
-        VREG(sregs[c][0]) = sregs[c][1];
+        if (sreg_on[c])
+            VREG(sregs[c][0]) = sregs[c][1];
     R16(VRAM + BACK_OFF) = 0x3082;                  /* dark blue */
     for (c = 0; c < 128; c++)
         for (y = 0; y < 8; y++)
@@ -414,6 +423,8 @@ static u16  rec[N_VREGS];
 static u32  rec_have[(N_VREGS + 31) / 32];
 static int  nrec;                                   /* registers recorded */
 static u32  nrec_writes;                            /* traps taken */
+static u32  rec_win[(N_VREGS + 31) / 32];           /* recorded since the reset button was last pressed */
+static u32  src_of[N_VREGS];                        /* where in work RAM the game copies each one from (0: not seen) */
 static int  watch_on, ubc_step;                     /* (the user break controller's other uses) */
 static int  rec_on;                                 /* recording (a few frames after the reset button) */
 int mon_rec_fast(const u32 *r, u32 pc);
@@ -429,6 +440,7 @@ static void rec_put(u32 a, u16 v)
         rec_have[o >> 5] |= 1u << (o & 31);
         nrec++;
     }
+    rec_win[o >> 5] |= 1u << (o & 31);
     rec[o] = v;
 }
 
@@ -787,6 +799,64 @@ static int sbp_find(u32 a)
     return -1;
 }
 
+static u16 code_at(u32 a)                           /* the game's code, under any store breakpoint */
+{
+    int i = sbp_find(a);
+
+    return i >= 0 ? sbp_old[i] : CODE(a);
+}
+
+/* A VDP2 register store at s (registers exact, before it runs) whose value
+   was loaded just before from work RAM (mov.w/l @Rm or @Rm+, as games copy
+   their register buffer): where from is kept, so at a stop the game's
+   current value can be read there even if it wasn't written lately. */
+static void rec_learn(const frame_t *f, u32 s, const memo_t *d, u32 a, int size)
+{
+    int k;
+
+    for (k = 1; k <= 4; k++)
+    {
+        u32 l = s - (u32)k * 2, n, m, p, src;
+        u16 o;
+        s32 dm = 0, imm = 0;
+
+        if (!readable(l))
+            return;
+        o = code_at(l);
+        if (delayed_branch(o) || (o & 0xFD00) == 0x8900)
+            return;                                 /* (only a straight path: no branch in between) */
+        n = (o >> 8) & 15;
+        m = (o >> 4) & 15;
+        if ((int)n == d->vreg && ((o & 0xF00F) == (size == 4 ? 0x6002u : 0x6001u) || (o & 0xF00F) == (size == 4 ? 0x6006u : 0x6005u)))
+        {
+            if (m == n || m == 15)
+                return;                             /* (not the stack: gone by the stop) */
+            if (o & 4)
+                dm = size;                          /* @Rm+ */
+            for (p = l + 2; p < s; p += 2)
+            {
+                u16 q = code_at(p);
+                int e = reg_effect(q, m, &imm);
+
+                if (e == 1 || reg_effect(q, n, &imm))
+                    return;
+                if (e == 2)
+                    dm += imm;
+            }
+            src = f->r[m] - (u32)dm;
+            if ((src & 1) || (!((src & 0x0FFFFFFFu) >= 0x06000000u && (src & 0x0FFFFFFFu) < 0x06100000u) &&
+                              !((src & 0x0FFFFFFFu) >= 0x00200000u && (src & 0x0FFFFFFFu) < 0x00300000u)))
+                return;
+            src_of[(a & 0x1FFu) / 2] = src;
+            if (size == 4 && (a & 0x1FFu) / 2 + 1 < N_VREGS)
+                src_of[(a & 0x1FFu) / 2 + 1] = src + 2;
+            return;
+        }
+        if (reg_effect(o, (u32)d->vreg, &imm))
+            return;                                 /* the value made some other way */
+    }
+}
+
 static void sbp_drop(int i)                         /* the game's instruction put back */
 {
     CODE(sbp[i]) = sbp_old[i];
@@ -875,6 +945,7 @@ static void sbp_hit(frame_t *f, int i)
             rec_put(a + 2, (u16)v);
         sbp_vdp[i] = 1;
         nrec_writes++;
+        rec_learn(f, f->pc, &d, a, size);
     }
     if (size == 4)
         R32(a) = v;
@@ -893,6 +964,8 @@ static void rec_start(void)
 
     for (i = 0; i < REC_MEMO; i++)                  /* (searched again: the store breakpoints went at the last stop) */
         memo[i].pc = 0;
+    for (i = 0; i < (N_VREGS + 31) / 32; i++)
+        rec_win[i] = 0;
     rec_on = 1;
     mon_rec_frames = REC_FRAMES;
 }
@@ -926,6 +999,47 @@ int mon_rec_fast(const u32 *r, u32 pc)
     return 1;
 }
 
+static int reg_known(u32 k)                         /* the game's value of VDP2 register k (word index) is known */
+{
+    return k == 0 || k == 7 || vreadable > 0 || (rec_have[k >> 5] & (1u << (k & 31))) || src_of[k];
+}
+
+static int nsrc(void)
+{
+    int i, n = 0;
+
+    for (i = 0; i < N_VREGS; i++)
+        if (src_of[i])
+            n++;
+    return n;
+}
+
+/* the screen's registers: how many of those it writes are recorded, read
+   from the game's RAM, or guessed (g: their offsets, up to 16) */
+static void sreg_count(int *nr, int *nm, int *ng, u16 *g)
+{
+    int i;
+
+    *nr = *nm = *ng = 0;
+    for (i = 0; i < N_SREGS; i++)
+    {
+        u32 k = sregs[i][0] / 2;
+
+        if (!sreg_on[i] || k == 7)
+            continue;
+        if (src_of[k] && !(rec_win[k >> 5] & (1u << (k & 31))))
+            (*nm)++;
+        else if (rec_have[k >> 5] & (1u << (k & 31)))
+            (*nr)++;
+        else if (vreadable <= 0)
+        {
+            if (g && *ng < 16)
+                g[*ng] = sregs[i][0];
+            (*ng)++;
+        }
+    }
+}
+
 static void screen_on(void)
 {
     u32 i;
@@ -937,8 +1051,15 @@ static void screen_on(void)
         if (vreadable <= 0)
             find_copy();
         for (i = 1; i < N_VREGS; i++)               /* what the game wrote beats the copy (not TVMD, RAMCTL, the status: read) */
-            if (i != 7 && (i < 2 || i > 5) && (rec_have[i >> 5] & (1u << (i & 31))))
-                vregs[i] = rec[i];
+            if (i != 7 && (i < 2 || i > 5))
+            {
+                if (rec_have[i >> 5] & (1u << (i & 31)))
+                    vregs[i] = rec[i];
+                if (src_of[i] && !(rec_win[i >> 5] & (1u << (i & 31))))
+                    vregs[i] = R16(src_of[i]);      /* not written in the last frames: the game's value now, where it copies it from */
+            }
+        for (i = 0; i < (u32)N_SREGS; i++)          /* the screen changes what it needs, and what it can put back */
+            sreg_on[i] = (u8)(sregs[i][2] || reg_known(sregs[i][0] / 2));
         for (i = 0; i < SAVE_LEN / 2; i++)
             save_vram[i] = R16(VRAM + SAVE_OFF + i * 2);
         for (i = 0; i < CRAM_LEN / 2; i++)
@@ -972,10 +1093,11 @@ static void screen_off(void)
         R16(VRAM + SAVE_OFF + i * 2) = save_vram[i];
     for (i = 0; i < CRAM_LEN / 2; i++)
         R16(0x25F00000u + CRAM_OFF + i * 2) = save_cram[i];
-    if (vreadable > 0 || vcopy || nrec)             /* the game's own values back, only where the screen wrote; the mode last */
+    if (vreadable > 0 || vcopy || nrec || nsrc())   /* the game's own values back, only where the screen wrote; the mode last */
     {
         for (i = 0; i < (u32)N_SREGS; i++)
-            VREG(sregs[i][0]) = vregs[sregs[i][0] / 2];
+            if (sreg_on[i])
+                VREG(sregs[i][0]) = vregs[sregs[i][0] / 2];
         VREG(0x00) = vregs[0];
     }
     else                                            /* only what reads back */
@@ -1401,13 +1523,18 @@ static void draw(const frame_t *f)
     {
         if (vreadable > 0)
             p = s_cpy(b, "VDP2 REGISTERS: READ BACK");
-        else if (nrec_writes)                       /* how many the game was seen writing, of its writes */
+        else if (nrec_writes || nsrc())             /* the screen's registers: recorded, from the game's RAM, guessed */
         {
+            int nr, nm, ng;
+
+            sreg_count(&nr, &nm, &ng, 0);
             p = s_cpy(b, "VDP2: ");
-            p = s_dec(p, nrec);
-            p = s_cpy(p, " REGS RECORDED, ");
-            p = s_dec(p, (s32)nrec_writes);
-            p = s_cpy(p, " WRITES");
+            p = s_dec(p, nr);
+            p = s_cpy(p, " REC ");
+            p = s_dec(p, nm);
+            p = s_cpy(p, " FROM RAM ");
+            p = s_dec(p, ng);
+            p = s_cpy(p, " GUESSED");
         }
         else if (vcopy)
         {
@@ -1762,6 +1889,24 @@ static void snapshot(const frame_t *f)
     for (i = 0; i < 8; i++)
         s->rec_pc[i] = i < nrec_pc ? rec_pc[i] : 0;
     s->game_vbi = mon_game_vbi;
+    {
+        int nr, nm, ng, nl = 0;
+        u16 g[16];
+
+        for (i = 0; i < 16; i++)
+            g[i] = 0;
+        sreg_count(&nr, &nm, &ng, g);
+        s->sreg_rec = (u32)nr;
+        s->sreg_ram = (u32)nm;
+        s->sreg_guess = (u32)ng;
+        for (i = 0; i < 16; i++)
+            s->guessed[i] = g[i];
+        for (i = 0; i < 16; i++)
+            s->left[i] = 0;
+        for (i = 0; i < N_SREGS; i++)
+            if (!sreg_on[i] && nl < 16)
+                s->left[nl++] = sregs[i][0];
+    }
     for (i = 0; i < 512; i++)                       /* 2 KB from 0x06000800 (the BIOS's interrupt code in RAM): BIOSINT.BIN */
         R32(0x223BF600u + (u32)i * 4) = R32(0x06000800u + (u32)i * 4);
     s->magic = SNAP_MAGIC;
@@ -1872,8 +2017,7 @@ void mon_main(frame_t *f)
     {
         int found = rec_trap(f), i;
 
-        if (!found)
-            sbp_plant(f->pc);                       /* the store breakpoints find it from now on */
+        sbp_plant(f->pc);                           /* the store breakpoints take it from now on: exact, and where from */
         for (i = 0; i < nrec_pc && rec_pc[i] != (f->pc | (u32)found); i++)
             ;
         if (i == nrec_pc && nrec_pc < 8)

@@ -66,7 +66,7 @@ int dbg_last_stop(char *buf, int size)
     char *p = buf;
     int  i;
 
-    if (s[0] != SNAP_MAGIC || size < 2048)
+    if (s[0] != SNAP_MAGIC || size < 4096)
         return 0;
     s[0] = 0;                                       /* written once */
     p += jo_sprintf(p, "SATURN OS DEBUGGER: LAST STOP\r\n\r\nGAME     ");
@@ -91,7 +91,7 @@ int dbg_last_stop(char *buf, int size)
     /* after the frame (24 words) and the two names (52 bytes): lines, clock */
     p += jo_sprintf(p, "\r\nSCREEN   CLOCK %u, LINE AT VBLANK %u\r\n", s[2 + 24 + 14], s[2 + 24 + 13]);
     /* then: VDP2 registers read back (1/0), and the 0x90 VDP2 registers as read at the stop */
-    p += jo_sprintf(p, "\r\nVDP2 REGISTERS AS READ (READ BACK %s)\r\n", s[2 + 24 + 15] ? "YES: RESTORED ON RUN" : "NO");
+    p += jo_sprintf(p, "\r\nVDP2 REGISTERS READ BACK: %s\r\n", s[2 + 24 + 15] ? "YES: RESTORED ON RUN" : "NO");
     /* after the 0x90 registers (72 words): where the game's own copy of them was found */
     if (s[2 + 24 + 16 + 72])
         p += jo_sprintf(p, "GAME'S COPY OF THEM AT %08X: USED FOR THE ONES THAT DON'T READ BACK, RESTORED ON RUN\r\n", s[2 + 24 + 16 + 72]);
@@ -112,6 +112,29 @@ int dbg_last_stop(char *buf, int size)
         p += jo_sprintf(p, "GAME'S VBLANK HANDLER: THROUGH THE BIOS (06000840), ITS LEVEL TABLE SET TO 14\r\n");
     else if (s[2 + 24 + 16 + 72 + 11])
         p += jo_sprintf(p, "GAME'S VBLANK HANDLER %08X: RUN AT LEVEL 14 SO ITS WRITES CAN BE TRAPPED\r\n", s[2 + 24 + 16 + 72 + 11]);
+    /* then: the debugger screen's registers, how their values were known (put back when the game runs on) */
+    {
+        const volatile unsigned int *q = s + 2 + 24 + 16 + 72 + 12;
+        const volatile unsigned short *g = (const volatile unsigned short *)(q + 3);
+        const volatile unsigned short *l = g + 16;
+
+        p += jo_sprintf(p, "SCREEN'S REGISTERS PUT BACK: %u RECORDED, %u FROM THE GAME'S RAM, %u GUESSED\r\n", q[0], q[1], q[2]);
+        if (q[2])
+        {
+            p += jo_sprintf(p, "GUESSED (FROM THE COPY):");
+            for (i = 0; i < 16 && g[i]; i++)
+                p += jo_sprintf(p, " %03X", g[i]);
+            p += jo_sprintf(p, "\r\n");
+        }
+        if (l[0])
+        {
+            p += jo_sprintf(p, "LEFT AS THE GAME HAD THEM (NOT KNOWN):");
+            for (i = 0; i < 16 && l[i]; i++)
+                p += jo_sprintf(p, " %03X", l[i]);
+            p += jo_sprintf(p, "\r\n");
+        }
+    }
+    p += jo_sprintf(p, "VDP2 REGISTERS AS PUT BACK (READ, RECORDED, FROM RAM OR THE COPY)\r\n");
     {
         const volatile unsigned short *v = (const volatile unsigned short *)(SNAP_BASE + (2 + 24 + 16) * 4);
         int r, k;
