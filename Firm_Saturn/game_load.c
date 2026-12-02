@@ -478,6 +478,14 @@ static void read_1st(void)
    and vectors from the ROM, as my_cdplayer does; the VBR; the 320 mode clock,
    which also resets the VDPs and the slave CPU; the SAROO's cart timing) and
    boots the game as the menu does. On a failure: a reset into the menu. */
+/* runs from low work RAM (copied): the BIOS clock change, then the cart's timing */
+static void _call_clock320(void)
+{
+	void (*go)(int) = (void (*)(int))*(u32*)(0x06000320);
+	go(0);
+	*(u32*)(0x25fe00b0) = SAROO_ASR0;
+}
+
 void boot_fast_body(int category, int index)
 {
 	int retv;
@@ -538,11 +546,12 @@ void boot_fast_body(int category, int index)
 	__asm volatile ( "ldc %0,vbr" : : "r" (0x06000000) );
 	saroo_log("fast start: 3 BIOS memory\n");
 
-	{
-		void (*set_clock)(int) = (void (*)(int))*(u32*)(0x06000320);
-		set_clock(0);			/* 320 mode clock: VDPs, SCU and slave reset */
-	}
-	*(u32*)(0x25fe00b0) = SAROO_ASR0;	/* the cart's bus timing again */
+	/* the 320 mode clock (VDPs, SCU and slave reset). It also resets the cart
+	   timing (ASR0), so it is called from RAM like 0x04c8: back in the cart
+	   with the BIOS timing, the next fetch was garbage (hardware: hung here) */
+	memcpy((u8*)0x00280000, _call_clock320, 96);
+	go = (void*)0x00280000;
+	go(0);
 	saroo_log("fast start: 4 clock\n");
 
 	cdblock_off();
