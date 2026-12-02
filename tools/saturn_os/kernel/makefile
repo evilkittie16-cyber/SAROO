@@ -15,7 +15,7 @@ JO_COMPILE_WITH_RAM_CARD_MODULE = 0
 JO_COMPILE_WITH_FS_MODULE = 0
 JO_DEBUG = 1
 JO_NTSC = 1
-SRCS=main.c cd.c wav.c diskio.c ff.c ffunicode.c
+SRCS=main.c cd.c wav.c pic.c diskio.c ff.c ffunicode.c
 JO_ENGINE_SRC_DIR=../../jo_engine
 COMPILER_DIR=../../Compiler
 include $(COMPILER_DIR)/COMMON/jo_engine_makefile

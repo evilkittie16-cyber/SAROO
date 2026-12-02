@@ -1,12 +1,13 @@
 /*******************************************************************
-* Saturn OS kernel 0.9 (phase 5): desktop, windows, CD player, settings, file manager,
-* WAV player.
+* Saturn OS kernel 0.10 (phase 5): desktop, windows, CD player, settings, file manager,
+* WAV player, picture viewer.
 *
 * Loaded by the boot loader from KERNEL.BIN on /SAROO/DISK.VHD (the SAROO
 * starts it at power-on and reset, phase 3). Desktop icons:
 *
 *   Hard disk   the files on DISK.VHD (FAT16, FatFs): [OPEN] shows text files,
-*               [DELETE] (click twice), [NEW DIR]; WAV files open the player
+*               [DELETE] (click twice), [NEW DIR]; WAV files open the player, BMP and TGA the
+*               picture viewer
 *   Games       a drawer window: a cover icon for every CD image on the SD
 *               card; open one to boot the game; reset during the game comes
 *               back here with the drawer open on that game (STATE.CFG)
@@ -35,8 +36,9 @@
 #include "ff.h"
 #include "cd.h"
 #include "wav.h"
+#include "pic.h"
 
-#define VERSION     "0.9"
+#define VERSION     "0.10"
 
 /* screen: 352 x 224 = 44 x 28 text cells of 8 x 8 */
 #define SCR_W       352
@@ -79,7 +81,7 @@
 #define T_YELLOW    JO_COLOR_INDEX_Yellow
 
 enum { I_DISK, I_GAMES, I_CD, I_SET, I_SAROO, N_ICONS };
-enum { W_DISK, W_GAMES, W_CD, W_SET, W_TEXT, W_PLAY, N_WIN };
+enum { W_DISK, W_GAMES, W_CD, W_SET, W_TEXT, W_PLAY, W_PIC, N_WIN };
 
 typedef struct
 {
@@ -108,6 +110,7 @@ static window       win[N_WIN] =
     { 0, 9, 6, 34, 12, "SETTINGS" },
     { 0, 3, 2, 40, 25, "TEXT" },
     { 0, 8, 9, 32, 9, "PLAYER" },
+    { 0, 2, 1, 40, 26, "PICTURE" },
 };
 static int          order[N_WIN], nopen, dirty = 1;
 static signed char  cover[ROWS][COLS];              /* front-most window of each cell, -1 desktop */
@@ -130,7 +133,13 @@ static int          del_armed = -1, del_age;        /* [DELETE] waits for a seco
 /* text viewer */
 #define TEXT_MAX    16384
 #define TEXT_LINES  1200
-static char         text_buf[TEXT_MAX + 1], text_title[40], play_title[40];
+static char         text_buf[TEXT_MAX + 1], text_title[40], play_title[40], pic_title[40], pic_info[40];
+
+/* picture viewer: the scaled picture, drawn into the window layer */
+#define PIC_W       304
+#define PIC_H       176
+static jo_color     pic_px[PIC_W * PIC_H];
+static int          pic_w, pic_h;
 static unsigned short text_line[TEXT_LINES];
 static int          text_nlines, text_top;
 static unsigned int free_mb;
@@ -384,6 +393,15 @@ static void draw_frames(void)
         fill(x + 2, y + 1, 6, 6, C_LIGHT);                                  /* close gadget */
         fill(x + 3, y + 2, 4, 4, C_EDGE);
         fill(x + 4, y + 3, 2, 2, C_LIGHT);
+        if (order[i] == W_PIC && pic_w > 0)                                 /* the picture, centred */
+        {
+            jo_img img = { (unsigned short)pic_w, (unsigned short)pic_h, pic_px };
+            int px = x + 8 + (PIC_W - pic_w) / 2, py = y + 16 + (PIC_H - pic_h) / 2;
+            int ph2 = py + pic_h > SCR_H ? SCR_H - py : pic_h;          /* a window dragged low: cut */
+
+            if (ph2 > 0)
+                __jo_vdp2_nbg1_bitmap_blit(&img, 0, 0, pic_w, ph2, px, py);
+        }
     }
 }
 
@@ -1211,6 +1229,25 @@ static void open_wav(const char *name)
     wav_play();
 }
 
+static void open_pic(const char *name)
+{
+    int r;
+
+    set_status("LOADING THE PICTURE...");
+    r = pic_load(name, pic_px, PIC_W, PIC_H, &pic_w, &pic_h, pic_info);
+    if (r != 0)
+    {
+        pic_w = 0;
+        set_status(r == -2 ? "UNSUPPORTED PICTURE KIND" : r == -4 ? "PICTURE TOO BIG (7 MB MAX)" : "CAN'T READ THE PICTURE");
+        return;
+    }
+    copy_str(pic_title, name, sizeof(pic_title));
+    win[W_PIC].title = pic_title;
+    set_status("");
+    raise_win(W_PIC);
+    dirty = 1;
+}
+
 static void file_open(void)
 {
     if (nfiles == 0)
@@ -1224,6 +1261,8 @@ static void file_open(void)
         open_text(files[fcur].name);
     else if (has_ext(files[fcur].name, "WAV"))
         open_wav(files[fcur].name);
+    else if (has_ext(files[fcur].name, "BMP") || has_ext(files[fcur].name, "TGA"))
+        open_pic(files[fcur].name);
     else
         set_status("NO VIEWER FOR THIS FILE YET");
 }
@@ -1307,6 +1346,14 @@ static void draw_play(void)
     put(W_PLAY, c, r + 6, "[PLAY] [PAUSE] [STOP]", T_BLUE);
 }
 
+static void draw_pic(void)
+{
+    window *p = &win[W_PIC];
+
+    put(W_PIC, p->c + 2, p->r, cut(p->title, p->cw - 4), title_color(W_PIC));
+    put(W_PIC, p->c + 1, p->r + p->ch - 2, pic_info, T_BLACK);
+}
+
 static void draw(void)
 {
     int i;
@@ -1330,6 +1377,8 @@ static void draw(void)
             draw_text();
         else if (order[i] == W_PLAY)
             draw_play();
+        else if (order[i] == W_PIC)
+            draw_pic();
         else
             draw_cd();
     text_end();
