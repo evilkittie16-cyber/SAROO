@@ -52,7 +52,7 @@
 #include "mod.h"
 #include "cmem.h"
 
-#define VERSION     "0.18"
+#define VERSION     "0.19"
 
 /* screen: 320 or 352 x 224 or 240 (Settings), text cells of 8 x 8: up to 44 x 30 */
 #define COLS_MAX    44
@@ -145,7 +145,7 @@ static window       win[N_WIN] =
     { 0, 9, 3, 34, 22, "HARD DISK" },
     { 0, 7, 1, 37, 25, "GAMES" },
     { 0, 8, 4, 35, 22, "CD DRIVE" },
-    { 0, 9, 3, 34, 22, "SETTINGS" },
+    { 0, 9, 4, 34, 15, "SETTINGS" },
     { 0, 3, 2, 40, 25, "TEXT" },
     { 0, 8, 9, 32, 9, "PLAYER" },
     { 0, 2, 1, 40, 26, "PICTURE" },
@@ -214,7 +214,7 @@ static unsigned int iso_dir_lba[ISO_DEPTH], iso_dir_size[ISO_DEPTH];
 static char         iso_path[64];
 
 /* settings (SETTINGS.CFG: COLOUR=n, POINTER=n, FASTSTART=n, SCREEN=n, STYLE=n, EDGE=n, BACKDROP=path) */
-static int          set_colour, set_ptr = 1, set_fast, set_screen = 1, cur_screen = 1, restarted, set_style = PIC_FIT, set_edge;
+static int          set_colour, set_ptr = 1, set_fast, set_screen = 1, cur_screen = 1, restarted, set_style = PIC_FIT, set_edge, set_tab;   /* set_tab: the Settings tab shown */
 static char         set_backdrop[96], pic_file[96];
 static const char  *const style_names[PIC_STYLES] = { "FIT", "FILL", "STRETCH", "CENTRE", "TILE" };
 
@@ -1652,38 +1652,51 @@ static void draw_set(void)
     int c = p->c + 1, r = p->r;
 
     put(W_SET, p->c + 2, r, p->title, title_color(W_SET));
-    put(W_SET, c, r + 2, "DESKTOP COLOUR", T_BLACK);
-    gad_cycle(W_SET, c + 15, r + 2, 16, col_names[set_colour], HIT_SET);
-    put(W_SET, c, r + 4, "POINTER SPEED", T_BLACK);
-    gad_slider(W_SET, c + 15, r + 4, 10, &set_ptr, 2);
-    put(W_SET, c + 26, r + 4, ptr_names[set_ptr], T_BLACK);
-    put(W_SET, c, r + 6, "SCREEN", T_BLACK);
-    gad_cycle(W_SET, c + 15, r + 6, 16, screen_names[set_screen], HIT_SET + 4);
-    if (set_screen != cur_screen)
-        put(W_SET, c, r + 7, "SAVE SWITCHES THE SCREEN", T_BLACK);
-    put(W_SET, c, r + 9, "TV EDGE", T_BLACK);
-    gad_cycle(W_SET, c + 15, r + 9, 16, set_edge ? "SAFE" : "FULL", HIT_SET + 12);
-    put(W_SET, c, r + 11, "BACKDROP", T_BLACK);
-    if (set_backdrop[0])
+    gad_button(W_SET, c, r + 2, "DESKTOP", HIT_SET + 20, set_tab == 0);      /* the tabs: the one shown is pressed in */
+    gad_button(W_SET, c + 10, r + 2, "DISPLAY", HIT_SET + 21, set_tab == 1);
+    gad_button(W_SET, c + 20, r + 2, "SYSTEM", HIT_SET + 22, set_tab == 2);
+    if (set_tab == 0)
     {
-        const char *b = set_backdrop, *s;
+        put(W_SET, c, r + 5, "COLOUR", T_BLACK);
+        gad_cycle(W_SET, c + 15, r + 5, 16, col_names[set_colour], HIT_SET);
+        put(W_SET, c, r + 7, "BACKDROP", T_BLACK);
+        if (set_backdrop[0])
+        {
+            const char *b = set_backdrop, *s;
 
-        for (s = b; *s; s++)                        /* the file name, without its folders */
-            if (*s == '/')
-                b = s + 1;
-        put(W_SET, c + 10, r + 11, cut(b, 15), T_BLACK);
-        gad_button(W_SET, c + 26, r + 11, "OFF", HIT_SET + 10, 0);
+            for (s = b; *s; s++)                    /* the file name, without its folders */
+                if (*s == '/')
+                    b = s + 1;
+            put(W_SET, c + 10, r + 7, cut(b, 15), T_BLACK);
+            gad_button(W_SET, c + 26, r + 7, "OFF", HIT_SET + 10, 0);
+        }
+        else
+            put(W_SET, c + 10, r + 7, "NONE", T_BLACK);
+        put(W_SET, c, r + 9, "BACKDROP STYLE", T_BLACK);
+        gad_cycle(W_SET, c + 15, r + 9, 16, style_names[set_style], HIT_SET + 6);
+        put(W_SET, c, r + 11, "SET IT FROM THE PICTURE VIEWER", T_BLACK);
+    }
+    else if (set_tab == 1)
+    {
+        put(W_SET, c, r + 5, "SCREEN", T_BLACK);
+        gad_cycle(W_SET, c + 15, r + 5, 16, screen_names[set_screen], HIT_SET + 4);
+        if (set_screen != cur_screen)
+            put(W_SET, c, r + 7, "SAVE SWITCHES THE SCREEN", T_BLACK);
+        put(W_SET, c, r + 9, "TV EDGE", T_BLACK);
+        gad_cycle(W_SET, c + 15, r + 9, 16, set_edge ? "SAFE" : "FULL", HIT_SET + 12);
+        put(W_SET, c, r + 11, set_edge ? "SAFE: A ROW IN FROM EACH EDGE" : "FULL: THE WHOLE PICTURE", T_BLACK);
     }
     else
-        put(W_SET, c + 10, r + 11, "NONE", T_BLACK);
-    put(W_SET, c, r + 13, "BACKDROP STYLE", T_BLACK);
-    gad_cycle(W_SET, c + 15, r + 13, 16, style_names[set_style], HIT_SET + 6);
-    put(W_SET, c, r + 14, "SET IT FROM THE PICTURE VIEWER", T_BLACK);
-    gad_check(W_SET, c, r + 16, "FAST GAME START", set_fast, HIT_SET + 8);
-    put(W_SET, c, r + 17, set_fast ? "NO RESET: TRY IT PER GAME" : "OFF: THE CONSOLE RESETS (SAFE)", T_BLACK);
-    if (set_fast && level < 4)
-        put(W_SET, c, r + 18, "FAST NEEDS SAROO API LEVEL 4", T_BLACK);
-    gad_button(W_SET, c, r + 20, "SAVE", HIT_SET + 11, 0);
+    {
+        put(W_SET, c, r + 5, "POINTER SPEED", T_BLACK);
+        gad_slider(W_SET, c + 15, r + 5, 10, &set_ptr, 2);
+        put(W_SET, c + 26, r + 5, ptr_names[set_ptr], T_BLACK);
+        gad_check(W_SET, c, r + 7, "FAST GAME START", set_fast, HIT_SET + 8);
+        put(W_SET, c, r + 9, set_fast ? "NO RESET: TRY IT PER GAME" : "OFF: THE CONSOLE RESETS (SAFE)", T_BLACK);
+        if (set_fast && level < 4)
+            put(W_SET, c, r + 10, "FAST NEEDS SAROO API LEVEL 4", T_BLACK);
+    }
+    gad_button(W_SET, c, r + p->ch - 2, "SAVE", HIT_SET + 11, 0);
 }
 
 /* ---- file manager ---- */
@@ -2733,7 +2746,7 @@ static void step(void)
         if (twice)
             boot_game();
     }
-    else if (h >= HIT_SET && h < HIT_SET + 14)
+    else if (h >= HIT_SET && h < HIT_SET + 23)
     {
         int b = h - HIT_SET;
 
@@ -2755,6 +2768,8 @@ static void step(void)
         }
         else if (b == 8 || b == 9)
             set_fast ^= 1;
+        else if (b >= 20)                           /* a tab */
+            set_tab = b - 20;
         else if (b == 12 || b == 13)                /* TV EDGE: the margins at once */
         {
             set_edge ^= 1;
@@ -2905,6 +2920,7 @@ void jo_main(void)
     if (restarted)                                  /* back in the Settings window */
     {
         desk_sel = I_SET;
+        set_tab = 1;                                /* the DISPLAY tab, where the switch was made */
         raise_win(W_SET);
         set_status("SCREEN SWITCHED");
     }
