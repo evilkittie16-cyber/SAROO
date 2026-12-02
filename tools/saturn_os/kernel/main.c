@@ -52,7 +52,7 @@
 #include "mod.h"
 #include "cmem.h"
 
-#define VERSION     "0.19"
+#define VERSION     "0.19J"
 
 /* screen: 320 or 352 x 224 or 240 (Settings), text cells of 8 x 8: up to 44 x 30 */
 #define COLS_MAX    44
@@ -61,9 +61,9 @@
 #define SCR_H       scr_h
 #define COLS        txt_cols
 #define ROWS        txt_rows
-/* top-left -> jo sprite centre; jo's VDP1 origin stays at the centre of the compiled 352 x 224 */
-#define CX(x, w)    ((x) + (w) / 2 - JO_TV_WIDTH_2)
-#define CY(y, h)    ((y) + (h) / 2 - JO_TV_HEIGHT_2)
+/* top-left -> jo sprite centre (jo 2026.8: the VDP1 origin is the centre of the screen mode in use) */
+#define CX(x, w)    ((x) + (w) / 2 - SCR_W / 2)
+#define CY(y, h)    ((y) + (h) / 2 - SCR_H / 2)
 static int          scr_w = 352, scr_h = 224, txt_cols = 44, txt_rows = 28;
 static const short  screen_modes[4][2] = { { 320, 224 }, { 352, 224 }, { 320, 240 }, { 352, 240 } };
 static const char  *const screen_names[4] = { "320X224", "352X224", "320X240", "352X240" };
@@ -221,7 +221,11 @@ static const char  *const style_names[PIC_STYLES] = { "FIT", "FILL", "STRETCH", 
 /* the desktop backdrop: built in low work RAM in rows of 512 pixels, as the
    window layer (NBG1, VDP2 bank A0), and copied there by DMA at each redraw */
 #define BACKDROP    ((jo_color *)0x00250000u)       /* 512 x 240 x 2 = 240 KB, up to 0x0028C000 */
-#define NBG1_VRAM   ((void *)0x25E00000u)
+#define NBG1_VRAM   ((void *)__jo_vdp2_nbg1_bitmap) /* jo's window layer (bank A0 unless double-buffered) */
+
+/* jo's NBG1 bitmap drawing (vdp2.c; no longer in its header in 2026.8) */
+void __jo_vdp2_nbg1_bitmap_fill(const int x, const int y, int width, int height, const jo_color color);
+void __jo_vdp2_nbg1_bitmap_blit(const jo_img * const img, const int src_x, const int src_y, int width, int height, const int x, const int y);
 static const jo_color desk_cols[5] =
 {
     JO_COLOR_RGB(0, 84, 170), JO_COLOR_RGB(0, 110, 110), JO_COLOR_RGB(88, 88, 100),
