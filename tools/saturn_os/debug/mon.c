@@ -1457,6 +1457,8 @@ static void snapshot(const frame_t *f)
     for (i = 0; i < 8; i++)
         s->rec_pc[i] = i < nrec_pc ? rec_pc[i] : 0;
     s->game_vbi = mon_game_vbi;
+    for (i = 0; i < 512; i++)                       /* 2 KB from 0x06000800 (the BIOS's interrupt code in RAM): BIOSINT.BIN */
+        R32(0x223BF600u + (u32)i * 4) = R32(0x06000800u + (u32)i * 4);
     s->magic = SNAP_MAGIC;
 }
 

@@ -54,7 +54,7 @@
 #include "snd.h"
 #include "dbg.h"
 
-#define VERSION     "0.28"
+#define VERSION     "0.29"
 
 /* screen: 320 or 352 x 224 or 240 (Settings), text cells of 8 x 8: up to 44 x 30 */
 #define COLS_MAX    44
@@ -3023,6 +3023,12 @@ void jo_main(void)
             f_write(&f, log, (UINT)len, &wn);
             f_close(&f);
             set_status("DEBUGGER: LAST STOP IN DEBUG.LOG");
+            /* and the 2 KB from 0x06000800 the debugger saved at the stop (the BIOS's interrupt code in RAM) */
+            if (f_open(&f, "/BIOSINT.BIN", FA_WRITE | FA_CREATE_ALWAYS) == FR_OK)
+            {
+                f_write(&f, (const void *)0x223BF600, 2048, &wn);
+                f_close(&f);
+            }
         }
     }
     saroo_logf("Saturn OS %s: %s (API level %d), disk %s, boot %d, screen %s\n", VERSION, restarted ? "restarted" : "started",
