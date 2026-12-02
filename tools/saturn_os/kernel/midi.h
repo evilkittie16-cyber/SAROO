@@ -15,5 +15,6 @@ int          midi_is_open(void);
 int          midi_is_playing(void);
 const char  *midi_info(void);
 unsigned int midi_position_s(void);
+const char  *midi_debug(void);              /* test builds */
 
 #endif

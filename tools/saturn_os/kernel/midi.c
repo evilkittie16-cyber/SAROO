@@ -154,12 +154,27 @@ static void make_waves(void)
     ready_waves = 1;
 }
 
+static unsigned short base0[32];                    /* word 0 of each slot as written (no read-back) */
+static unsigned int notes_played;
+static unsigned short dbg_word0;
+
 static void key_slot(int slot, int on)
 {
-    volatile unsigned short *s = SLOT(slot);
+    SLOT(slot)[0] = (unsigned short)(base0[slot] | (on ? 0x0800u : 0) | 0x1000u);   /* KYONB + KYONEX */
+}
 
-    s[0] = (unsigned short)((s[0] & ~0x1800u) | (on ? 0x0800u : 0));
-    s[0] = (unsigned short)(s[0] | 0x1000u);        /* KYONEX */
+/* every MIDI slot to zero, then a key-off for all of them (as DOOM's sound start-up) */
+static void clear_slots(void)
+{
+    int n, w;
+
+    for (n = FIRST_SLOT; n < FIRST_SLOT + NSLOTS; n++)
+    {
+        for (w = 0; w < 16; w++)
+            SLOT(n)[w] = 0;
+        base0[n] = 0;
+    }
+    SLOT(FIRST_SLOT)[0] = 0x1000u;
 }
 
 static void all_off(void)
@@ -244,12 +259,13 @@ static void note_on(int ch, int note, int vel)
     }
     sa = in.wave == W_NOISE ? NOISE_SA : WAVE_BASE + in.wave * WAVE_LEN * 2u;
     len = in.wave == W_NOISE ? NOISE_LEN : WAVE_LEN;
-    tl = in.level + ((127 - vel) >> 1) + ((127 - (volume[ch] * expression[ch] / 127)) >> 1) + 16;
+    tl = in.level + ((127 - vel) >> 2) + ((127 - (volume[ch] * expression[ch] / 127)) >> 2);
     if (tl > 255)
         tl = 255;
 
     s = SLOT(FIRST_SLOT + best);
-    s[0] = (unsigned short)((1u << 5) | (sa >> 16));           /* forward loop, 16-bit */
+    base0[FIRST_SLOT + best] = (unsigned short)((1u << 5) | (sa >> 16));    /* forward loop, 16-bit */
+    s[0] = base0[FIRST_SLOT + best];                                        /* KB=0 while programming */
     s[1] = (unsigned short)(sa & 0xFFFF);
     s[2] = 0;
     s[3] = (unsigned short)(len - 1);
@@ -260,8 +276,10 @@ static void note_on(int ch, int note, int vel)
     s[8] = pw;
     s[9] = 0;
     s[10] = 0;
-    s[11] = (unsigned short)(0xA000 | (pan_bits(pan[ch]) << 8)); /* direct out at 5/7 */
+    s[11] = (unsigned short)(0xE000 | (pan_bits(pan[ch]) << 8)); /* direct out, full */
     key_slot(FIRST_SLOT + best, 1);
+    if (!notes_played++)
+        dbg_word0 = s[0];                           /* read-back of the first note's word 0 */
 
     voices[best].used = 1;
     voices[best].ch = ch;
@@ -389,14 +407,24 @@ int midi_is_playing(void) { return playing; }
 const char *midi_info(void) { return is_open ? info : ""; }
 unsigned int midi_position_s(void) { return played_ms / 1000u; }
 
+/* test builds: notes played, sine sample 64 in sound RAM (5DC0 when the waves are there), word 0 read-back */
+const char *midi_debug(void)
+{
+    static char d[32];
+
+    jo_sprintf(d, "N%u W%04X K%04X", notes_played,
+               (unsigned int)*(volatile unsigned short *)(SND_RAM + WAVE_BASE + 128u), (unsigned int)dbg_word0);
+    return d;
+}
+
 void midi_play(void)
 {
     if (!is_open || playing)
         return;
     sound_cpu_off();
-    if (!ready_waves)
-        make_waves();
     MVOL = 0x020F;
+    clear_slots();
+    make_waves();                                   /* every time: nothing else may have them */
     last_us = saroo_time_us();
     playing = 1;
 }

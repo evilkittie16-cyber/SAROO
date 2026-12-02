@@ -39,7 +39,7 @@
 #include "pic.h"
 #include "midi.h"
 
-#define VERSION     "0.11B"
+#define VERSION     "0.11C"
 
 /* screen: 352 x 224 = 44 x 28 text cells of 8 x 8 */
 #define SCR_W       352
@@ -1368,6 +1368,7 @@ static void draw_play(void)
         pos = midi_position_s();
         put(W_PLAY, c, r + 2, midi_info(), T_BLACK);
         putf(W_PLAY, c, r + 4, T_BLACK, "%s  %02u:%02u", midi_is_playing() ? "PLAYING" : "STOPPED", pos / 60, pos % 60);
+        put(W_PLAY, c, r + 5, midi_debug(), T_BLACK);
     }
     else
     {
