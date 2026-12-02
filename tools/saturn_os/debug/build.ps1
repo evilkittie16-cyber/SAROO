@@ -21,7 +21,7 @@ try {
     $map = Get-Content obj/mon.map
     $end = $map | Select-String '^\s+0x([0-9a-f]{8})\s+_mon_bss_end' | Select-Object -First 1
     $endAddr = [Convert]::ToUInt32($end.Matches[0].Groups[1].Value, 16)
-    if ($endAddr -gt 0x223BF000) { throw ('the debugger ends at 0x{0:X8}, past the snapshot at 0x223BF000' -f $endAddr) }
+    if ($endAddr -gt 0x023BF000) { throw ('the debugger ends at 0x{0:X8}, past the snapshot at 0x023BF000' -f $endAddr) }
 
     $bin = [IO.File]::ReadAllBytes("$src\mon.bin")
     $sb = New-Object Text.StringBuilder

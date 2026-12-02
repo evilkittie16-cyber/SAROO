@@ -605,14 +605,60 @@ static int rec_store(const frame_t *f, u32 s, u32 from, u32 to, u32 from2, u32 t
     return 1;
 }
 
+/* What the search found for each trap PC (or that it found nothing), so a
+   trap at a PC seen before costs one replay: games write their VDP2
+   registers from the same few places every frame, hundreds of times. */
+#define REC_MEMO 32
+static u32 memo_pc[REC_MEMO];                       /* 0: empty */
+static u32 memo_arg[REC_MEMO][5];                   /* rec_store's s, from, to, from2, to2; s = 0: none */
+static int memo_next;
+
+static void memo_put(u32 t, u32 s, u32 from, u32 to, u32 from2, u32 to2)
+{
+    int i = memo_next;
+
+    memo_next = (memo_next + 1) % REC_MEMO;
+    memo_pc[i] = t;
+    memo_arg[i][0] = s;
+    memo_arg[i][1] = from;
+    memo_arg[i][2] = to;
+    memo_arg[i][3] = from2;
+    memo_arg[i][4] = to2;
+}
+
+static int rec_search(const frame_t *f);
+
 static int rec_trap(const frame_t *f)               /* the store behind this trap: 1 if found and recorded */
+{
+    u32 t = f->pc;
+    int i;
+
+    for (i = 0; i < REC_MEMO; i++)
+        if (memo_pc[i] == t && t)
+        {
+            const u32 *a = memo_arg[i];
+
+            if (!a[0])
+                return 0;
+            if (rec_store(f, a[0], a[1], a[2], a[3], a[4]))
+                return 1;
+            memo_pc[i] = 0;                         /* (not this time: searched again) */
+            break;
+        }
+    return rec_search(f);
+}
+
+static int rec_search(const frame_t *f)
 {
     u32 t = f->pc, s, b, e, top;
     int k;
 
     for (k = 1; k <= REC_BACK; k++)                 /* before the trap: it ran, then everything up to the trap */
         if (rec_store(f, t - (u32)k * 2, t - (u32)k * 2 + 2, t, t, t))
+        {
+            memo_put(t, t - (u32)k * 2, t - (u32)k * 2 + 2, t, t, t);
             return 1;
+        }
     for (k = 0; k < REC_AHEAD; k++)                 /* from the trap on: a loop's store, then its branch back */
     {
         u16 o;
@@ -635,8 +681,12 @@ static int rec_trap(const frame_t *f)               /* the store behind this tra
         if (top > t || top + 64 < t)                /* back to the loop's top, at or before the trap */
             continue;
         if (rec_store(f, s, s + 2, e, top, t))      /* the rest of the loop, then its top up to the trap */
+        {
+            memo_put(t, s, s + 2, e, top, t);
             return 1;
+        }
     }
+    memo_put(t, 0, 0, 0, 0, 0);                     /* nothing found here: not searched again */
     return 0;
 }
 
@@ -1469,6 +1519,7 @@ void mon_install(u32 vbr)
 {
     u32 *p;
 
+    R8(0xFFFFFE92u) = R8(0xFFFFFE92u) | 0x10;       /* cache purge: the debugger runs cached (0x02360000), written through 0x22360000 */
     HDR->magic = 0;                                 /* once: only the game the OS booted (not a later one from the SAROO menu) */
     for (p = mon_bss_start; p < mon_bss_end; p++)
         *p = 0;
