@@ -1,5 +1,5 @@
 /*******************************************************************
-* SAROO-DevTest 1.1: tests saroo_dev.h 2 (SAROO phase 5) on hardware.
+* SAROO-DevTest 1.2: tests saroo_dev.h 2 (SAROO phase 5) on hardware.
 *
 *  1. SAROO and its function table ('SR05' at 0x02000F40)
 *  2. API level (1: saroo_logf, crash dumps, FRT left alone)
@@ -9,7 +9,8 @@
 *  6. read it back, timed, and check every word
 *  7. write 64 bytes at offset 1000 and read them back
 *  8. read a missing file (must fail, not hang)
-*  9. saroo_time_us: 60 vblanks measured in microseconds (about 1000000)
+*  9. saroo_time_us: 60 vblanks in microseconds: 1001000 at 60 Hz, 1200000 at
+*     50 Hz (VDP2 TVSTAT), within 3% (some boards read about 2% low)
 * 10. the SH-2 FRT: TCR set to a marker, a file read, TCR unchanged
 * 11. cart RAM size (32 MB with AA24, else 16)
 * 12. the results appended to the log
@@ -26,6 +27,7 @@
 #define BUF_BYTES   (512u * 1024u)
 #define TEST_FILE   "/SAROO/DEVTEST.BIN"
 #define SH2_TCR     (*(volatile unsigned char *)0xFFFFFE16u)  /* FRT timer control */
+#define VDP2_TVSTAT (*(volatile unsigned short *)0x25F80004u) /* bit 0: 1 = PAL (50 Hz) */
 #define NTESTS      12
 
 enum { R_WAIT, R_PASS, R_FAIL };
@@ -38,7 +40,7 @@ static char         line[96];
 static const char *const names[NTESTS] =
 {
     "SAROO + TABLE", "API LEVEL", "LOG APPEND", "LOGF", "WRITE 512KB", "READ + CHECK", "WRITE AT 1000",
-    "MISSING FILE", "TIMER 1S (US)", "FRT LEFT ALONE", "CART RAM (MB)", "LOG RESULTS"
+    "MISSING FILE", "TIMER 60 FRAMES", "FRT LEFT ALONE", "CART RAM (MB)", "LOG RESULTS"
 };
 
 static int text_len(const char *s)
@@ -154,7 +156,11 @@ static void run_tests(void)
         while (jo_core_get_vblank_count() - v0 < 60u)
             ;
         us_per_sec = saroo_time_us() - t0;
-        set(8, us_per_sec > 980000u && us_per_sec < 1020000u, (int)us_per_sec);
+        {
+            const unsigned int expect = (VDP2_TVSTAT & 1u) ? 1200000u : 1001000u;
+
+            set(8, us_per_sec > expect - expect / 33u && us_per_sec < expect + expect / 33u, (int)us_per_sec);
+        }
     }
 
     /* 10: the SAROO must not reprogram the SH-2 FRT during a file call */
@@ -173,8 +179,8 @@ static void run_tests(void)
     set(10, n == 16 || n == 32, n);
 
     /* 12 */
-    n = saroo_logf("  write %u ms, read %u ms (512 KB), check %s, timer %u us/s, cart %d MB\n", write_ms, read_ms,
-                   res[5] == R_PASS ? "ok" : "BAD", us_per_sec, val[10]);
+    n = saroo_logf("  write %u ms, read %u ms (512 KB), check %s, timer %u us/60 frames (%s), cart %d MB\n", write_ms, read_ms,
+                   res[5] == R_PASS ? "ok" : "BAD", us_per_sec, (VDP2_TVSTAT & 1u) ? "50 Hz" : "60 Hz", val[10]);
     set(11, n > 0, n);
 }
 
@@ -182,17 +188,19 @@ static void draw(void)
 {
     int i;
 
-    jo_printf(1, 1, "SAROO-DEVTEST 1.1        RUN %u", runs);
+    jo_set_printf_color_index(JO_COLOR_INDEX_White);
+    jo_printf(1, 1, "SAROO-DEVTEST 1.2  %s    RUN %u", (VDP2_TVSTAT & 1u) ? "50HZ" : "60HZ", runs);
     for (i = 0; i < NTESTS; i++)
     {
-        jo_printf(1, 3 + i, "%2d %-15s", i + 1, names[i]);
+        jo_printf_with_color(1, 3 + i, JO_COLOR_INDEX_White, "%2d %-15s", i + 1, names[i]);
         if (res[i] == R_PASS)
             jo_printf_with_color(20, 3 + i, JO_COLOR_INDEX_Green, "PASS %-10d", val[i]);
         else if (res[i] == R_FAIL)
             jo_printf_with_color(20, 3 + i, JO_COLOR_INDEX_Red, "FAIL %-10d", val[i]);
         else
-            jo_printf(20, 3 + i, "-                ");
+            jo_printf_with_color(20, 3 + i, JO_COLOR_INDEX_White, "-                ");
     }
+    jo_set_printf_color_index(JO_COLOR_INDEX_White);
     jo_printf(1, 16, "MAP %u  (2 = PHASE 4 LAYOUT)       ", val[0]);
     jo_printf(1, 17, "WRITE %5u MS  %4u KB/S       ", write_ms, write_ms ? (BUF_BYTES / 1024u) * 1000u / write_ms : 0u);
     jo_printf(1, 18, "READ  %5u MS  %4u KB/S       ", read_ms, read_ms ? (BUF_BYTES / 1024u) * 1000u / read_ms : 0u);
@@ -212,10 +220,14 @@ static void step(void)
     }
     if (jo_is_pad1_key_down(JO_KEY_C))
     {
-        volatile unsigned int *odd = (volatile unsigned int *)0x06040002u;  /* not 4-byte aligned */
+        unsigned int odd = 0x06040002u + (runs & 0u);   /* not 4-byte aligned, known only at run time */
+        unsigned int v;
 
-        saroo_log("SAROO-DevTest: crashing on purpose (misaligned read at 06040002)\n");
-        val[0] = (int)*odd;                 /* CPU address error -> SAROO crash dump */
+        saroo_log("SAROO-DevTest 1.2: crashing on purpose (mov.l from 06040002)\n");
+        /* 1.2: a real 32-bit load; 1.1's C read was split into two 16-bit
+           reads by the compiler, so nothing crashed */
+        __asm__ volatile ("mov.l @%1, %0" : "=r" (v) : "r" (odd) : "memory");
+        val[0] = (int)v;                    /* not reached: CPU address error -> SAROO crash dump */
     }
 }
 

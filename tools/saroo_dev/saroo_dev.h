@@ -127,7 +127,9 @@ static inline int saroo_log(const char *text)
 #define saroo_printk(...)   (saroo_present() ? ((saroo_printk_fn)SAROO_TABLE[0x3C / 4])(__VA_ARGS__) : -1)
 
 /* Free-running microsecond counter in the FPGA (wraps after about 71
-   minutes; use differences: t1 - t0). 0 without a SAROO. */
+   minutes; use differences: t1 - t0). Derived from the board's oscillator:
+   may be off by about 2% on some boards, so time frames by vblank and use
+   this for short intervals. 0 without a SAROO. */
 static inline unsigned int saroo_time_us(void)
 {
     unsigned int h1, h2, l;
