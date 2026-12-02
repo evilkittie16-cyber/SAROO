@@ -96,9 +96,11 @@ static u32 ss_timer_now(void)
 {
 	u32 h1, h2, l;
 	do{		/* the two halves are separate bus reads: retry on a carry */
-		h1 = REG16(0x2589700c);
-		l  = REG16(0x2589700e);
-		h2 = REG16(0x2589700c);
+		/* the 0x258070xx alias: through 0x258970xx (the CD block's register
+		   area) the +2 half-word read returns the +0 one (hardware) */
+		h1 = REG16(0x2580700c);
+		l  = REG16(0x2580700e);
+		h2 = REG16(0x2580700c);
 	}while(h1!=h2);
 	return (h1<<16) | l;
 }

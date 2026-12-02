@@ -453,6 +453,10 @@ static void read_1st(void)
 	memcpy((u8*)0x060006b8, code_06b8, sizeof(code_06b8));
 	*(u32*)(0x060006cc) = (u32)my_06b0;
 
+	// [PHASE5] again, now that the BIOS has booted the game: its boot routine
+	// puts its own exception vectors back (hardware: no crash dump otherwise)
+	res_fill_table();
+
 
 	if(game_break_pc){
 		set_break_pc(game_break_pc, 0);

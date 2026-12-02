@@ -1,5 +1,5 @@
 /*******************************************************************
-* SAROO-DevTest 1.2: tests saroo_dev.h 2 (SAROO phase 5) on hardware.
+* SAROO-DevTest 1.3: tests saroo_dev.h 2 (SAROO phase 5) on hardware.
 *
 *  1. SAROO and its function table ('SR05' at 0x02000F40)
 *  2. API level (1: saroo_logf, crash dumps, FRT left alone)
@@ -10,7 +10,7 @@
 *  7. write 64 bytes at offset 1000 and read them back
 *  8. read a missing file (must fail, not hang)
 *  9. saroo_time_us: 60 vblanks in microseconds: 1001000 at 60 Hz, 1200000 at
-*     50 Hz (VDP2 TVSTAT), within 3% (some boards read about 2% low)
+*     50 Hz (VDP2 TVSTAT), within 3%
 * 10. the SH-2 FRT: TCR set to a marker, a file read, TCR unchanged
 * 11. cart RAM size (32 MB with AA24, else 16)
 * 12. the results appended to the log
@@ -93,7 +93,7 @@ static void run_tests(void)
     set(1, saroo_api_level() >= 1, saroo_api_level());
 
     /* 3, 4 */
-    jo_sprintf(line, "SAROO-DevTest 1.1 run %u: start\n", runs);
+    jo_sprintf(line, "SAROO-DevTest 1.3 run %u: start\n", runs);
     n = saroo_log(line);
     set(2, n == text_len(line), n);
     n = saroo_logf("  logf: %d %u %x %s %c %08x\n", -12, 34u, 0xBEEFu, "ok", 'Z', 0x1234u);
@@ -189,7 +189,7 @@ static void draw(void)
     int i;
 
     jo_set_printf_color_index(JO_COLOR_INDEX_White);
-    jo_printf(1, 1, "SAROO-DEVTEST 1.2  %s    RUN %u", (VDP2_TVSTAT & 1u) ? "50HZ" : "60HZ", runs);
+    jo_printf(1, 1, "SAROO-DEVTEST 1.3  %s    RUN %u", (VDP2_TVSTAT & 1u) ? "50HZ" : "60HZ", runs);
     for (i = 0; i < NTESTS; i++)
     {
         jo_printf_with_color(1, 3 + i, JO_COLOR_INDEX_White, "%2d %-15s", i + 1, names[i]);
@@ -223,7 +223,7 @@ static void step(void)
         unsigned int odd = 0x06040002u + (runs & 0u);   /* not 4-byte aligned, known only at run time */
         unsigned int v;
 
-        saroo_log("SAROO-DevTest 1.2: crashing on purpose (mov.l from 06040002)\n");
+        saroo_log("SAROO-DevTest 1.3: crashing on purpose (mov.l from 06040002)\n");
         /* 1.2: a real 32-bit load; 1.1's C read was split into two 16-bit
            reads by the compiler, so nothing crashed */
         __asm__ volatile ("mov.l @%1, %0" : "=r" (v) : "r" (odd) : "memory");
