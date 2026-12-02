@@ -7,8 +7,8 @@
  */
 #include "pic.h"
 
-#define FILE_BUF    ((unsigned char *)0x22800000u)  /* cart RAM (CS0): up to 7 MB of file */
-#define FILE_MAX    (7u * 1024u * 1024u)
+#define FILE_BUF    ((unsigned char *)0x22800000u)  /* cart RAM (CS0): up to 6 MB of file (the tracker's file follows) */
+#define FILE_MAX    (6u * 1024u * 1024u)
 #define TGA_BUF     ((unsigned char *)0x22400000u)  /* an RLE TGA, unpacked (up to 4 MB) */
 #define TGA_MAX     (4u * 1024u * 1024u)
 

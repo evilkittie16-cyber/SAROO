@@ -79,7 +79,7 @@ static unsigned int age_counter;
 static unsigned char program[16], volume[16], expression[16], pan[16];
 static track        tracks[MAX_TRACKS];
 static int          ntracks, division, is_open, playing, ready_waves;
-static unsigned int tempo, tick, tick_frac, last_us, played_ms;
+static unsigned int tempo, tick, tick_frac, last_us, played_ms, ms_rem;
 static char         info[48];
 
 /* note frequency in 1/256 Hz: C-1 = 8.1758 Hz, semitones from a Q16 table */
@@ -155,8 +155,6 @@ static void make_waves(void)
 }
 
 static unsigned short base0[32];                    /* word 0 of each slot as written (no read-back) */
-static unsigned int notes_played;
-static unsigned short dbg_word0;
 
 static void key_slot(int slot, int on)
 {
@@ -278,8 +276,6 @@ static void note_on(int ch, int note, int vel)
     s[10] = 0;
     s[11] = (unsigned short)(0xE000 | (pan_bits(pan[ch]) << 8)); /* direct out, full */
     key_slot(FIRST_SLOT + best, 1);
-    if (!notes_played++)
-        dbg_word0 = s[0];                           /* read-back of the first note's word 0 */
 
     voices[best].used = 1;
     voices[best].ch = ch;
@@ -349,7 +345,7 @@ static void rewind_tracks(void)
         tracks[t].next_tick = varlen(&tracks[t].p, tracks[t].end);
         p += 8 + len;
     }
-    tick = tick_frac = played_ms = 0;
+    tick = tick_frac = played_ms = ms_rem = 0;
     tempo = 500000;
     reset_channels();
 }
@@ -406,17 +402,6 @@ int midi_is_open(void) { return is_open; }
 int midi_is_playing(void) { return playing; }
 const char *midi_info(void) { return is_open ? info : ""; }
 unsigned int midi_position_s(void) { return played_ms / 1000u; }
-
-/* test builds: notes played, sine sample 64 in sound RAM (5DC0 when the waves are there), word 0 read-back */
-const char *midi_debug(void)
-{
-    static char d[32];
-
-    jo_sprintf(d, "N%u W%04X K%04X", notes_played,
-               (unsigned int)*(volatile unsigned short *)(SND_RAM + WAVE_BASE + 128u), (unsigned int)dbg_word0);
-    return d;
-}
-
 void midi_play(void)
 {
     if (!is_open || playing)
@@ -532,7 +517,9 @@ void midi_step(void)
     last_us = now;
     if (us > 100000u)                               /* after a long stall: no overflow below */
         us = 100000u;
-    played_ms += us / 1000u;
+    ms_rem += us;                                   /* keep the sub-millisecond part */
+    played_ms += ms_rem / 1000u;
+    ms_rem %= 1000u;
     /* ticks = us * division / tempo, keeping the remainder */
     tick_frac += us * (unsigned int)division;
     tick += tick_frac / tempo;

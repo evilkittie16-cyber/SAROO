@@ -38,8 +38,9 @@
 #include "wav.h"
 #include "pic.h"
 #include "midi.h"
+#include "mod.h"
 
-#define VERSION     "0.11C"
+#define VERSION     "0.12"
 
 /* screen: 352 x 224 = 44 x 28 text cells of 8 x 8 */
 #define SCR_W       352
@@ -1220,6 +1221,7 @@ static void open_midi(const char *name)
     int r;
 
     wav_close();
+    mod_close();
     r = midi_open(name);
     if (r != 0)
     {
@@ -1237,6 +1239,7 @@ static void open_wav(const char *name)
     int r;
 
     midi_close();
+    mod_close();
     r = wav_open(name);
 
     if (r != 0)
@@ -1248,6 +1251,27 @@ static void open_wav(const char *name)
     win[W_PLAY].title = play_title;
     raise_win(W_PLAY);
     wav_play();
+}
+
+static void open_mod(const char *name)
+{
+    int r;
+
+    wav_close();
+    midi_close();
+    set_status("LOADING THE SAMPLES...");
+    r = mod_open(name);
+    if (r != 0)
+    {
+        set_status(r == -2 ? "NOT A MOD OR S3M FILE" : r == -3 ? "MODULE TOO BIG (2 MB MAX)" :
+                   r == -4 ? "NO SAMPLES FIT IN SOUND RAM" : "CAN'T OPEN THE FILE");
+        return;
+    }
+    set_status("");
+    copy_str(play_title, name, sizeof(play_title));
+    win[W_PLAY].title = play_title;
+    raise_win(W_PLAY);
+    mod_play();
 }
 
 static void open_pic(const char *name)
@@ -1284,6 +1308,8 @@ static void file_open(void)
         open_wav(files[fcur].name);
     else if (has_ext(files[fcur].name, "MID") || has_ext(files[fcur].name, "MIDI") || has_ext(files[fcur].name, "SMF"))
         open_midi(files[fcur].name);
+    else if (has_ext(files[fcur].name, "MOD") || has_ext(files[fcur].name, "S3M"))
+        open_mod(files[fcur].name);
     else if (has_ext(files[fcur].name, "BMP") || has_ext(files[fcur].name, "TGA"))
         open_pic(files[fcur].name);
     else
@@ -1363,12 +1389,19 @@ static void draw_play(void)
     unsigned int pos, len;
 
     put(W_PLAY, p->c + 2, r, cut(p->title, p->cw - 4), title_color(W_PLAY));
-    if (midi_is_open())
+    if (mod_is_open())
+    {
+        pos = mod_position_s();
+        put(W_PLAY, c, r + 2, mod_info(), T_BLACK);
+        put(W_PLAY, c, r + 3, cut(mod_title(), p->cw - 2), T_BLACK);
+        putf(W_PLAY, c, r + 4, T_BLACK, "%s  %02u:%02u", mod_is_playing() ? "PLAYING" : "STOPPED", pos / 60, pos % 60);
+        putf(W_PLAY, c, r + 5, T_BLACK, "ORDER %02d/%02d  ROW %02d", mod_order() + 1, mod_orders(), mod_row());
+    }
+    else if (midi_is_open())
     {
         pos = midi_position_s();
         put(W_PLAY, c, r + 2, midi_info(), T_BLACK);
         putf(W_PLAY, c, r + 4, T_BLACK, "%s  %02u:%02u", midi_is_playing() ? "PLAYING" : "STOPPED", pos / 60, pos % 60);
-        put(W_PLAY, c, r + 5, midi_debug(), T_BLACK);
     }
     else
     {
@@ -1448,6 +1481,7 @@ static void close_win(int w)
     {
         wav_close();
         midi_close();
+        mod_close();
     }
     drop_win(w);
 }
@@ -1567,6 +1601,7 @@ static void boot_game(void)
 {
     wav_close();
     midi_close();
+    mod_close();
     save_state(1);
     saroo_logf("Saturn OS %s: booting %s\n", VERSION, gname[gcur]);
     set_status("BOOTING...");
@@ -1827,6 +1862,7 @@ static void step(void)
         ++del_age;
     wav_step();
     midi_step();
+    mod_step();
     if (win[W_CD].open && ++cd_poll >= 20)          /* the CD status, three times a second */
     {
         cd_poll = 0;
@@ -1922,14 +1958,14 @@ static void step(void)
     }
     else if (h >= HIT_PBTN && h < HIT_PBTN + 3)
     {
-        int m = midi_is_open();
+        int m = midi_is_open(), k = mod_is_open();
 
         if (h == HIT_PBTN)
-            m ? midi_play() : wav_play();
+            k ? mod_play() : m ? midi_play() : wav_play();
         else if (h == HIT_PBTN + 1)
-            m ? midi_pause() : wav_pause();
+            k ? mod_pause() : m ? midi_pause() : wav_pause();
         else
-            m ? midi_stop() : wav_stop();
+            k ? mod_stop() : m ? midi_stop() : wav_stop();
     }
     else if (h >= HIT_DBTN && h < HIT_DBTN + 3)
     {
