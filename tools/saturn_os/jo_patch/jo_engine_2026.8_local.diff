@@ -1,8 +1,8 @@
 ﻿diff --git "a/C:\\Users\\charl\\Desktop\\joengine-2026.8\\jo_engine\\core.c.orig" "b/C:\\Users\\charl\\Desktop\\joengine-2026.8\\jo_engine\\core.c"
-index 3466654..956d1cc 100644
+index 3466654..58bf2fe 100644
 --- "a/C:\\Users\\charl\\Desktop\\joengine-2026.8\\jo_engine\\core.c.orig"
 +++ "b/C:\\Users\\charl\\Desktop\\joengine-2026.8\\jo_engine\\core.c"
-@@ -673,6 +673,46 @@ void                    __jo_core_set_screens_order(jo_scroll_screen screen1, ..
+@@ -673,6 +673,50 @@ void                    __jo_core_set_screens_order(jo_scroll_screen screen1, ..
      va_end(va);
  }
  
@@ -26,6 +26,10 @@ index 3466654..956d1cc 100644
 +    __jo_screen.background_height = (short)(__jo_screen.interlace ? height >> 1 : height);
 +    __jo_screen.clock_352 = width == 352 || width == 704;
 +    __jo_core_tv_mode_set = true;
++    // The system clipping of the VDP1: its start value is the compiled size (JO_TV_WIDTH - 1), and only
++    // jo_core_set_screen_resolution() changed it (the sprites past x = 319 of a 352 mode were not drawn)
++    __jo_vdp1_system_clip_right = (short)(width - 1);
++    __jo_vdp1_system_clip_bottom = (short)(height - 1);
 +    return (true);
 +}
 +
@@ -49,7 +53,7 @@ index 3466654..956d1cc 100644
  void			    jo_core_init(const jo_color back_color)
  {
  #ifdef JO_DEBUG
-@@ -685,12 +725,18 @@ void			    jo_core_init(const jo_color back_color)
+@@ -685,12 +729,18 @@ void			    jo_core_init(const jo_color back_color)
      is_memory_ok =
  #endif
      jo_init_memory();
@@ -71,7 +75,7 @@ index 3466654..956d1cc 100644
      jo_list_init(&__vblank_callbacks);
      jo_list_init(&__callbacks);
  #ifdef JO_COMPILE_WITH_DUAL_CPU_SUPPORT
-@@ -722,7 +768,9 @@ void			    jo_core_init(const jo_color back_color)
+@@ -722,7 +772,9 @@ void			    jo_core_init(const jo_color back_color)
      if (!is_memory_ok)
          jo_core_error("Please reduce JO_GLOBAL_MEMORY_SIZE_FOR_MALLOC");
  #endif

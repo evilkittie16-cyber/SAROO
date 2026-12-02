@@ -18,14 +18,17 @@
 
 static int          owned = 1, sounds = 1;          /* jo_core_init() started the driver */
 
+/* jo's tone volume is in steps of 0.75 dB below full (TL = (127 - volume) x 2, 0.375 dB each): 112 is about
+   -11 dB, 120 about -5 dB (56 and 80 were -53 and -35 dB: not heard) */
+
 /* the click of a button or a menu item: a short high sine */
-static const jo_audio_tone click_tone = { 1600, 0, 0, 30, 56, 0, 0, 0, 4, 0, 0, JoToneSine };
+static const jo_audio_tone click_tone = { 1600, 0, 0, 40, 112, 0, 0, 0, 4, 0, 0, JoToneSine };
 
 /* a requester: two notes, a fourth apart, with a little FM for a bell */
 static const jo_audio_note chime_notes[2] =
 {
-    { 0,  { 880,  0, 0, 260, 80, 0, 0, 12, 14, 0, 0, JoToneSine } },
-    { 90, { 1175, 0, 0, 420, 80, 0, 0, 12, 14, 0, 0, JoToneSine } },
+    { 0,  { 880,  0, 0, 260, 120, 0, 0, 12, 14, 0, 0, JoToneSine } },
+    { 90, { 1175, 0, 0, 420, 120, 0, 0, 12, 14, 0, 0, JoToneSine } },
 };
 
 void snd_init(int sounds_on)
