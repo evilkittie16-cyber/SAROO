@@ -159,3 +159,10 @@ misaligned longword: SH-2 address error, the Saturn froze).
 1.11 (2026-12-02): the map register is saved when the program starts and always put back as it was. With the phase
 4b layout (the SAROO runs from CS1: register bit 1 on, bit 0 off) test 13 becomes "CS0 LOW 4MB" and tests
 0x22000000-0x223FFFFF, which is free RAM there; CS1 is never written then.
+
+1.11a-c (2026-12-02): test 13 never writes CS1 when the CS1 window is already on (the SAROO lives there under phase 4)
+and skips with "SKIP: MIRROR ON" if the boot mirror is on; it saves CS0's first 4KB (the SAROO's cart header copy, so a
+console reset still finds the SAROO) and puts it back when done.
+
+1.12 (2026-12-02): release for phase 4. Refresh page row 8: RESETS now/at start, the reset line's level, and the memory map
+register now/at start (phase 4 layout: MAP 2 = SAROO in CS1, CS0 free RAM). Debug readouts of 1.11b removed.

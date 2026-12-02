@@ -1126,19 +1126,9 @@ static void             draw_ref_page(void)
     jo_printf_with_color(1, 7, JO_COLOR_INDEX_White, "LEN MIN %-4u MAX %-4u CLK (10NS) ", mon_read(14), mon_read(15));
     /* 1.10: phase 4a FPGA watches the Saturn reset line (SS_RST): resets seen since power-up and its level now
        (an older FPGA shows 0 and LOW) */
-    /* 1.11b: and what the 4b boot stub saw: the map before and after it wrote 6 ({before, after, 'P4B!'} at
-       0x240A2FF0 in CS1, readable while the CS1 window is on) */
-    {
-        const volatile unsigned int *pr = (const volatile unsigned int *)0x240A2FF0u;
-        const int   win = is_saroo() && (MAP_REG & 2u);
-
-        if (win && pr[2] == 0x50344221u)
-            jo_printf_with_color(1, 8, JO_COLOR_INDEX_White, "RST %u/%u %s MAP %u/%u STUB %X>%X    ", mon_read(30),
-                                 rst_at_start, mon_read(31) ? "HI" : "LO", MAP_REG & 7u, map_orig, pr[0] & 7u, pr[1] & 7u);
-        else
-            jo_printf_with_color(1, 8, JO_COLOR_INDEX_White, "RST %u/%u %s MAP %u/%u STUB --     ", mon_read(30),
-                                 rst_at_start, mon_read(31) ? "HI" : "LO", is_saroo() ? (MAP_REG & 7u) : 0u, map_orig);
-    }
+    /* 1.12: resets now/at start, reset line, memory map register now/at start (phase 4: 2 = SAROO in CS1, CS0 free) */
+    jo_printf_with_color(1, 8, JO_COLOR_INDEX_White, "RESETS %u/%u LINE %s  MAP %u/%u          ", mon_read(30),
+                         rst_at_start, mon_read(31) ? "HI" : "LO", is_saroo() ? (MAP_REG & 7u) : 0u, map_orig);
     jo_printf_with_color(1, 9, JO_COLOR_INDEX_Yellow, "SDRAM REFRESHES BY SLOT            ");
     jo_printf_with_color(1, 10, JO_COLOR_INDEX_White, "E SATURN CYCLE %-10u          ", mon_read(24));
     jo_printf_with_color(1, 11, JO_COLOR_INDEX_White, "H CACHE HIT    %-10u          ", mon_read(26));
@@ -1564,7 +1554,7 @@ static void             draw(void)
     unsigned int        percent;
 
     jo_set_printf_color_index(JO_COLOR_INDEX_White);
-    jo_printf(1, 1, "RAM CART STRESS 1.11C      RUN %u", run_count);
+    jo_printf(1, 1, "RAM CART STRESS 1.12       RUN %u", run_count);
     switch (cart_kind)
     {
     case KIND_4MB:

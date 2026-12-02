@@ -87,15 +87,8 @@ _cs1_start:
 	! long as nothing has overwritten CS0's first 4KB; 0x02000F00 keeps
 	! working for homebrew and the CD player's START.
 	mov.l	map_ptr, r0
-	mov.w	@r0, r2				! [PHASE4] debug: the map before (expect 3)
 	mov		#2, r1
 	mov.w	r1, @r0
-	mov.w	@r0, r1				! [PHASE4] debug: and after (expect 2)
-	mov.l	probe_ptr, r3		! store {before, after, 'P4B!'} at 0x240A2FF0 (CS1,
-	mov.l	r2, @r3				! unused, below the settings) for RAMCART-Stress
-	mov.l	r1, @(4,r3)
-	mov.l	probe_magic, r1
-	mov.l	r1, @(8,r3)
 	mov.l	head_src, r1
 	mov.l	head_dst, r2
 	mov.l	head_end, r3
@@ -223,8 +216,6 @@ map_ptr:    .long 0x25807024	! [PHASE4] FPGA memory map register
 head_src:   .long __ip_start		! [PHASE4] the header + head, as linked (CS1 0x04000000)
 head_dst:   .long 0x22000000		! [PHASE4] their copy in CS0 RAM (cache-through)
 head_end:   .long _stub_head_end
-probe_ptr:  .long 0x240A2FF0		! [PHASE4] debug note for RAMCART-Stress (free: between the game list and the settings)
-probe_magic: .long 0x50344221		! 'P4B!'
 
 
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
