@@ -1,5 +1,5 @@
 /*******************************************************************
-* SAROO-DevTest 1.3: tests saroo_dev.h 2 (SAROO phase 5) on hardware.
+* SAROO-DevTest 1.4: tests saroo_dev.h 2 (SAROO phase 5) on hardware.
 *
 *  1. SAROO and its function table ('SR05' at 0x02000F40)
 *  2. API level (1: saroo_logf, crash dumps, FRT left alone)
@@ -93,7 +93,7 @@ static void run_tests(void)
     set(1, saroo_api_level() >= 1, saroo_api_level());
 
     /* 3, 4 */
-    jo_sprintf(line, "SAROO-DevTest 1.3 run %u: start\n", runs);
+    jo_sprintf(line, "SAROO-DevTest 1.4 run %u: start\n", runs);
     n = saroo_log(line);
     set(2, n == text_len(line), n);
     n = saroo_logf("  logf: %d %u %x %s %c %08x\n", -12, 34u, 0xBEEFu, "ok", 'Z', 0x1234u);
@@ -189,7 +189,7 @@ static void draw(void)
     int i;
 
     jo_set_printf_color_index(JO_COLOR_INDEX_White);
-    jo_printf(1, 1, "SAROO-DEVTEST 1.3  %s    RUN %u", (VDP2_TVSTAT & 1u) ? "50HZ" : "60HZ", runs);
+    jo_printf(1, 1, "SAROO-DEVTEST 1.4  %s    RUN %u", (VDP2_TVSTAT & 1u) ? "50HZ" : "60HZ", runs);
     for (i = 0; i < NTESTS; i++)
     {
         jo_printf_with_color(1, 3 + i, JO_COLOR_INDEX_White, "%2d %-15s", i + 1, names[i]);
@@ -223,7 +223,17 @@ static void step(void)
         unsigned int odd = 0x06040002u + (runs & 0u);   /* not 4-byte aligned, known only at run time */
         unsigned int v;
 
-        saroo_log("SAROO-DevTest 1.3: crashing on purpose (mov.l from 06040002)\n");
+        {
+            unsigned int vbr;
+            volatile unsigned int *vec;
+
+            __asm__ volatile ("stc vbr, %0" : "=r" (vbr));
+            vec = (volatile unsigned int *)vbr;
+            /* the SAROO's handlers live in its resident code at 0x04xxxxxx */
+            saroo_logf("SAROO-DevTest 1.4: VBR %08x, vectors 4 %08x 6 %08x 9 %08x 10 %08x\n",
+                       vbr, vec[4], vec[6], vec[9], vec[10]);
+        }
+        saroo_log("SAROO-DevTest 1.4: crashing on purpose (mov.l from 06040002)\n");
         /* 1.2: a real 32-bit load; 1.1's C read was split into two 16-bit
            reads by the compiler, so nothing crashed */
         __asm__ volatile ("mov.l @%1, %0" : "=r" (v) : "r" (odd) : "memory");

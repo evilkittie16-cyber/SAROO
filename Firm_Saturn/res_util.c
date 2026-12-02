@@ -559,7 +559,14 @@ void crash_dump(REGS *r, int type)
 	if(busy)
 		while(1);
 	busy = 1;
-	REG16(0x25f00000) = 0x001f;	/* colour 0 red: a visible "it crashed" */
+	/* red: colour 0 and the VDP2 back screen colour (most programs' background;
+	   jo engine's black screen is the back screen), and the display on */
+	REG16(0x25f00000) = 0x001f;
+	{
+		u32 bk = ((REG16(0x25f800ac) & 7) << 16) | REG16(0x25f800ae);	/* BKTAU/BKTAL */
+		REG16(0x25e00000 + ((bk << 1) & 0x7fffe)) = 0x801f;
+		REG16(0x25f80000) |= 0x8000;					/* TVMD DISP */
+	}
 
 	name = (t==ISR_GEN_INST)? "ILLEGAL INSTRUCTION" : (t==ISR_SLOT_INST)? "ILLEGAL SLOT INSTRUCTION" :
 	       (t==ISR_CPU_ADDR)? "CPU ADDRESS ERROR" : (t==ISR_DMA_ADDR)? "DMA ADDRESS ERROR" : "EXCEPTION";
