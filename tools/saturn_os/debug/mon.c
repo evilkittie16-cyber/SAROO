@@ -280,35 +280,49 @@ static void measure(void)                           /* the game's clock (BIOS) a
     lines = R16(0x25F8000Au) & 0x3FFu;
 }
 
+/* The only VDP2 registers the debugger's screen writes (TVMD aside, which
+   reads back), and what it writes: NBG0 alone, on top, plain. Everything
+   else keeps the game's value, and only these are put back when it runs on.
+   BGON is last. */
+static const u16 sregs[][2] =
+{
+    { 0x0E, 0x1000 },                               /* RAMCTL: 2048 colours, banks not split (reads back) */
+    { 0x10, 0x04FF },                               /* CYCA0L: T0 NBG0 names, T1 NBG0 characters */
+    { 0x12, 0xFFFF },                               /* CYCA0U */
+    { 0x22, 0 },                                    /* MZCTL: no mosaic */
+    { 0x28, 0 },                                    /* CHCTLA: NBG0 16 colours, 1x1 cells */
+    { 0x30, 0xC000 },                               /* PNCN0: 1-word names, 12-bit character numbers */
+    { 0x3A, 0 },                                    /* PLSZ: 1x1 planes */
+    { 0x3C, 0 },                                    /* MPOFN */
+    { 0x40, (MAP_OFF / 0x2000u) * 0x0101u },        /* MPABN0, MPCDN0: the one page */
+    { 0x42, (MAP_OFF / 0x2000u) * 0x0101u },
+    { 0x70, 0 }, { 0x72, 0 }, { 0x74, 0 }, { 0x76, 0 },    /* NBG0 scroll 0 */
+    { 0x78, 1 }, { 0x7A, 0 }, { 0x7C, 1 }, { 0x7E, 0 },    /* zoom 1.0 */
+    { 0x98, 0 },                                    /* ZMCTL */
+    { 0x9A, 0 },                                    /* SCRCTL: no line or cell scroll */
+    { 0xAC, 0 },                                    /* back screen: one colour */
+    { 0xAE, BACK_OFF / 2u },
+    { 0xD0, 0 },                                    /* WCTLA: no windows on NBG0 */
+    { 0xE2, 0 },                                    /* SDCTL: no shadow */
+    { 0xE4, 7 },                                    /* CRAOFA: NBG0 in colour bank 7 */
+    { 0xE8, 0 },                                    /* LNCLEN: no line colour */
+    { 0xEA, 0 },                                    /* SFPRMD */
+    { 0xEC, 0 },                                    /* CCCTL: no colour calculation */
+    { 0xF0, 0 }, { 0xF2, 0 }, { 0xF4, 0 }, { 0xF6, 0 },    /* sprite priorities 0: hidden */
+    { 0xF8, 7 },                                    /* PRINA: NBG0 at the top */
+    { 0x110, 0 },                                   /* CLOFEN: no colour offset */
+    { 0x20, 1 },                                    /* BGON: NBG0 only */
+};
+#define N_SREGS     (int)(sizeof sregs / sizeof sregs[0])
+
 static void screen_regs(void)
 {
     static const u16 pal[4] = { 0x7FFF, 0x03FF, 0x03E0, 0x001F };   /* white, yellow, green, red (BGR555) */
-    u32 o;
     int c, y, x;
 
     wait_vblank();
-    for (o = 0x02; o < 0x120; o += 2)               /* everything off (not TVMD, nor the read-only status) */
-        if (o < 0x04 || o > 0x0A)
-            VREG(o) = 0;
-    VREG(0x0E) = 0x1000;                            /* RAMCTL: 2048 colours, banks not split */
-    VREG(0x10) = 0x04FF;                            /* CYCA0L: T0 NBG0 names, T1 NBG0 characters */
-    VREG(0x12) = 0xFFFF;
-    VREG(0x14) = 0xFFFF;
-    VREG(0x16) = 0xFFFF;
-    VREG(0x18) = 0xFFFF;
-    VREG(0x1A) = 0xFFFF;
-    VREG(0x1C) = 0xFFFF;
-    VREG(0x1E) = 0xFFFF;
-    VREG(0x30) = 0xC000;                            /* PNCN0: 1-word names, 12-bit character numbers */
-    VREG(0x40) = (MAP_OFF / 0x2000u) * 0x0101u;     /* MPABN0, MPCDN0: the one page */
-    VREG(0x42) = (MAP_OFF / 0x2000u) * 0x0101u;
-    VREG(0x78) = 1;                                 /* zoom 1.0 */
-    VREG(0x7C) = 1;
-    VREG(0xAC) = 0;                                 /* back screen: one colour */
-    VREG(0xAE) = (u16)(BACK_OFF / 2u);
-    VREG(0xE4) = 7;                                 /* CRAOFA: NBG0 in colour bank 7 */
-    VREG(0xF8) = 7;                                 /* NBG0 at the top, the rest hidden */
-    VREG(0x20) = 1;                                 /* BGON: NBG0 only */
+    for (c = 0; c < N_SREGS; c++)
+        VREG(sregs[c][0]) = sregs[c][1];
     R16(VRAM + BACK_OFF) = 0x3082;                  /* dark blue */
     for (c = 0; c < 128; c++)
         for (y = 0; y < 8; y++)
@@ -428,11 +442,10 @@ static void screen_off(void)
         R16(VRAM + SAVE_OFF + i * 2) = save_vram[i];
     for (i = 0; i < CRAM_LEN / 2; i++)
         R16(0x25F00000u + CRAM_OFF + i * 2) = save_cram[i];
-    if (vreadable > 0 || vcopy)                     /* the game's own settings back, the screen mode last */
+    if (vreadable > 0 || vcopy)                     /* the game's own values back, only where the screen wrote; the mode last */
     {
-        for (i = 1; i < N_VREGS; i++)
-            if (i < 2 || i > 5)
-                VREG(i * 2) = vregs[i];
+        for (i = 0; i < (u32)N_SREGS; i++)
+            VREG(sregs[i][0]) = vregs[sregs[i][0] / 2];
         VREG(0x00) = vregs[0];
     }
     else                                            /* only what reads back */
