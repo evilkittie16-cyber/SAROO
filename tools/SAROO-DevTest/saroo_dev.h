@@ -45,8 +45,8 @@
 #define SAROO_MON           SAROO_REG16(0x25807020u)    /* timing monitor: write sel, read 32 bits */
 #define SAROO_MON_LO        SAROO_REG16(0x25807022u)
 #define SAROO_MAP           SAROO_REG16(0x25807024u)    /* memory map: 2 = phase 4 layout */
-#define SAROO_TIMER_HI      SAROO_REG16(0x2589700Cu)    /* free-running 1 us counter */
-#define SAROO_TIMER_LO      SAROO_REG16(0x2589700Eu)
+#define SAROO_TIMER_HI      SAROO_REG16(0x2580700Cu)    /* free-running 1 us counter (0x258070xx: */
+#define SAROO_TIMER_LO      SAROO_REG16(0x2580700Eu)    /* via 0x258970xx +E reads +C) */
 #define SAROO_CMD           SAROO_REG16(0x25897010u)
 #define SAROO_ARG           SAROO_REG16(0x25897014u)
 
@@ -127,9 +127,9 @@ static inline int saroo_log(const char *text)
 #define saroo_printk(...)   (saroo_present() ? ((saroo_printk_fn)SAROO_TABLE[0x3C / 4])(__VA_ARGS__) : -1)
 
 /* Free-running microsecond counter in the FPGA (wraps after about 71
-   minutes; use differences: t1 - t0). Derived from the board's oscillator:
-   may be off by about 2% on some boards, so time frames by vblank and use
-   this for short intervals. 0 without a SAROO. */
+   minutes; use differences: t1 - t0). Derived from the board's oscillator,
+   accurate to the oscillator's tolerance (50 MHz, a few ppm). 0 without a
+   SAROO. */
 static inline unsigned int saroo_time_us(void)
 {
     unsigned int h1, h2, l;
