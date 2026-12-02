@@ -1,5 +1,5 @@
 /*******************************************************************
-* Saturn OS kernel 0.5 (phase 4): the desktop with windows and a CD player.
+* Saturn OS kernel 0.6 (phase 4): desktop, windows, CD player, settings.
 *
 * Loaded by the boot loader from KERNEL.BIN on /SAROO/DISK.VHD (the SAROO
 * starts it at power-on and reset, phase 3). Desktop icons:
@@ -11,6 +11,8 @@
 *   CD drive    the CD player: the disc in the SAROO's drive (a game image
 *               mounted from the Games drawer with [MOUNT]) or in the
 *               console's own drive; track list, play, pause, stop
+*   Settings    desktop colour, pointer speed, game start (reset or fast);
+*               [SAVE] writes SETTINGS.CFG
 *   SAROO       resets into the SAROO's own menu
 *
 * The pad's d-pad (or a Shuttle Mouse in port 1) moves the pointer.
@@ -30,7 +32,7 @@
 #include "ff.h"
 #include "cd.h"
 
-#define VERSION     "0.5"
+#define VERSION     "0.6"
 
 /* screen: 352 x 224 = 44 x 28 text cells of 8 x 8 */
 #define SCR_W       352
@@ -52,7 +54,7 @@
 #define MAX_FILES   200
 #define DISK_ROWS   15
 #define CD_ROWS     11
-#define ICON_Y(i)   (16 + (i) * 48)                 /* desktop icon tops */
+#define ICON_Y(i)   (8 + (i) * 40)                  /* desktop icon tops */
 
 #define THUMBS      ((jo_color *)0x22100000u)       /* cart RAM (CS0), past the reset copy */
 #define COVER_BUF   ((unsigned char *)0x00200000u)  /* low work RAM */
@@ -72,8 +74,8 @@
 #define T_BLUE      JO_COLOR_INDEX_Blue
 #define T_YELLOW    JO_COLOR_INDEX_Yellow
 
-enum { I_DISK, I_GAMES, I_CD, I_SAROO, N_ICONS };
-enum { W_DISK, W_GAMES, W_CD, N_WIN };
+enum { I_DISK, I_GAMES, I_CD, I_SET, I_SAROO, N_ICONS };
+enum { W_DISK, W_GAMES, W_CD, W_SET, N_WIN };
 
 typedef struct
 {
@@ -99,6 +101,7 @@ static window       win[N_WIN] =
     { 0, 9, 3, 34, 22, "HARD DISK" },
     { 0, 7, 2, 37, 25, "GAMES" },
     { 0, 8, 4, 35, 22, "CD DRIVE" },
+    { 0, 9, 6, 34, 12, "SETTINGS" },
 };
 static int          order[N_WIN], nopen, dirty = 1;
 static signed char  cover[ROWS][COLS];              /* front-most window of each cell, -1 desktop */
@@ -110,7 +113,7 @@ static unsigned char tcol[ROWS][COLS], tcol_old[ROWS][COLS];
 /* desktop */
 static jo_color     icon_px[N_ICONS][ICON * ICON];
 static int          icon_id[N_ICONS], desk_sel;
-static const char  *const icon_name[N_ICONS] = { "HARD DISK", "GAMES", "CD DRIVE", "SAROO" };
+static const char  *const icon_name[N_ICONS] = { "HARD DISK", "GAMES", "CD DRIVE", "SETTINGS", "SAROO" };
 
 /* hard disk window */
 static entry        files[MAX_FILES];
@@ -121,7 +124,7 @@ static unsigned int free_mb;
 /* games window */
 static jo_color     frame_px[FR_W * FR_H], slot_px[TH_W * TH_H];
 static int          frame_id, slot_id[PAGE], slot_shown[PAGE], dframe_id;
-static jo_color     dframe_px[48 * 48];
+static jo_color     dframe_px[48 * 44];
 static char         gname[MAX_GAMES][NAME_LEN];
 static int          categories, category, ngames, gcur, gpage = -1;
 
@@ -130,6 +133,17 @@ static unsigned int cd_toc_buf[CD_TOC_WORDS];
 static int          cd_real, cd_have_toc, cd_first, cd_last, cd_sel, cd_top;
 static int          cd_st = -1, cd_track, cd_fad, cd_poll;
 static char         cd_name[NAME_LEN];
+
+/* settings (SETTINGS.CFG: COLOUR=n, POINTER=n, FASTSTART=n) */
+static int          set_colour, set_ptr = 1, set_fast;
+static const jo_color desk_cols[5] =
+{
+    JO_COLOR_RGB(0, 84, 170), JO_COLOR_RGB(0, 110, 110), JO_COLOR_RGB(88, 88, 100),
+    JO_COLOR_RGB(0, 0, 0), JO_COLOR_RGB(80, 40, 120)
+};
+static const char  *const col_names[5] = { "BLUE", "TEAL", "GREY", "BLACK", "PURPLE" };
+static const char  *const ptr_names[3] = { "SLOW", "NORMAL", "FAST" };
+static const unsigned char ptr_speed[3][3] = { { 1, 2, 3 }, { 1, 3, 6 }, { 2, 5, 9 } };
 
 /* pointer */
 static jo_color     ptr_px[16 * 16];
@@ -324,7 +338,7 @@ static void draw_frames(void)
 {
     int i;
 
-    fill(0, 0, SCR_W, SCR_H, C_DESK);
+    fill(0, 0, SCR_W, SCR_H, desk_cols[set_colour]);
     for (i = 0; i < nopen; i++)
     {
         window *w = &win[order[i]];
@@ -382,6 +396,12 @@ static void make_sprites(void)
                 p[y * ICON + x] = (d < 12 * 12) ? JO_COLOR_RGB(150, 150, 170) :
                                   ((dx + dy) > 20 ? JO_COLOR_RGB(255, 255, 255) : JO_COLOR_RGB(200, 200, 215));
         }
+    p = icon_px[I_SET];                             /* three sliders */
+    for (i = 0; i < 3; i++)
+    {
+        rect(p, ICON, 4, 7 + i * 8, 28, 9 + i * 8, JO_COLOR_RGB(220, 220, 220));
+        rect(p, ICON, 8 + i * 7, 4 + i * 8, 13 + i * 7, 12 + i * 8, JO_COLOR_RGB(255, 140, 40));
+    }
     p = icon_px[I_SAROO];                           /* a dark cartridge with a label */
     rect(p, ICON, 5, 4, 27, 28, JO_COLOR_RGB(50, 50, 60));
     rect(p, ICON, 9, 8, 23, 18, JO_COLOR_RGB(240, 240, 240));
@@ -404,13 +424,13 @@ static void make_sprites(void)
         frame_id = jo_sprite_add(&img);
     }
 
-    rect(dframe_px, 48, 0, 0, 48, 48, clear);       /* desktop selection frame */
+    rect(dframe_px, 48, 0, 0, 48, 44, clear);       /* desktop selection frame */
     rect(dframe_px, 48, 0, 0, 48, 2, C_SEL);
-    rect(dframe_px, 48, 0, 46, 48, 48, C_SEL);
-    rect(dframe_px, 48, 0, 0, 2, 48, C_SEL);
-    rect(dframe_px, 48, 46, 0, 48, 48, C_SEL);
+    rect(dframe_px, 48, 0, 42, 48, 44, C_SEL);
+    rect(dframe_px, 48, 0, 0, 2, 44, C_SEL);
+    rect(dframe_px, 48, 46, 0, 48, 44, C_SEL);
     {
-        jo_img img = { 48, 48, dframe_px };
+        jo_img img = { 48, 44, dframe_px };
 
         dframe_id = jo_sprite_add(&img);
     }
@@ -515,6 +535,63 @@ static int load_state(int *cat, int *game)
     *cat = parse_int(&s);
     *game = parse_int(&s);
     return 1;
+}
+
+/* SETTINGS.CFG: lines KEY=number */
+static int setting(const char *buf, const char *key, int def, int max)
+{
+    const char *s = buf;
+    int k;
+
+    while (*s)
+    {
+        for (k = 0; key[k] && s[k] == key[k]; k++)
+            ;
+        if (!key[k] && s[k] == '=')
+        {
+            const char *v = s + k + 1;
+            int n = parse_int(&v);
+
+            return n <= max ? n : def;
+        }
+        while (*s && *s != '\n')
+            ++s;
+        if (*s)
+            ++s;
+    }
+    return def;
+}
+
+static void load_settings(void)
+{
+    FIL  f;
+    char buf[160];
+    UINT n = 0;
+
+    if (!mounted || f_open(&f, "/SETTINGS.CFG", FA_READ) != FR_OK)
+        return;
+    f_read(&f, buf, sizeof(buf) - 1, &n);
+    f_close(&f);
+    buf[n] = 0;
+    set_colour = setting(buf, "COLOUR", 0, 4);
+    set_ptr = setting(buf, "POINTER", 1, 2);
+    set_fast = setting(buf, "FASTSTART", 0, 1);
+}
+
+static int save_settings(void)
+{
+    FIL  f;
+    char buf[96];
+    UINT n;
+
+    if (!mounted || cd_real)
+        return -1;
+    jo_sprintf(buf, "COLOUR=%d\r\nPOINTER=%d\r\nFASTSTART=%d\r\n", set_colour, set_ptr, set_fast);
+    if (f_open(&f, "/SETTINGS.CFG", FA_WRITE | FA_CREATE_ALWAYS) != FR_OK)
+        return -1;
+    f_write(&f, buf, jo_strlen(buf), &n);
+    f_close(&f);
+    return 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -670,7 +747,7 @@ static void draw_desktop(void)
 
         sprite_for(-1, icon_id[i], 16, y, ICON, ICON, 500);
         if (i == desk_sel)
-            sprite_for(-1, dframe_id, 8, y - 6, 48, 48, 510);
+            sprite_for(-1, dframe_id, 8, y - 4, 48, 44, 510);
         put(-1, 1, (y + 34) / 8, icon_name[i], i == desk_sel ? T_YELLOW : T_WHITE);
     }
     putf(-1, 0, 0, T_WHITE, "SATURN OS %s  %s  BOOT %d", VERSION, mounted ? label : "NO DISK", boots);
@@ -853,10 +930,33 @@ static void draw_cd(void)
         put(W_CD, p->c + p->cw - 13, r + p->ch - 2, "<PREV  NEXT>", T_BLUE);
 }
 
+static void draw_set(void)
+{
+    window *p = &win[W_SET];
+    int c = p->c + 1, r = p->r;
+
+    put(W_SET, p->c + 2, r, p->title, title_color(W_SET));
+    put(W_SET, c, r + 2, "DESKTOP COLOUR", T_BLACK);
+    put(W_SET, c + 15, r + 2, "[<]", T_BLUE);
+    put(W_SET, c + 19, r + 2, col_names[set_colour], T_BLACK);
+    put(W_SET, c + 28, r + 2, "[>]", T_BLUE);
+    put(W_SET, c, r + 4, "POINTER SPEED", T_BLACK);
+    put(W_SET, c + 15, r + 4, "[<]", T_BLUE);
+    put(W_SET, c + 19, r + 4, ptr_names[set_ptr], T_BLACK);
+    put(W_SET, c + 28, r + 4, "[>]", T_BLUE);
+    put(W_SET, c, r + 6, "GAME START", T_BLACK);
+    put(W_SET, c + 15, r + 6, "[<]", T_BLUE);
+    put(W_SET, c + 19, r + 6, set_fast ? "FAST" : "RESET", T_BLACK);
+    put(W_SET, c + 28, r + 6, "[>]", T_BLUE);
+    put(W_SET, c, r + 7, set_fast ? "FAST: NO RESET, TRY IT PER GAME" : "RESET: THE SAFE WAY", T_BLACK);
+    if (set_fast && level < 4)
+        put(W_SET, c, r + 8, "FAST NEEDS SAROO API LEVEL 4", T_BLACK);
+    put(W_SET, c, r + 10, "[SAVE]", T_BLUE);
+}
+
 static void draw(void)
 {
-    int i;
-    if (dirty)
+    int i;    if (dirty)
     {
         build_cover();
         draw_frames();
@@ -869,6 +969,8 @@ static void draw(void)
             draw_disk();
         else if (order[i] == W_GAMES)
             draw_games();
+        else if (order[i] == W_SET)
+            draw_set();
         else
             draw_cd();
     text_end();
@@ -908,6 +1010,11 @@ static void open_icon(int i)
     {
         cd_back_to_saroo();
         set_status("BACK ON THE SAROO DRIVE");
+    }
+    if (i == I_SET)
+    {
+        raise_win(W_SET);
+        return;
     }
     if (i == I_CD)
     {
@@ -989,7 +1096,10 @@ static void boot_game(void)
     save_state(1);
     saroo_logf("Saturn OS %s: booting %s\n", VERSION, gname[gcur]);
     set_status("BOOTING...");
-    saroo_boot_game(category, gcur);
+    if (set_fast && level >= 4)
+        saroo_boot_game_fast(category, gcur);
+    else
+        saroo_boot_game(category, gcur);
     set_status("BOOT FAILED");
 }
 
@@ -1053,7 +1163,7 @@ static void cd_button(int b)
 /* input */
 
 enum { HIT_NONE = -1, HIT_DESK = 100, HIT_TITLE = 200, HIT_CLOSE = 300, HIT_PREV = 400, HIT_NEXT = 500,
-       HIT_BODY = 600, HIT_MOUNT = 700, HIT_CDBTN = 800, HIT_GAME = 1000, HIT_FILE = 2000, HIT_TRACK = 3000 };
+       HIT_BODY = 600, HIT_MOUNT = 700, HIT_CDBTN = 800, HIT_SET = 900, HIT_GAME = 1000, HIT_FILE = 2000, HIT_TRACK = 3000 };
 
 static int inside(int x, int y, int w, int h)
 {
@@ -1069,7 +1179,7 @@ static int hit(void)
     if (w < 0)
     {
         for (i = 0; i < N_ICONS; i++)
-            if (inside(4, ICON_Y(i) - 4, 56, 48))
+            if (inside(4, ICON_Y(i) - 4, 56, 40))
                 return HIT_DESK + i;
         return HIT_NONE;
     }
@@ -1095,6 +1205,20 @@ static int hit(void)
         for (i = 0; i < CD_ROWS; i++)
             if (cd_have_toc && cd_first + cd_top + i <= cd_last && inside(c * 8, (p->r + 4 + i) * 8, (p->cw - 2) * 8, 8))
                 return HIT_TRACK + cd_first + cd_top + i;
+    }
+    if (w == W_SET)
+    {
+        int c = p->c + 1;
+
+        for (i = 0; i < 3; i++)
+        {
+            if (inside((c + 15) * 8, (p->r + 2 + i * 2) * 8, 24, 8))
+                return HIT_SET + i * 2;
+            if (inside((c + 28) * 8, (p->r + 2 + i * 2) * 8, 24, 8))
+                return HIT_SET + i * 2 + 1;
+        }
+        if (inside(c * 8, (p->r + 10) * 8, 48, 8))
+            return HIT_SET + 6;
     }
     if (w == W_GAMES && inside((p->c + 12) * 8, (p->r + p->ch - 2) * 8, 56, 8))
         return HIT_MOUNT;
@@ -1142,7 +1266,7 @@ static void move_pointer(void)
             ++held;
         else
             held = 0;
-        sp = held < 6 ? 1 : held < 20 ? 3 : 6;      /* faster the longer it is held */
+        sp = ptr_speed[set_ptr][held < 6 ? 0 : held < 20 ? 1 : 2];  /* faster the longer it is held */
         if (jo_is_pad1_key_pressed(JO_KEY_LEFT))
             ptr_x -= sp;
         if (jo_is_pad1_key_pressed(JO_KEY_RIGHT))
@@ -1257,6 +1381,22 @@ static void step(void)
         if (twice)
             boot_game();
     }
+    else if (h >= HIT_SET && h < HIT_SET + 7)
+    {
+        int b = h - HIT_SET;
+
+        if (b == 0 || b == 1)
+        {
+            set_colour = (set_colour + (b ? 1 : 4)) % 5;
+            dirty = 1;
+        }
+        else if (b == 2 || b == 3)
+            set_ptr = (set_ptr + (b == 3 ? 1 : 2)) % 3;
+        else if (b == 4 || b == 5)
+            set_fast ^= 1;
+        else
+            set_status(save_settings() == 0 ? "SETTINGS SAVED" : "SETTINGS NOT SAVED");
+    }
     else if (h == HIT_MOUNT && ngames > 0)
         mount_game();
     else if (h >= HIT_CDBTN && h < HIT_CDBTN + 7)
@@ -1320,6 +1460,8 @@ void jo_main(void)
         if (f_getfree("", &nclst, &pfs) == FR_OK)
             free_mb = (unsigned int)(nclst * pfs->csize / 2048u);
         count_boot();
+        load_settings();
+        dirty = 1;
     }
     saroo_logf("Saturn OS %s: started (API level %d), disk %s, boot %d\n", VERSION, level, mounted ? label : "missing", boots);
     if (load_state(&cat, &game))

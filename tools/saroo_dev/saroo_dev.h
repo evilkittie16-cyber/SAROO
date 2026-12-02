@@ -70,7 +70,7 @@ static inline int saroo_present(void)
 
 /* What the firmware offers: -1 no SAROO table, 0 phase 5 (files, log),
    1 + saroo_logf, crash dumps, FRT left alone, 2 + games (list, cover,
-   boot) and CD drive select, 3 + mount a game without booting it. */
+   boot) and CD drive select, 3 + mount a game without booting it, 4 + fast start. */
 static inline int saroo_api_level(void)
 {
     if (!saroo_present())
@@ -294,6 +294,17 @@ static inline int saroo_mount_game(int category, int i)
     if (saroo_api_level() < 3)
         return -1;
     return ((saroo_mount_fn)SAROO_TABLE[0x24 / 4])(category, i);
+}
+/* Boots game i of category like saroo_boot_game, but without a console
+   reset (API level 4): faster, but a game that relies on a detail of the
+   state after a reset may not start (then the SAROO menu comes up). Use it
+   as an option, with saroo_boot_game as the safe default. Never returns. */
+static inline int saroo_boot_game_fast(int category, int i)
+{
+    if (saroo_api_level() < 4)
+        return -1;
+    ((saroo_boot_fn)SAROO_TABLE[0x34 / 4])(category, i);
+    return -2;
 }
 /* Resets the console into the SAROO's own menu (auto-boot skipped once).
    Needs the firmware with auto-boot (phase 3 or newer). */

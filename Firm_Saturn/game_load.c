@@ -471,6 +471,65 @@ static void read_1st(void)
 }
 
 
+/* [OS] API level 4: start a game without a console reset (fast start).
+   res_boot_disc_fast masks the interrupts and moves the stack to low work
+   RAM (the game loads over high work RAM, where a program's stack is), then
+   boot_fast_body puts back what the BIOS set up at power-on (its work area
+   and vectors from the ROM, as my_cdplayer does; the VBR; the 320 mode clock,
+   which also resets the VDPs and the slave CPU; the SAROO's cart timing) and
+   boots the game as the menu does. On a failure: a reset into the menu. */
+void boot_fast_body(int category, int index)
+{
+	int retv;
+
+	*(u32*)(0x25fe00a0) = 0x0000bfff;	/* SCU: every interrupt masked */
+	*(u32*)(0x25fe00a4) = 0;
+	smpc_cmd(SSHOFF);			/* slave CPU off */
+
+	memcpy((u8*)0x06000000, (u8*)0x20000600, 0x0210);
+	memcpy((u8*)0x06000220, (u8*)0x20000820, 0x08e0);
+	memcpy((u8*)0x06001100, (u8*)0x20001100, 0x0700);
+	memcpy((u8*)0x060002c0, (u8*)0x20001100, 0x0020);
+	*(u32*)(0x06000288) = 0x000018a8;	/* as _main: bios_loadcd_boot, readip, init */
+	*(u32*)(0x0600028c) = 0x00001874;
+	*(u32*)(0x0600029c) = 0x00001904;
+	*(u32*)(0x060002dc) = *(u32*)(0x2000111c);
+	__asm volatile ( "ldc %0,vbr" : : "r" (0x06000000) );
+
+	{
+		void (*set_clock)(int) = (void (*)(int))*(u32*)(0x06000320);
+		set_clock(0);			/* 320 mode clock: VDPs, SCU and slave reset */
+	}
+	*(u32*)(0x25fe00b0) = SAROO_ASR0;	/* the cart's bus timing again */
+
+	cdblock_off();
+	printk("fast start: category %d game %d\n", category, index);
+	blk_cmd(SSCMD_LISTDISC, category, 5000, NULL);
+	retv = blk_cmd(SSCMD_LOADDISC, index, 5000, NULL);
+	if(retv==0)
+		retv = bios_cd_cmd(0);
+	printk("fast start failed: %d\n", retv);
+	res_boot_disc(-1, 0);			/* back to the SAROO menu */
+}
+
+__asm__(
+"	.text\n"
+"	.align	2\n"
+"	.global	_res_boot_disc_fast\n"
+"_res_boot_disc_fast:\n"
+"	mov	#-16, r0\n"			/* SR.I = 15 */
+"	extu.b	r0, r0\n"
+"	ldc	r0, sr\n"
+"	mov.l	1f, r15\n"			/* stack: low work RAM */
+"	mov.l	2f, r0\n"
+"	jmp	@r0\n"				/* category, index stay in r4, r5 */
+"	nop\n"
+"	.align	2\n"
+"1:	.long	0x002bff00\n"
+"2:	.long	_boot_fast_body\n"
+);
+
+
 /* [PHASE5] The SAROO function table at 0x02000F04 (homebrew calls through it,
    see saroo_dev.h). The menu fills it with its own copies, which live in low
    work RAM that a game is free to overwrite; this points the entries a running
@@ -489,7 +548,8 @@ void res_fill_table(void)
 	*(u32*)(0x02000f28) = (u32)res_get_cover;
 	*(u32*)(0x02000f2c) = (u32)res_cd_select;
 	*(u32*)(0x02000f24) = (u32)res_mount_disc;	// level 3 (was the menu's conio_getc, dead once a program runs)
-	*(u32*)(0x02000f18) = 3;		// API level: 1 = saroo_logf, crash dumps, FPGA timer free for programs; 2 = + games (list, boot, cover), CD drive select; 3 = + mount a game without booting it
+	*(u32*)(0x02000f34) = (u32)res_boot_disc_fast;	// level 4 (was the menu's page_update)
+	*(u32*)(0x02000f18) = 4;		// API level: 1 = saroo_logf, crash dumps, FPGA timer free for programs; 2 = + games (list, boot, cover), CD drive select; 3 = + mount a game without booting it; 4 = + fast start (no reset)
 	*(u32*)(0x02000f40) = 0x53523035;	// 'SR05': the table is there (kept for programs built against level 0)
 
 	// [PHASE5] crash dumps: point the master's and the slave's exception

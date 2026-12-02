@@ -391,6 +391,7 @@ int  res_take_boot_request(int *category, int *index);
 void res_boot_disc(int category, int index);
 int  res_cd_select(int real);
 int  res_mount_disc(int category, int index);	// [OS] API level 3
+void res_boot_disc_fast(int category, int index);	// [OS] API level 4, game_load.c
 
 
 u32 crc32(u8 *buf, int len, u32 crc);
