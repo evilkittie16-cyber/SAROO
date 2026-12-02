@@ -1,0 +1,43 @@
+Saturn OS game debugger
+=======================
+
+A small program the OS leaves in cart RAM (CS0 0x22360000) when it boots a
+game with the debugger on (Settings, DEBUG tab, or the DEBUG menu). It needs
+the SAROO firmware with API level 5: just before the game starts, the firmware
+finds the debugger's header and calls it, and the debugger takes the game's
+exception vectors (reset button NMI, user break, illegal instruction,
+address errors). The header is cleared then, so only that one game gets it.
+
+In a game
+---------
+The reset button stops the game (instead of resetting). With "stop at the
+game's start" on, it also stops at the game's first instruction. A crash
+(illegal instruction, address error) stops in the debugger too.
+
+  A       run on
+  B       step one instruction
+  C       CODE view: breakpoint on/off at the cursor (up to 8, RAM only)
+          MEMORY view: watch writes to the 8 bytes at the cursor
+  X       go to an address (left/right: digit, up/down: value)
+  Y       CODE: back to the PC; MEMORY: the stack (R15)
+  L, R    CODE / MEMORY view
+  Z       force the picture on (320 or 352 x 224) if the screen stays black
+  START   twice: quit to the desktop (a reset)
+
+The game's sound is muted while it is stopped. The debugger's screen uses
+12 KB of VDP2 RAM and 128 bytes of colour RAM, saved and put back when the
+game runs on; the VDP2 registers can't be read, so the game's own settings
+come back when it next writes them (most games do every frame).
+
+Breakpoints are an invalid instruction written over the game's code while it
+runs. A step puts them on the next instruction(s); code in the BIOS ROM is
+stepped with the CPU's user break controller instead, which waits while the
+game masks interrupts. Only the master CPU is stopped.
+
+The last stop is kept at 0x223BF000; the OS writes it to DEBUG.LOG at its
+next start (DEBUG menu, LAST STOP...).
+
+Build
+-----
+build.ps1 (jo engine's sh-elf GCC) makes mon.bin and ../kernel/dbgmon.h,
+which the kernel embeds. Build it before the kernel when it changes.

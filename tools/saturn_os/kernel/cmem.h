@@ -4,7 +4,8 @@
 
 /* The OS's own fixed areas are in the first 4 MB of cart RAM (CS0
    0x22000000-0x223FFFFF: the cart header copy, the cover icon cache, the
-   restart copy). Everything above it is the pool these calls hand out:
+   game debugger at 0x22360000 and its last stop at 0x223BF000, the restart
+   copy). Everything above it is the pool these calls hand out:
    0x22400000 up to 0x23000000 (16 MB cart RAM) or 0x24000000 (32 MB, with
    the SAROO's AA24 line on). Blocks are whole 64 KB pieces. */
 #define CMEM_POOL_START 0x22400000u

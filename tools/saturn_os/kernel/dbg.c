@@ -1,0 +1,95 @@
+/*
+ * Saturn OS: the game debugger (public domain).
+ *
+ * The debugger itself is a separate program (tools/saturn_os/debug), built
+ * into this file as dbgmon.h. Before a game boots with the debugger on, it is
+ * copied to CS0 cart RAM at 0x22360000 (past the icon cache, below the
+ * restart copy; games that use a RAM cart start at 0x22400000). The SAROO
+ * firmware (API level 5) finds its header just before the game starts and
+ * calls it. The header's magic is written last, and cleared when the
+ * debugger is off, so a half-copied or old debugger never runs.
+ *
+ * At each stop the debugger leaves the CPU state at 0x223BF000; the OS turns
+ * it into DEBUG.LOG at its next start (after the reset that ends the game).
+ */
+#include <jo/jo.h>
+#include "dbg.h"
+#include "dbgmon.h"
+
+#define DBG_BASE    0x22360000u
+#define DBG_MAGIC   0x53444247u                     /* 'SDBG' */
+#define SNAP_BASE   0x223BF000u
+#define SNAP_MAGIC  0x534E4150u                     /* 'SNAP' */
+
+void dbg_install(const char *game, int break_at_start)
+{
+    volatile unsigned int *dst = (volatile unsigned int *)DBG_BASE;
+    const unsigned int *src = (const unsigned int *)dbgmon_bin;
+    volatile char *name = (volatile char *)(DBG_BASE + 0x10);
+    unsigned int i;
+
+    dst[0] = 0;
+    for (i = 1; i < (DBGMON_SIZE + 3) / 4; i++)
+        dst[i] = src[i];
+    dst[3] = break_at_start ? 1u : 0u;              /* flags */
+    for (i = 0; i < 31 && game[i]; i++)
+        name[i] = game[i];
+    for (; i < 32; i++)
+        name[i] = 0;
+    dst[0] = DBG_MAGIC;
+}
+
+void dbg_clear(void)
+{
+    *(volatile unsigned int *)DBG_BASE = 0;
+}
+
+static char *put_hex(char *p, unsigned int v)
+{
+    int i;
+
+    for (i = 7; i >= 0; i--)
+        *p++ = "0123456789ABCDEF"[(v >> (i * 4)) & 15];
+    return p;
+}
+
+int dbg_last_stop(char *buf, int size)
+{
+    static const char *const names[23] =
+    {
+        "R0", "R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9", "R10", "R11", "R12", "R13", "R14", "R15",
+        "PC", "SR", "PR", "GBR", "VBR", "MACH", "MACL"
+    };
+    volatile unsigned int *s = (volatile unsigned int *)SNAP_BASE;
+    const volatile char *why = (const volatile char *)(SNAP_BASE + 8 + 24 * 4);
+    const volatile char *game = why + 20;
+    char *p = buf;
+    int  i;
+
+    if (s[0] != SNAP_MAGIC || size < 600)
+        return 0;
+    s[0] = 0;                                       /* written once */
+    p += jo_sprintf(p, "SATURN OS DEBUGGER: LAST STOP\r\n\r\nGAME     ");
+    for (i = 0; i < 31 && game[i]; i++)
+        *p++ = game[i];
+    p += jo_sprintf(p, "\r\nSTOPPED  ");
+    for (i = 0; i < 19 && why[i]; i++)
+        *p++ = why[i];
+    p += jo_sprintf(p, "\r\nSTOPS    %u\r\n\r\n", s[1]);
+    for (i = 0; i < 23; i++)                        /* the frame: R0-R15, PC SR PR GBR VBR MACH MACL */
+    {
+        const char *n = names[i];
+        int k = 0;
+
+        while (n[k])
+            *p++ = n[k++];
+        for (; k < 5; k++)
+            *p++ = ' ';
+        p = put_hex(p, s[2 + i]);
+        p += jo_sprintf(p, (i % 4 == 3 || i == 22) ? "\r\n" : "   ");
+    }
+    /* after the frame (24 words) and the two names (52 bytes): lines, clock */
+    p += jo_sprintf(p, "\r\nSCREEN   CLOCK %u, LINE AT VBLANK %u\r\n", s[2 + 24 + 14], s[2 + 24 + 13]);
+    *p = 0;
+    return (int)(p - buf);
+}

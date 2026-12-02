@@ -457,6 +457,19 @@ static void read_1st(void)
 	// puts its own exception vectors back (hardware: no crash dump otherwise)
 	res_fill_table();
 
+	// [OS] API level 5: a debugger left in cart RAM by the Saturn OS (header
+	// 'SDBG' at CS0 0x22360000, word 2 = its install routine). It points this
+	// game's NMI (the reset button) and user break vectors at itself; the OS
+	// clears the header when the debugger is off.
+	{
+		volatile u32 *dbg = (volatile u32 *)0x22360000;
+		if(dbg[0]==0x53444247 && dbg[1]==1){
+			u32 mvbr;
+			__asm volatile ( "stc\tvbr,%0": "=r" (mvbr) );
+			((void (*)(u32))dbg[2])(mvbr);
+		}
+	}
+
 
 	if(game_break_pc){
 		set_break_pc(game_break_pc, 0);
@@ -572,7 +585,7 @@ void res_fill_table(void)
 	*(u32*)(0x02000f2c) = (u32)res_cd_select;
 	*(u32*)(0x02000f24) = (u32)res_mount_disc;	// level 3 (was the menu's conio_getc, dead once a program runs)
 	*(u32*)(0x02000f34) = (u32)res_boot_disc_fast;	// level 4 (was the menu's page_update)
-	*(u32*)(0x02000f18) = 4;		// API level: 1 = saroo_logf, crash dumps, FPGA timer free for programs; 2 = + games (list, boot, cover), CD drive select; 3 = + mount a game without booting it; 4 = + fast start (no reset)
+	*(u32*)(0x02000f18) = 5;		// API level: 1 = saroo_logf, crash dumps, FPGA timer free for programs; 2 = + games (list, boot, cover), CD drive select; 3 = + mount a game without booting it; 4 = + fast start (no reset); 5 = + the OS debugger hook at game start (read_1st)
 	*(u32*)(0x02000f40) = 0x53523035;	// 'SR05': the table is there (kept for programs built against level 0)
 
 	// [PHASE5] crash dumps: point the master's and the slave's exception

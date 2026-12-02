@@ -1,0 +1,138 @@
+! Saturn OS game debugger: header and exception entries (public domain).
+!
+! The OS copies this image to CS0 0x22360000 before it boots a game with the
+! debugger on. The SAROO firmware (API level 5) sees the header in read_1st,
+! just before the game starts, and calls the install routine (word 2) with the
+! game's VBR; mon_install points the exception vectors here.
+!
+! Each entry saves the CPU state in mon_frame (not on the game's stack, apart
+! from the two words the exception pushed and two words for a moment), runs
+! mon_main on the debugger's own stack and returns to the game with rte, with
+! any registers changed in mon_frame. An exception that comes while the
+! debugger runs (a second press of the reset button) returns at once.
+
+	.section .text.head, "ax"
+	.global	_mon_header
+_mon_header:
+	.long	0x53444247		! 'SDBG'
+	.long	1			! version
+	.long	_mon_install		! called by the firmware: void mon_install(u32 vbr)
+	.long	0			! flags, set by the OS: 1 = break at the game's first instruction
+	.space	32			! the game's name, set by the OS
+	.long	_mon_bss_end		! the end of the debugger in CS0
+	.long	0, 0, 0
+
+	.text
+	.align	2
+
+.macro entry name code
+	.global	\name
+\name:
+	mov.l	r0, @-r15
+	bra	common
+	mov	#\code, r0
+.endm
+
+	entry	_ginst_entry, 4		! general illegal instruction (also the breakpoints)
+	entry	_sinst_entry, 6		! slot illegal instruction
+	entry	_caddr_entry, 9		! CPU address error
+	entry	_daddr_entry, 10	! DMA address error
+	entry	_nmi_entry, 11		! NMI: the reset button
+	entry	_ubr_entry, 12		! user break (watchpoint, a step in ROM)
+
+common:
+	mov.l	r1, @-r15		! the game's stack: r1, r0, PC, SR
+	mov.l	busy_p, r1
+	mov.l	@r1, r1
+	tst	r1, r1
+	bf	ignore
+	mov.l	frame_p, r1
+	mov.l	r2, @(8, r1)
+	mov.l	r3, @(12, r1)
+	mov.l	r4, @(16, r1)
+	mov.l	r5, @(20, r1)
+	mov.l	r6, @(24, r1)
+	mov.l	r7, @(28, r1)
+	mov.l	r8, @(32, r1)
+	mov.l	r9, @(36, r1)
+	mov.l	r10, @(40, r1)
+	mov.l	r11, @(44, r1)
+	mov.l	r12, @(48, r1)
+	mov.l	r13, @(52, r1)
+	mov.l	r14, @(56, r1)
+	mov	r1, r2
+	mov.l	@r15+, r3		! r1
+	mov.l	r3, @(4, r2)
+	mov.l	@r15+, r3		! r0
+	mov.l	r3, @r2
+	mov	r15, r4
+	add	#8, r4
+	mov.l	r4, @(60, r2)		! r15 as it was before the exception
+	add	#64, r2
+	mov.l	@r15, r3
+	mov.l	r3, @r2			! PC
+	mov.l	@(4, r15), r3
+	mov.l	r3, @(4, r2)		! SR
+	sts	pr, r3
+	mov.l	r3, @(8, r2)
+	stc	gbr, r3
+	mov.l	r3, @(12, r2)
+	stc	vbr, r3
+	mov.l	r3, @(16, r2)
+	sts	mach, r3
+	mov.l	r3, @(20, r2)
+	sts	macl, r3
+	mov.l	r3, @(24, r2)
+	mov.l	r0, @(28, r2)		! which exception
+	mov.l	stack_p, r15
+	mov.l	main_p, r1
+	mov.l	frame_p, r4
+	jsr	@r1
+	nop
+
+	mov.l	frame_p, r2		! back to the game
+	mov.l	@(60, r2), r15
+	add	#-8, r15
+	mov	r2, r1
+	add	#64, r1
+	mov.l	@r1, r3
+	mov.l	r3, @r15		! PC
+	mov.l	@(4, r1), r3
+	mov.l	r3, @(4, r15)		! SR
+	mov.l	@(8, r1), r3
+	lds	r3, pr
+	mov.l	@(12, r1), r3
+	ldc	r3, gbr
+	mov.l	@(20, r1), r3
+	lds	r3, mach
+	mov.l	@(24, r1), r3
+	lds	r3, macl
+	mov.l	@(56, r2), r14
+	mov.l	@(52, r2), r13
+	mov.l	@(48, r2), r12
+	mov.l	@(44, r2), r11
+	mov.l	@(40, r2), r10
+	mov.l	@(36, r2), r9
+	mov.l	@(32, r2), r8
+	mov.l	@(28, r2), r7
+	mov.l	@(24, r2), r6
+	mov.l	@(20, r2), r5
+	mov.l	@(16, r2), r4
+	mov.l	@(12, r2), r3
+	mov.l	@(4, r2), r1
+	mov.l	@r2, r0
+	mov.l	@(8, r2), r2
+	rte
+	nop
+
+ignore:
+	mov.l	@r15+, r1
+	mov.l	@r15+, r0
+	rte
+	nop
+
+	.align	2
+busy_p:		.long	_mon_busy
+frame_p:	.long	_mon_frame
+stack_p:	.long	_mon_stack + 8192
+main_p:		.long	_mon_main

@@ -52,8 +52,9 @@
 #include "mod.h"
 #include "cmem.h"
 #include "snd.h"
+#include "dbg.h"
 
-#define VERSION     "0.21"
+#define VERSION     "0.22"
 
 /* screen: 320 or 352 x 224 or 240 (Settings), text cells of 8 x 8: up to 44 x 30 */
 #define COLS_MAX    44
@@ -146,7 +147,7 @@ static window       win[N_WIN] =
     { 0, 9, 3, 34, 22, "HARD DISK" },
     { 0, 7, 1, 37, 25, "GAMES" },
     { 0, 8, 4, 35, 22, "CD DRIVE" },
-    { 0, 9, 4, 34, 17, "SETTINGS" },
+    { 0, 8, 4, 36, 17, "SETTINGS" },
     { 0, 3, 2, 40, 25, "TEXT" },
     { 0, 8, 9, 32, 9, "PLAYER" },
     { 0, 2, 1, 40, 26, "PICTURE" },
@@ -214,8 +215,9 @@ static int          niso, iso_files, iso_sel, iso_top, iso_depth;
 static unsigned int iso_dir_lba[ISO_DEPTH], iso_dir_size[ISO_DEPTH];
 static char         iso_path[64];
 
-/* settings (SETTINGS.CFG: COLOUR=n, POINTER=n, FASTSTART=n, SCREEN=n, STYLE=n, EDGE=n, SOUNDS=n, BACKDROP=path) */
+/* settings (SETTINGS.CFG: COLOUR=n, POINTER=n, FASTSTART=n, SCREEN=n, STYLE=n, EDGE=n, SOUNDS=n, DEBUGGER=n, DEBUGSTART=n, BACKDROP=path) */
 static int          set_colour, set_ptr = 1, set_fast, set_screen = 1, cur_screen = 1, restarted, set_style = PIC_FIT, set_edge, set_tab, set_sounds = 1;   /* set_tab: the Settings tab shown */
+static int          set_debug, set_dbgstart;                /* the game debugger; stop at the game's first instruction */
 static char         set_backdrop[96], pic_file[96];
 static const char  *const style_names[PIC_STYLES] = { "FIT", "FILL", "STRETCH", "CENTRE", "TILE" };
 
@@ -1021,6 +1023,8 @@ static void load_settings(void)
     set_screen = setting(buf, "SCREEN", 1, 3);
     set_edge = setting(buf, "EDGE", 0, 1);
     set_sounds = setting(buf, "SOUNDS", 1, 1);
+    set_debug = setting(buf, "DEBUGGER", 0, 1);
+    set_dbgstart = setting(buf, "DEBUGSTART", 0, 1);
     set_style = setting(buf, "STYLE", PIC_FIT, PIC_STYLES - 1);
     setting_str(buf, "BACKDROP", set_backdrop, sizeof(set_backdrop));
 }
@@ -1046,8 +1050,8 @@ static int save_settings(void)
 
     if (!mounted || cd_real)
         return -1;
-    jo_sprintf(buf, "COLOUR=%d\r\nPOINTER=%d\r\nFASTSTART=%d\r\nSCREEN=%d\r\nSTYLE=%d\r\nEDGE=%d\r\nSOUNDS=%d\r\nBACKDROP=%s\r\n",
-               set_colour, set_ptr, set_fast, set_screen, set_style, set_edge, set_sounds, set_backdrop);
+    jo_sprintf(buf, "COLOUR=%d\r\nPOINTER=%d\r\nFASTSTART=%d\r\nSCREEN=%d\r\nSTYLE=%d\r\nEDGE=%d\r\nSOUNDS=%d\r\nDEBUGGER=%d\r\nDEBUGSTART=%d\r\nBACKDROP=%s\r\n",
+               set_colour, set_ptr, set_fast, set_screen, set_style, set_edge, set_sounds, set_debug, set_dbgstart, set_backdrop);
     if (f_open(&f, "/SETTINGS.CFG", FA_WRITE | FA_CREATE_ALWAYS) != FR_OK)
         return -1;
     f_write(&f, buf, jo_strlen(buf), &n);
@@ -1200,15 +1204,17 @@ static void slot_pos(int i, int *x, int *y)
    (moving across the titles switches menus), a click on an item does it, a
    click anywhere else (or B, C) closes the menu. START opens the first. */
 
-#define N_MENUS     3
+#define N_MENUS     4
 #define MENU_ITEMS  6
-static const char  *const menu_title[N_MENUS] = { "PROJECT", "WINDOW", "DISK" };
-static const unsigned char menu_col[N_MENUS] = { 0, 9, 17 };
-static const char  *const menu_items[N_MENUS][MENU_ITEMS] =
+static const char  *const menu_title[N_MENUS] = { "PROJECT", "WINDOW", "DISK", "DEBUG" };
+static const unsigned char menu_col[N_MENUS] = { 0, 9, 17, 23 };
+static char         dbg_item[2][24];                /* the DEBUG menu's switches, with their state */
+static const char  *menu_items[N_MENUS][MENU_ITEMS] =
 {
     { "ABOUT...", "SAROO MENU...", 0 },
     { "HARD DISK", "GAMES", "CD DRIVE", "SETTINGS", "CLOSE ALL", 0 },
     { "OPEN", "DELETE...", "NEW DIR", "PARENT", 0 },
+    { dbg_item[0], dbg_item[1], "DEBUG SETTINGS...", "LAST STOP...", 0 },
 };
 static int          menu_open = -1;
 
@@ -1226,6 +1232,8 @@ static void open_menu(int m)
     window *p = &win[W_MENU];
     int n, w = 0, k;
 
+    jo_sprintf(dbg_item[0], "DEBUGGER: %s", set_debug ? "ON" : "OFF");
+    jo_sprintf(dbg_item[1], "STOP AT START: %s", set_dbgstart ? "ON" : "OFF");
     for (n = 0; n < MENU_ITEMS && menu_items[m][n]; n++)
         if ((k = jo_strlen(menu_items[m][n])) > w)
             w = k;
@@ -1242,6 +1250,8 @@ static void draw_menu(void)
     window *p = &win[W_MENU];
     int i;
 
+    jo_sprintf(dbg_item[0], "DEBUGGER: %s", set_debug ? "ON" : "OFF");
+    jo_sprintf(dbg_item[1], "STOP AT START: %s", set_dbgstart ? "ON" : "OFF");
     for (i = 0; i < MENU_ITEMS && menu_items[menu_open][i]; i++)
         gad_item(W_MENU, p->c + 1, p->r + 1 + i, p->cw - 2, menu_items[menu_open][i], HIT_MENU + menu_open * 16 + i);
 }
@@ -1330,8 +1340,11 @@ static void draw_desktop(void)
     {
         unsigned int tenths = cmem_free_bytes() / 104858u;     /* free cart RAM, in 0.1 MB */
         char buf[16];
+        int  menus_end = menu_col[N_MENUS - 1] + EDGE + jo_strlen(menu_title[N_MENUS - 1]) + 2;
 
         jo_sprintf(buf, "%u.%u MB FREE", tenths / 10u, tenths % 10u);
+        if (COLS - EDGE - jo_strlen(buf) <= menus_end)
+            jo_sprintf(buf, "%u.%u MB", tenths / 10u, tenths % 10u);   /* (narrow screen: next to the menus) */
         put(-1, COLS - EDGE - jo_strlen(buf), TOP_ROW, buf, T_WHITE);
     }
     if (status[0])
@@ -1660,8 +1673,9 @@ static void draw_set(void)
 
     put(W_SET, p->c + 2, r, p->title, title_color(W_SET));
     gad_button(W_SET, c, r + 2, "DESKTOP", HIT_SET + 20, set_tab == 0);      /* the tabs: the one shown is pressed in */
-    gad_button(W_SET, c + 10, r + 2, "DISPLAY", HIT_SET + 21, set_tab == 1);
-    gad_button(W_SET, c + 20, r + 2, "SYSTEM", HIT_SET + 22, set_tab == 2);
+    gad_button(W_SET, c + 9, r + 2, "DISPLAY", HIT_SET + 21, set_tab == 1);
+    gad_button(W_SET, c + 18, r + 2, "SYSTEM", HIT_SET + 22, set_tab == 2);
+    gad_button(W_SET, c + 26, r + 2, "DEBUG", HIT_SET + 23, set_tab == 3);
     if (set_tab == 0)
     {
         put(W_SET, c, r + 5, "COLOUR", T_BLACK);
@@ -1692,6 +1706,21 @@ static void draw_set(void)
         put(W_SET, c, r + 9, "TV EDGE", T_BLACK);
         gad_cycle(W_SET, c + 15, r + 9, 16, set_edge ? "SAFE" : "FULL", HIT_SET + 12);
         put(W_SET, c, r + 11, set_edge ? "SAFE: A ROW IN FROM EACH EDGE" : "FULL: THE WHOLE PICTURE", T_BLACK);
+    }
+    else if (set_tab == 3)
+    {
+        gad_check(W_SET, c, r + 5, "GAME DEBUGGER", set_debug, HIT_SET + 16);
+        gad_check(W_SET, c, r + 7, "STOP AT THE GAME'S START", set_dbgstart, HIT_SET + 18);
+        if (level < 5)
+            put(W_SET, c, r + 9, "NEEDS SAROO API LEVEL 5", T_BLACK);
+        else if (set_debug)
+        {
+            put(W_SET, c, r + 9, "IN A GAME: RESET BUTTON STOPS IT", T_BLACK);
+            put(W_SET, c, r + 10, "A RUN, B STEP, START QUIT", T_BLACK);
+            put(W_SET, c, r + 11, "BLACK SCREEN: PRESS Z", T_BLACK);
+        }
+        else
+            put(W_SET, c, r + 9, "OFF: GAMES START AS ALWAYS", T_BLACK);
     }
     else
     {
@@ -2167,6 +2196,7 @@ static void open_icon(int i)
 static void to_saroo(void)
 {
     save_state(0);
+    dbg_clear();                                    /* games from the SAROO menu run without the debugger */
     saroo_logf("Saturn OS %s: to the SAROO menu\n", VERSION);
     snd_off();                                      /* the 68000 off, as at power-on */
     if (cart_mb > 16)
@@ -2279,6 +2309,32 @@ static void req_answer(int ok)
 
 static void menu_action(int m, int i)
 {
+    if (m == 3)                                     /* DEBUG */
+    {
+        if (i == 0 || i == 1)
+        {
+            if (i == 0)
+                set_debug ^= 1;
+            else
+                set_dbgstart ^= 1;
+            if (level < 5)
+                set_status("THE DEBUGGER NEEDS SAROO API LEVEL 5");
+            else
+                set_status(save_settings() == 0 ? (i == 0 ? (set_debug ? "DEBUGGER ON: BOOT A GAME" : "DEBUGGER OFF")
+                                                          : (set_dbgstart ? "GAMES STOP AT THEIR START" : "GAMES RUN FROM THEIR START"))
+                                                : "SETTINGS NOT SAVED");
+        }
+        else if (i == 2)
+        {
+            set_tab = 3;
+            open_icon(I_SET);
+        }
+        else if (mounted && f_stat("/DEBUG.LOG", 0) == FR_OK)
+            open_text("/DEBUG.LOG");
+        else
+            set_status("NO STOP SAVED YET");
+        return;
+    }
     if (m == 0)
     {
         if (i == 0)
@@ -2321,8 +2377,12 @@ static void boot_game(void)
     midi_close();
     mod_close();
     save_state(1);
-    saroo_logf("Saturn OS %s: booting %s\n", VERSION, gname[gcur]);
+    saroo_logf("Saturn OS %s: booting %s%s\n", VERSION, gname[gcur], set_debug && level >= 5 ? " with the debugger" : "");
     set_status("BOOTING...");
+    if (set_debug && level >= 5)
+        dbg_install(gname[gcur], set_dbgstart);     /* the firmware calls it as the game starts */
+    else
+        dbg_clear();
     snd_off();                                      /* the 68000 off, as at power-on */
     if (cart_mb > 16)
         saroo_romctl(0);                            /* games see the cart as at power-on (AA24 off) */
@@ -2771,7 +2831,7 @@ static void step(void)
         if (twice)
             boot_game();
     }
-    else if (h >= HIT_SET && h < HIT_SET + 23)
+    else if (h >= HIT_SET && h < HIT_SET + 24)
     {
         int b = h - HIT_SET;
 
@@ -2799,6 +2859,10 @@ static void step(void)
             snd_set_sounds(set_sounds);
             snd_click();
         }
+        else if (b == 16 || b == 17)                /* the game debugger */
+            set_debug ^= 1;
+        else if (b == 18 || b == 19)
+            set_dbgstart ^= 1;
         else if (b >= 20)                           /* a tab */
             set_tab = b - 20;
         else if (b == 12 || b == 13)                /* TV EDGE: the margins at once */
@@ -2921,6 +2985,7 @@ void jo_main(void)
     cart_mb = saroo_cart_ram_mb();                  /* 32 with AA24 (switched on here), else 16 */
     if (cart_mb < 16)
         cart_mb = 16;
+    dbg_clear();                                    /* (a game started from the SAROO menu: no debugger) */
     cmem_init(cart_mb > 16 ? 0x24000000u : 0x23000000u);
     mounted = (f_mount(&fs, "", 1) == FR_OK);
     if (mounted)
@@ -2946,6 +3011,19 @@ void jo_main(void)
         count_boot(!restarted);
         dirty = 1;
         load_backdrop();
+    }
+    {
+        static char log[1024];                      /* the debugger's last stop in a game: DEBUG.LOG */
+        int  len = dbg_last_stop(log, sizeof(log));
+        FIL  f;
+        UINT wn;
+
+        if (len > 0 && mounted && f_open(&f, "/DEBUG.LOG", FA_WRITE | FA_CREATE_ALWAYS) == FR_OK)
+        {
+            f_write(&f, log, (UINT)len, &wn);
+            f_close(&f);
+            set_status("DEBUGGER: LAST STOP IN DEBUG.LOG");
+        }
     }
     saroo_logf("Saturn OS %s: %s (API level %d), disk %s, boot %d, screen %s\n", VERSION, restarted ? "restarted" : "started",
                level, mounted ? label : "missing", boots, screen_names[cur_screen]);

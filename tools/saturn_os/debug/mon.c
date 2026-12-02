@@ -1,0 +1,1178 @@
+/*
+ * Saturn OS game debugger (public domain).
+ *
+ * Runs in CS0 cart RAM (0x22360000) while a game runs; see crt.S. It stops
+ * the game's master CPU on:
+ *   - the reset button (NMI; the firmware turned the button into an NMI with
+ *     SMPC RESENAB, and mon_install does it again),
+ *   - a breakpoint: an invalid instruction (0xFFFF) written over the game's
+ *     code while it runs and taken out again while it is stopped,
+ *   - a step: breakpoints on the next instruction(s) (code in ROM: the CPU's
+ *     user break controller, which waits while the game masks interrupts),
+ *   - a watchpoint: the user break controller, channel B, on a write,
+ *   - a crash: illegal instruction, address error.
+ * Then it shows its own screen on VDP2 NBG0 (12 KB of VDP2 RAM and 128 bytes
+ * of colour RAM saved first and put back when the game runs again) and reads
+ * the pad through the SMPC. The VDP2 registers can't be read back: the game's
+ * own settings come back when it writes them again (most games do every
+ * frame); the screen mode (TVMD) isn't touched unless Z is pressed.
+ */
+typedef unsigned int   u32;
+typedef signed int     s32;
+typedef unsigned short u16;
+typedef unsigned char  u8;
+typedef signed char    s8;
+
+#define R8(a)   (*(volatile u8  *)(a))
+#define R16(a)  (*(volatile u16 *)(a))
+#define R32(a)  (*(volatile u32 *)(a))
+
+#include "font.h"
+
+/* ---- state shared with crt.S and the OS ---- */
+
+typedef struct
+{
+    u32 r[16];
+    u32 pc, sr, pr, gbr, vbr, mach, macl, type;
+} frame_t;
+
+typedef struct
+{
+    u32  magic, version, install, flags;
+    char game[32];
+    u32  end, spare[3];
+} header_t;
+
+#define HDR         ((volatile header_t *)0x22360000u)
+#define FLAG_START  1
+
+/* the last stop, for the OS (DEBUG.LOG at its next start) */
+typedef struct
+{
+    u32  magic, stops;
+    frame_t f;
+    char why[20];
+    char game[32];
+    u32  lines, clock;
+} snap_t;
+
+#define SNAP        ((volatile snap_t *)0x223BF000u)
+#define SNAP_MAGIC  0x534E4150u                     /* 'SNAP' */
+
+frame_t         mon_frame;
+volatile u32    mon_busy;
+u32             mon_stack[2048];
+extern u32      mon_bss_start[], mon_bss_end[];
+extern void     ginst_entry(void), sinst_entry(void), caddr_entry(void), daddr_entry(void), nmi_entry(void), ubr_entry(void);
+
+void *memset(void *d, int c, unsigned int n)
+{
+    u8 *p = d;
+
+    while (n--)
+        *p++ = (u8)c;
+    return d;
+}
+
+void *memcpy(void *d, const void *s, unsigned int n)
+{
+    u8 *p = d;
+    const u8 *q = s;
+
+    while (n--)
+        *p++ = *q++;
+    return d;
+}
+
+/* ---- text ---- */
+
+static char *s_cpy(char *p, const char *s)
+{
+    while (*s)
+        *p++ = *s++;
+    *p = 0;
+    return p;
+}
+
+static char *s_hex(char *p, u32 v, int digits)
+{
+    int i;
+
+    for (i = digits - 1; i >= 0; i--)
+        *p++ = "0123456789ABCDEF"[(v >> (i * 4)) & 15];
+    *p = 0;
+    return p;
+}
+
+static char *s_dec(char *p, s32 v)
+{
+    char b[12];
+    int  n = 0;
+    u32  u = v < 0 ? (u32)-v : (u32)v;
+
+    if (v < 0)
+        *p++ = '-';
+    do
+    {
+        b[n++] = (char)('0' + u % 10u);
+        u /= 10u;
+    } while (u);
+    while (n)
+        *p++ = b[--n];
+    *p = 0;
+    return p;
+}
+
+static char *s_reg(char *p, int r)
+{
+    *p++ = 'r';
+    return s_dec(p, r);
+}
+
+/* ---- memory the debugger may read and write ---- */
+
+static int readable(u32 a)
+{
+    u32 x = a & 0x0FFFFFFFu;
+
+    if (a >= 0xFFFFFE00u)
+        return 1;
+    if ((a & 0xF0000000u) != 0 && (a & 0xF0000000u) != 0x20000000u)
+        return 0;
+    return x < 0x00080000u ||                       /* BIOS ROM */
+           (x >= 0x00200000u && x < 0x00300000u) || /* low work RAM */
+           (x >= 0x02000000u && x < 0x05000000u) || /* cart CS0, CS1 */
+           (x >= 0x05A00000u && x < 0x05A80000u) || /* sound RAM */
+           (x >= 0x05C00000u && x < 0x05CC0000u) || /* VDP1 RAM, frame buffer */
+           (x >= 0x05E00000u && x < 0x05E80000u) || /* VDP2 RAM */
+           (x >= 0x05F00000u && x < 0x05F01000u) || /* colour RAM */
+           (x >= 0x06000000u && x < 0x08000000u);   /* high work RAM */
+}
+
+static int patchable(u32 a)                         /* RAM a breakpoint can go in (never the SAROO's CS1) */
+{
+    u32 x = a & 0x0FFFFFFFu;
+
+    if ((a & 0xF0000000u) != 0 && (a & 0xF0000000u) != 0x20000000u)
+        return 0;
+    return (x >= 0x00200000u && x < 0x00300000u) || (x >= 0x02000000u && x < 0x04000000u) ||
+           (x >= 0x06000000u && x < 0x08000000u);
+}
+
+/* code goes in through the cached address: the CPU's cache is write-through and
+   takes the new word if it holds the line */
+#define CODE(a)     R16((a) & 0x0FFFFFFEu)
+
+/* ---- SMPC: commands and the pad ---- */
+
+#define SMPC_IREG(n) R8(0x20100001u + 2u * (n))
+#define SMPC_OREG(n) R8(0x20100021u + 2u * (n))
+#define SMPC_COM     R8(0x2010001Fu)
+#define SMPC_SF      R8(0x20100063u)
+
+static void smpc_wait(void)
+{
+    int i;
+
+    for (i = 0; i < 300000 && (SMPC_SF & 1); i++)
+        ;
+}
+
+static void smpc_cmd(int c)
+{
+    smpc_wait();
+    SMPC_SF = 1;
+    SMPC_COM = (u8)c;
+    smpc_wait();
+}
+
+enum
+{
+    K_RIGHT = 0x8000, K_LEFT = 0x4000, K_DOWN = 0x2000, K_UP = 0x1000, K_START = 0x0800, K_A = 0x0400,
+    K_C = 0x0200, K_B = 0x0100, K_R = 0x0080, K_X = 0x0040, K_Y = 0x0020, K_Z = 0x0010, K_L = 0x0008
+};
+
+/* pad 1 (or 2) as the SAROO menu reads it: INTBACK, peripheral data only */
+static u32 pad_read(void)
+{
+    u32 bits = 0;
+    int p = 0, i;
+
+    smpc_wait();
+    SMPC_SF = 1;
+    SMPC_IREG(0) = 0x00;
+    SMPC_IREG(1) = 0x08;
+    SMPC_IREG(2) = 0xF0;
+    SMPC_COM = 0x10;
+    for (i = 0; i < 300000 && (SMPC_SF & 1); i++)
+        ;
+    for (i = 0; i < 2; i++)
+    {
+        u8 id = SMPC_OREG(p);
+
+        if (id == 0xF1)
+        {
+            bits |= ((u32)SMPC_OREG(p + 2) << 8 | SMPC_OREG(p + 3)) ^ 0xFFFFu;
+            p += (SMPC_OREG(p + 1) & 0x0F) + 2;
+        }
+        else if (id == 0x16 && SMPC_OREG(p + 1) == 0x02)
+        {
+            bits |= ((u32)SMPC_OREG(p + 2) << 8 | SMPC_OREG(p + 3)) ^ 0xFFFFu;
+            break;
+        }
+        else
+            p += 1;
+        if (p > 28)
+            break;
+    }
+    SMPC_IREG(0) = 0x40;                            /* break: no more data */
+    return bits & 0xFFF8u;
+}
+
+/* ---- VDP2: the debugger's screen ---- */
+
+#define VREG(o)     R16(0x25F80000u + (o))
+#define TVSTAT      R16(0x25F80004u)
+#define VRAM        0x25E00000u
+#define MAP_OFF     0x1C000u                        /* 64 x 64 cells, 1 word each (8 KB page) */
+#define CHR_OFF     0x1E000u                        /* 128 characters, 4 bits per dot */
+#define BACK_OFF    0x1EFFEu                        /* the back screen colour */
+#define SAVE_OFF    0x1C000u
+#define SAVE_LEN    0x3000u
+#define CHR_BASE    (CHR_OFF / 32u)
+#define CRAM_OFF    0xF80u                          /* palettes 12-15 of colour bank 7 (2048-colour mode) */
+#define CRAM_LEN    0x80u
+#define COLS        40
+#define ROWS        28
+
+enum { P_WHITE = 12, P_YELLOW, P_GREEN, P_RED };
+
+static u16  save_vram[SAVE_LEN / 2], save_cram[CRAM_LEN / 2], save_mvol;
+static int  screen_up, forced, x0;
+static u32  clock, lines;
+
+static void wait_vblank(void)
+{
+    int i;
+
+    for (i = 0; i < 400000 && (TVSTAT & 8); i++)
+        ;
+    for (i = 0; i < 400000 && !(TVSTAT & 8); i++)
+        ;
+}
+
+static void measure(void)                           /* the game's clock (BIOS) and its lines (the VDP2 line counter as VBLANK starts) */
+{
+    int i;
+
+    clock = R32(0x06000324u);                       /* 0: 320/640 dots, 1: 352/704 */
+    if (clock > 1)
+        clock = 0;
+    for (i = 0; i < 400000 && (TVSTAT & 8); i++)
+        ;
+    for (i = 0; i < 400000 && !(TVSTAT & 8); i++)
+        ;
+    (void)TVSTAT;
+    lines = R16(0x25F8000Au) & 0x3FFu;
+}
+
+static u16 tvmd_guess(void)
+{
+    u16 t = (u16)(0x8000u | (clock ? 1u : 0u));
+
+    if (lines >= 236 && lines < 252)
+        t |= 0x10;                                  /* 240 lines */
+    return t;
+}
+
+static void screen_regs(void)
+{
+    static const u16 pal[4] = { 0x7FFF, 0x03FF, 0x03E0, 0x001F };   /* white, yellow, green, red (BGR555) */
+    u32 o;
+    int c, y, x;
+
+    wait_vblank();
+    for (o = 0x02; o < 0x120; o += 2)               /* everything off (not TVMD, nor the read-only status) */
+        if (o < 0x04 || o > 0x0A)
+            VREG(o) = 0;
+    VREG(0x0E) = 0x1000;                            /* RAMCTL: 2048 colours, banks not split */
+    VREG(0x10) = 0x04FF;                            /* CYCA0L: T0 NBG0 names, T1 NBG0 characters */
+    VREG(0x12) = 0xFFFF;
+    VREG(0x14) = 0xFFFF;
+    VREG(0x16) = 0xFFFF;
+    VREG(0x18) = 0xFFFF;
+    VREG(0x1A) = 0xFFFF;
+    VREG(0x1C) = 0xFFFF;
+    VREG(0x1E) = 0xFFFF;
+    VREG(0x30) = 0xC000;                            /* PNCN0: 1-word names, 12-bit character numbers */
+    VREG(0x40) = (MAP_OFF / 0x2000u) * 0x0101u;     /* MPABN0, MPCDN0: the one page */
+    VREG(0x42) = (MAP_OFF / 0x2000u) * 0x0101u;
+    VREG(0x78) = 1;                                 /* zoom 1.0 */
+    VREG(0x7C) = 1;
+    VREG(0xAC) = 0;                                 /* back screen: one colour */
+    VREG(0xAE) = (u16)(BACK_OFF / 2u);
+    VREG(0xE4) = 7;                                 /* CRAOFA: NBG0 in colour bank 7 */
+    VREG(0xF8) = 7;                                 /* NBG0 at the top, the rest hidden */
+    VREG(0x20) = 1;                                 /* BGON: NBG0 only */
+    R16(VRAM + BACK_OFF) = 0x3082;                  /* dark blue */
+    for (c = 0; c < 128; c++)
+        for (y = 0; y < 8; y++)
+        {
+            u32 w = 0, bits = font8[c * 8 + y];
+
+            for (x = 0; x < 8; x++)
+                if (bits & (0x80u >> x))
+                    w |= 1u << (28 - 4 * x);
+            R32(VRAM + CHR_OFF + c * 32 + y * 4) = w;
+        }
+    for (c = 0; c < 4; c++)
+    {
+        R16(0x25F00000u + CRAM_OFF + (c * 16) * 2) = 0;
+        R16(0x25F00000u + CRAM_OFF + (c * 16 + 1) * 2) = pal[c];
+    }
+    if (forced)
+        VREG(0x00) = (u16)(0x8000u | (clock ? 1u : 0u));
+}
+
+static void screen_on(void)
+{
+    u32 i;
+
+    if (!screen_up)
+    {
+        for (i = 0; i < SAVE_LEN / 2; i++)
+            save_vram[i] = R16(VRAM + SAVE_OFF + i * 2);
+        for (i = 0; i < CRAM_LEN / 2; i++)
+            save_cram[i] = R16(0x25F00000u + CRAM_OFF + i * 2);
+        save_mvol = R16(0x25B00400u);
+        R16(0x25B00400u) = (u16)(save_mvol & ~0x000Fu);    /* the sound muted */
+        measure();
+        smpc_wait();
+        SMPC_IREG(0) = 0x40;                        /* the game's own pad read, if one was going on: ended */
+        screen_up = 1;
+    }
+    x0 = clock ? 2 : 0;                             /* 352 dots: 44 columns, the 40 in the middle */
+    screen_regs();
+}
+
+static void screen_off(void)
+{
+    u32 i;
+
+    if (!screen_up)
+        return;
+    wait_vblank();
+    for (i = 0; i < SAVE_LEN / 2; i++)
+        R16(VRAM + SAVE_OFF + i * 2) = save_vram[i];
+    for (i = 0; i < CRAM_LEN / 2; i++)
+        R16(0x25F00000u + CRAM_OFF + i * 2) = save_cram[i];
+    if (forced)
+        VREG(0x00) = tvmd_guess();
+    R16(0x25B00400u) = save_mvol;
+    screen_up = 0;
+    forced = 0;
+}
+
+static void put(int c, int r, const char *s, int pal)
+{
+    volatile u16 *m = (volatile u16 *)(VRAM + MAP_OFF) + r * 64 + c + x0;
+
+    for (; *s && c < COLS; s++, c++)
+        *m++ = (u16)(pal << 12 | (CHR_BASE + (*s & 0x7F)));
+}
+
+static void clear(void)
+{
+    volatile u16 *m = (volatile u16 *)(VRAM + MAP_OFF);
+    int i;
+
+    for (i = 0; i < 64 * 32; i++)
+        m[i] = (u16)(P_WHITE << 12 | (CHR_BASE + ' '));
+}
+
+/* ---- SH-2 disassembler ---- */
+
+typedef struct
+{
+    const char *pat, *fmt;
+} op_t;
+
+/* n: bits 11-8, m: bits 7-4 (as registers); %s signed #imm, %x #$imm, %b/%w @(disp,Rm bits 7-4) byte/word,
+   %D/%E @(disp*4,Rn/Rm), %B/%W/%G @(disp,gbr), %P/%Q PC-relative word/long, %8/%C branch targets */
+static const op_t ops[] =
+{
+    { "0000000000001001", "nop" },          { "0000000000001011", "rts" },          { "0000000000101011", "rte" },
+    { "0000000000001000", "clrt" },         { "0000000000011000", "sett" },         { "0000000000101000", "clrmac" },
+    { "0000000000011011", "sleep" },        { "0000000000011001", "div0u" },
+    { "0000nnnn00000010", "stc sr,%n" },    { "0000nnnn00010010", "stc gbr,%n" },   { "0000nnnn00100010", "stc vbr,%n" },
+    { "0000nnnn00001010", "sts mach,%n" },  { "0000nnnn00011010", "sts macl,%n" },  { "0000nnnn00101010", "sts pr,%n" },
+    { "0000nnnn00101001", "movt %n" },      { "0000nnnn00000011", "bsrf %n" },      { "0000nnnn00100011", "braf %n" },
+    { "0000nnnnmmmm0100", "mov.b %m,@(r0,%n)" }, { "0000nnnnmmmm0101", "mov.w %m,@(r0,%n)" },
+    { "0000nnnnmmmm0110", "mov.l %m,@(r0,%n)" }, { "0000nnnnmmmm0111", "mul.l %m,%n" },
+    { "0000nnnnmmmm1100", "mov.b @(r0,%m),%n" }, { "0000nnnnmmmm1101", "mov.w @(r0,%m),%n" },
+    { "0000nnnnmmmm1110", "mov.l @(r0,%m),%n" }, { "0000nnnnmmmm1111", "mac.l @%m+,@%n+" },
+    { "0001nnnnmmmmdddd", "mov.l %m,%D" },
+    { "0010nnnnmmmm0000", "mov.b %m,@%n" }, { "0010nnnnmmmm0001", "mov.w %m,@%n" }, { "0010nnnnmmmm0010", "mov.l %m,@%n" },
+    { "0010nnnnmmmm0100", "mov.b %m,@-%n" }, { "0010nnnnmmmm0101", "mov.w %m,@-%n" }, { "0010nnnnmmmm0110", "mov.l %m,@-%n" },
+    { "0010nnnnmmmm0111", "div0s %m,%n" },  { "0010nnnnmmmm1000", "tst %m,%n" },    { "0010nnnnmmmm1001", "and %m,%n" },
+    { "0010nnnnmmmm1010", "xor %m,%n" },    { "0010nnnnmmmm1011", "or %m,%n" },     { "0010nnnnmmmm1100", "cmp/str %m,%n" },
+    { "0010nnnnmmmm1101", "xtrct %m,%n" },  { "0010nnnnmmmm1110", "mulu.w %m,%n" }, { "0010nnnnmmmm1111", "muls.w %m,%n" },
+    { "0011nnnnmmmm0000", "cmp/eq %m,%n" }, { "0011nnnnmmmm0010", "cmp/hs %m,%n" }, { "0011nnnnmmmm0011", "cmp/ge %m,%n" },
+    { "0011nnnnmmmm0100", "div1 %m,%n" },   { "0011nnnnmmmm0101", "dmulu.l %m,%n" }, { "0011nnnnmmmm0110", "cmp/hi %m,%n" },
+    { "0011nnnnmmmm0111", "cmp/gt %m,%n" }, { "0011nnnnmmmm1000", "sub %m,%n" },    { "0011nnnnmmmm1010", "subc %m,%n" },
+    { "0011nnnnmmmm1011", "subv %m,%n" },   { "0011nnnnmmmm1100", "add %m,%n" },    { "0011nnnnmmmm1101", "dmuls.l %m,%n" },
+    { "0011nnnnmmmm1110", "addc %m,%n" },   { "0011nnnnmmmm1111", "addv %m,%n" },
+    { "0100nnnn00000000", "shll %n" },      { "0100nnnn00000001", "shlr %n" },      { "0100nnnn00000010", "sts.l mach,@-%n" },
+    { "0100nnnn00000011", "stc.l sr,@-%n" }, { "0100nnnn00000100", "rotl %n" },     { "0100nnnn00000101", "rotr %n" },
+    { "0100nnnn00000110", "lds.l @%n+,mach" }, { "0100nnnn00000111", "ldc.l @%n+,sr" }, { "0100nnnn00001000", "shll2 %n" },
+    { "0100nnnn00001001", "shlr2 %n" },     { "0100nnnn00001010", "lds %n,mach" },  { "0100nnnn00001011", "jsr @%n" },
+    { "0100nnnn00001110", "ldc %n,sr" },    { "0100nnnn00010000", "dt %n" },        { "0100nnnn00010001", "cmp/pz %n" },
+    { "0100nnnn00010010", "sts.l macl,@-%n" }, { "0100nnnn00010011", "stc.l gbr,@-%n" }, { "0100nnnn00010101", "cmp/pl %n" },
+    { "0100nnnn00010110", "lds.l @%n+,macl" }, { "0100nnnn00010111", "ldc.l @%n+,gbr" }, { "0100nnnn00011000", "shll8 %n" },
+    { "0100nnnn00011001", "shlr8 %n" },     { "0100nnnn00011010", "lds %n,macl" },  { "0100nnnn00011011", "tas.b @%n" },
+    { "0100nnnn00011110", "ldc %n,gbr" },   { "0100nnnn00100000", "shal %n" },      { "0100nnnn00100001", "shar %n" },
+    { "0100nnnn00100010", "sts.l pr,@-%n" }, { "0100nnnn00100011", "stc.l vbr,@-%n" }, { "0100nnnn00100100", "rotcl %n" },
+    { "0100nnnn00100101", "rotcr %n" },     { "0100nnnn00100110", "lds.l @%n+,pr" }, { "0100nnnn00100111", "ldc.l @%n+,vbr" },
+    { "0100nnnn00101000", "shll16 %n" },    { "0100nnnn00101001", "shlr16 %n" },    { "0100nnnn00101010", "lds %n,pr" },
+    { "0100nnnn00101011", "jmp @%n" },      { "0100nnnn00101110", "ldc %n,vbr" },   { "0100nnnnmmmm1111", "mac.w @%m+,@%n+" },
+    { "0101nnnnmmmmdddd", "mov.l %E,%n" },
+    { "0110nnnnmmmm0000", "mov.b @%m,%n" }, { "0110nnnnmmmm0001", "mov.w @%m,%n" }, { "0110nnnnmmmm0010", "mov.l @%m,%n" },
+    { "0110nnnnmmmm0011", "mov %m,%n" },    { "0110nnnnmmmm0100", "mov.b @%m+,%n" }, { "0110nnnnmmmm0101", "mov.w @%m+,%n" },
+    { "0110nnnnmmmm0110", "mov.l @%m+,%n" }, { "0110nnnnmmmm0111", "not %m,%n" },   { "0110nnnnmmmm1000", "swap.b %m,%n" },
+    { "0110nnnnmmmm1001", "swap.w %m,%n" }, { "0110nnnnmmmm1010", "negc %m,%n" },   { "0110nnnnmmmm1011", "neg %m,%n" },
+    { "0110nnnnmmmm1100", "extu.b %m,%n" }, { "0110nnnnmmmm1101", "extu.w %m,%n" }, { "0110nnnnmmmm1110", "exts.b %m,%n" },
+    { "0110nnnnmmmm1111", "exts.w %m,%n" },
+    { "0111nnnniiiiiiii", "add %s,%n" },
+    { "10000000mmmmdddd", "mov.b r0,%b" },  { "10000001mmmmdddd", "mov.w r0,%w" },
+    { "10000100mmmmdddd", "mov.b %b,r0" },  { "10000101mmmmdddd", "mov.w %w,r0" },
+    { "10001000iiiiiiii", "cmp/eq %s,r0" }, { "10001001dddddddd", "bt %8" },        { "10001011dddddddd", "bf %8" },
+    { "10001101dddddddd", "bt/s %8" },      { "10001111dddddddd", "bf/s %8" },
+    { "1001nnnndddddddd", "mov.w %P,%n" },
+    { "1010dddddddddddd", "bra %C" },       { "1011dddddddddddd", "bsr %C" },
+    { "11000000dddddddd", "mov.b r0,%B" },  { "11000001dddddddd", "mov.w r0,%W" },  { "11000010dddddddd", "mov.l r0,%G" },
+    { "11000011iiiiiiii", "trapa %x" },     { "11000100dddddddd", "mov.b %B,r0" },  { "11000101dddddddd", "mov.w %W,r0" },
+    { "11000110dddddddd", "mov.l %G,r0" },  { "11000111dddddddd", "mova %Q,r0" },
+    { "11001000iiiiiiii", "tst %x,r0" },    { "11001001iiiiiiii", "and %x,r0" },    { "11001010iiiiiiii", "xor %x,r0" },
+    { "11001011iiiiiiii", "or %x,r0" },     { "11001100iiiiiiii", "tst.b %x,@(r0,gbr)" }, { "11001101iiiiiiii", "and.b %x,@(r0,gbr)" },
+    { "11001110iiiiiiii", "xor.b %x,@(r0,gbr)" }, { "11001111iiiiiiii", "or.b %x,@(r0,gbr)" },
+    { "1101nnnndddddddd", "mov.l %Q,%n" },
+    { "1110nnnniiiiiiii", "mov %s,%n" },
+};
+#define N_OPS   (int)(sizeof(ops) / sizeof(ops[0]))
+
+static u16 op_mask[N_OPS], op_match[N_OPS];
+static int ops_ready;
+
+static void ops_init(void)
+{
+    int i, b;
+
+    for (i = 0; i < N_OPS; i++)
+    {
+        u16 mk = 0, mt = 0;
+
+        for (b = 0; b < 16; b++)
+        {
+            char ch = ops[i].pat[b];
+
+            mk <<= 1;
+            mt <<= 1;
+            if (ch == '0' || ch == '1')
+            {
+                mk |= 1;
+                mt |= (u16)(ch == '1');
+            }
+        }
+        op_mask[i] = mk;
+        op_match[i] = mt;
+    }
+    ops_ready = 1;
+}
+
+static char *s_disp(char *p, u32 d, const char *base)
+{
+    p = s_cpy(p, "@(");
+    p = s_dec(p, (s32)d);
+    *p++ = ',';
+    p = s_cpy(p, base);
+    return s_cpy(p, ")");
+}
+
+static void disasm(u32 pc, u16 op, char *out)
+{
+    const char *f;
+    char  rb[4];
+    int   i, n = (op >> 8) & 15, m = (op >> 4) & 15;
+    u32   d4 = op & 15u, d8 = op & 0xFFu;
+    s32   s8v = (s8)(op & 0xFF), s12 = ((s32)((u32)op << 20)) >> 20;
+    char *p = out;
+
+    if (!ops_ready)
+        ops_init();
+    for (i = 0; i < N_OPS; i++)
+        if ((op & op_mask[i]) == op_match[i])
+            break;
+    if (i == N_OPS)
+    {
+        p = s_cpy(p, ".word $");
+        s_hex(p, op, 4);
+        return;
+    }
+    for (f = ops[i].fmt; *f; f++)
+    {
+        if (*f != '%')
+        {
+            *p++ = *f;
+            continue;
+        }
+        switch (*++f)
+        {
+        case 'n': p = s_reg(p, n); break;
+        case 'm': p = s_reg(p, m); break;
+        case 's': *p++ = '#'; p = s_dec(p, s8v); break;
+        case 'x': p = s_cpy(p, "#$"); p = s_hex(p, d8, 2); break;
+        case 'b': s_reg(rb, m); p = s_disp(p, d4, rb); break;
+        case 'w': s_reg(rb, m); p = s_disp(p, d4 * 2, rb); break;
+        case 'D': s_reg(rb, n); p = s_disp(p, d4 * 4, rb); break;
+        case 'E': s_reg(rb, m); p = s_disp(p, d4 * 4, rb); break;
+        case 'B': p = s_disp(p, d8, "gbr"); break;
+        case 'W': p = s_disp(p, d8 * 2, "gbr"); break;
+        case 'G': p = s_disp(p, d8 * 4, "gbr"); break;
+        case 'P': p = s_cpy(p, "@($"); p = s_hex(p, pc + 4 + d8 * 2, 8); *p++ = ')'; break;
+        case 'Q': p = s_cpy(p, "@($"); p = s_hex(p, (pc & ~3u) + 4 + d8 * 4, 8); *p++ = ')'; break;
+        case '8': *p++ = '$'; p = s_hex(p, pc + 4 + (u32)(s8v * 2), 8); break;
+        case 'C': *p++ = '$'; p = s_hex(p, pc + 4 + (u32)(s12 * 2), 8); break;
+        }
+    }
+    *p = 0;
+}
+
+/* a branch with a delay slot (the instruction after it runs first) */
+static int delayed(u16 op)
+{
+    return (op & 0xE000) == 0xA000 ||                               /* bra, bsr */
+           (op & 0xF0DF) == 0x0003 ||                               /* bsrf, braf */
+           (op & 0xF0DF) == 0x400B ||                               /* jsr, jmp */
+           op == 0x000B || op == 0x002B ||                          /* rts, rte */
+           (op & 0xFD00) == 0x8D00;                                 /* bt/s, bf/s */
+}
+
+/* where the instruction at pc goes next (up to 2 places) */
+static int next_pcs(const frame_t *f, u32 pc, u32 *out)
+{
+    u16 op = CODE(pc);
+    int n = (op >> 8) & 15;
+    s32 d8 = (s8)(op & 0xFF), d12 = ((s32)((u32)op << 20)) >> 20;
+
+    if ((op & 0xFF00) == 0x8900 || (op & 0xFF00) == 0x8B00)        /* bt, bf */
+    {
+        out[0] = pc + 2;
+        out[1] = pc + 4 + (u32)(d8 * 2);
+        return 2;
+    }
+    if ((op & 0xFF00) == 0x8D00 || (op & 0xFF00) == 0x8F00)        /* bt/s, bf/s: after the delay slot */
+    {
+        out[0] = pc + 4;
+        out[1] = pc + 4 + (u32)(d8 * 2);
+        return 2;
+    }
+    if ((op & 0xE000) == 0xA000)                                   /* bra, bsr */
+        out[0] = pc + 4 + (u32)(d12 * 2);
+    else if ((op & 0xF0FF) == 0x0023 || (op & 0xF0FF) == 0x0003)   /* braf, bsrf */
+        out[0] = pc + 4 + f->r[n];
+    else if ((op & 0xF0FF) == 0x402B || (op & 0xF0FF) == 0x400B)   /* jmp, jsr */
+        out[0] = f->r[n];
+    else if (op == 0x000B)                                         /* rts */
+        out[0] = f->pr;
+    else if (op == 0x002B)                                         /* rte: the PC on the stack */
+        out[0] = readable(f->r[15]) ? R32(f->r[15] & ~3u) : 0;
+    else if ((op & 0xFF00) == 0xC300)                              /* trapa */
+        out[0] = R32(f->vbr + (op & 0xFFu) * 4);
+    else
+        out[0] = pc + 2;
+    return 1;
+}
+
+/* ---- breakpoints, steps, the watchpoint ---- */
+
+#define MAX_BP      8
+#define BP_OP       0xFFFFu                         /* not an SH-2 instruction: general illegal instruction */
+
+static u32  bp[MAX_BP], start_bp;
+static u16  bp_old[MAX_BP];
+static int  nbp, bps_in;
+static u32  tmp[2];
+static u16  tmp_old[2];
+static int  ntmp;
+static int  mode;                                   /* what the temporary breakpoints are for */
+enum { M_NONE, M_STEP, M_PASS };                     /* M_PASS: past a breakpoint, then on without stopping */
+static u32  watch;
+static int  watch_on, ubc_step;
+static u32  ubc_step_pc;
+
+#define BARA        R32(0xFFFFFF40u)
+#define BAMRA       R32(0xFFFFFF44u)
+#define BBRA        R16(0xFFFFFF48u)
+#define BARB        R32(0xFFFFFF60u)
+#define BAMRB       R32(0xFFFFFF64u)
+#define BBRB        R16(0xFFFFFF68u)
+#define BRCR        R16(0xFFFFFF78u)
+
+static void ubc_apply(void)
+{
+    u16 brcr = 0x1000;
+
+    if (ubc_step)                                   /* channel A: after the instruction at ubc_step_pc */
+    {
+        BARA = ubc_step_pc;
+        BAMRA = 0;
+        BBRA = 0x0054;                              /* CPU, instruction fetch, read */
+        brcr |= 0x0400;
+    }
+    else
+        BBRA = 0;
+    if (watch_on)                                   /* channel B: a CPU write in the 8 bytes at watch */
+    {
+        BARB = watch;
+        BAMRB = 7;
+        BBRB = 0x0068;
+    }
+    else
+        BBRB = 0;
+    BRCR = brcr;
+}
+
+static void ubc_off(void)
+{
+    BBRA = 0;
+    BBRB = 0;
+    BRCR = 0;
+}
+
+static int bp_find(u32 a)
+{
+    int i;
+
+    for (i = 0; i < nbp; i++)
+        if (bp[i] == a)
+            return i;
+    return -1;
+}
+
+static void bps_insert(void)
+{
+    int i;
+
+    if (bps_in)
+        return;
+    for (i = 0; i < nbp; i++)
+    {
+        bp_old[i] = CODE(bp[i]);
+        CODE(bp[i]) = BP_OP;
+    }
+    bps_in = 1;
+}
+
+static void bps_remove(void)
+{
+    int i;
+
+    if (!bps_in)
+        return;
+    for (i = nbp - 1; i >= 0; i--)
+        CODE(bp[i]) = bp_old[i];
+    bps_in = 0;
+}
+
+static int tmps_remove(u32 pc)                      /* 1 if the game stopped on one of them */
+{
+    int i, hit = 0;
+
+    for (i = ntmp - 1; i >= 0; i--)
+    {
+        CODE(tmp[i]) = tmp_old[i];
+        if (tmp[i] == pc)
+            hit = 1;
+    }
+    ntmp = 0;
+    return hit;
+}
+
+/* breakpoints on the next instruction(s); in ROM: the user break controller */
+static void step_arm(const frame_t *f, int m)
+{
+    u32 nx[2];
+    int i, k = next_pcs(f, f->pc, nx);
+
+    mode = m;
+    ntmp = 0;
+    for (i = 0; i < k; i++)
+        if (!patchable(nx[i]))
+        {
+            ubc_step = 1;                           /* (waits while the game masks interrupts) */
+            ubc_step_pc = f->pc;
+            return;
+        }
+    for (i = 0; i < k; i++)
+        if (i == 0 || nx[1] != nx[0])
+        {
+            tmp[ntmp] = nx[i];
+            tmp_old[ntmp] = CODE(nx[i]);
+            CODE(nx[i]) = BP_OP;
+            ntmp++;
+        }
+}
+
+/* ---- the screen ---- */
+
+#define VIEW_TOP    14
+#define VIEW_N      10
+
+static int  view, cur, editing, edig, quit_armed;
+static u32  dtop, mtop, eval;
+static char msg[44];
+static const char *why;
+
+static const char *const rname[23] =
+{
+    "R0", "R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9", "R10", "R11", "R12", "R13", "R14", "R15",
+    "PC", "SR", "PR", "GBR", "VBR", "MACH", "MACL"
+};
+
+static u32 cur_addr(void)
+{
+    return view ? mtop + (u32)cur * 8 : dtop + (u32)cur * 2;
+}
+
+static void draw(const frame_t *f)
+{
+    char b[48], *p;
+    const u32 *regs = (const u32 *)f;
+    int  i, r;
+
+    clear();
+    p = s_cpy(b, "DEBUGGER  ");
+    for (i = 0; i < 28 && HDR->game[i]; i++)
+        *p++ = HDR->game[i];
+    *p = 0;
+    put(0, 1, b, P_YELLOW);
+    p = s_cpy(b, "STOPPED: ");
+    p = s_cpy(p, why);
+    put(0, 2, b, (f->type == 4 && mode == M_NONE && bp_find(f->pc) < 0 && f->pc != start_bp) || f->type == 6 ||
+                 f->type == 9 || f->type == 10 ? P_RED : P_WHITE);
+    for (i = 0; i < 23; i++)                        /* R0-R15, then PC SR PR GBR VBR MACH MACL: 3 a row */
+    {
+        p = s_cpy(b, rname[i]);
+        while (p < b + 5)
+            *p++ = ' ';
+        s_hex(p, regs[i], 8);
+        put((i % 3) * 13, 4 + i / 3, b, i == 16 ? P_GREEN : P_WHITE);
+    }
+    p = s_cpy(b, "T=");
+    p = s_dec(p, (s32)(f->sr & 1));
+    p = s_cpy(p, " S=");
+    p = s_dec(p, (s32)((f->sr >> 1) & 1));
+    p = s_cpy(p, " I=");
+    s_dec(p, (s32)((f->sr >> 4) & 15));
+    put(26, 11, b, P_WHITE);
+
+    p = s_cpy(b, view ? "MEMORY" : "CODE");
+    p = s_cpy(p, view ? "   C: WATCH WRITES" : "     C: BREAKPOINT");
+    if (watch_on && view)
+    {
+        p = s_cpy(p, " (");
+        p = s_hex(p, watch, 8);
+        s_cpy(p, ")");
+    }
+    put(0, 13, b, P_YELLOW);
+    for (r = 0; r < VIEW_N; r++)
+    {
+        int pal = r == cur ? P_YELLOW : P_WHITE;
+
+        if (view == 0)
+        {
+            u32 a = dtop + (u32)r * 2;
+            int isbp = bp_find(a) >= 0;
+
+            b[0] = a == f->pc ? '>' : ' ';
+            b[1] = isbp ? '*' : ' ';
+            p = s_hex(b + 2, a, 8);
+            *p++ = ' ';
+            if (readable(a))
+            {
+                u16 op = R16(a & ~1u);
+
+                p = s_hex(p, op, 4);
+                *p++ = ' ';
+                disasm(a, op, p);
+                b[40] = 0;
+            }
+            else
+                s_cpy(p, "--");
+            if (isbp && r != cur)
+                pal = P_RED;
+            else if (a == f->pc && r != cur)
+                pal = P_GREEN;
+        }
+        else
+        {
+            u32 a = mtop + (u32)r * 8;
+
+            p = s_hex(b, a, 8);
+            for (i = 0; i < 8; i++)
+            {
+                if (i % 4 == 0)
+                    *p++ = ' ';
+                if (readable(a + (u32)i))
+                    p = s_hex(p, R8(a + (u32)i), 2);
+                else
+                    p = s_cpy(p, "--");
+            }
+            *p++ = ' ';
+            for (i = 0; i < 8; i++)
+            {
+                u8 c = readable(a + (u32)i) ? R8(a + (u32)i) : '.';
+
+                *p++ = (char)(c >= 32 && c < 127 ? c : '.');
+            }
+            *p = 0;
+            if (watch_on && (watch & ~7u) == a && r != cur)
+                pal = P_RED;
+        }
+        put(0, VIEW_TOP + r, b, pal);
+    }
+    if (editing)
+    {
+        put(0, 24, "GO TO", P_WHITE);
+        for (i = 0; i < 8; i++)
+        {
+            b[0] = "0123456789ABCDEF"[(eval >> ((7 - i) * 4)) & 15];
+            b[1] = 0;
+            put(7 + i, 24, b, i == edig ? P_YELLOW : P_WHITE);
+        }
+        put(16, 24, "A OK  B CANCEL", P_WHITE);
+    }
+    else
+        put(0, 24, msg, P_YELLOW);
+    put(0, 25, "A RUN B STEP X GO TO Y PC/SP L R VIEW", P_WHITE);
+    put(0, 26, "Z PICTURE  START QUIT", P_WHITE);
+}
+
+static void move(int d)                             /* the cursor d rows down (up when < 0) */
+{
+    u32 step = view ? 8 : 2;
+
+    cur += d;
+    if (cur < 0)
+    {
+        if (view)
+            mtop += (u32)cur * step;
+        else
+            dtop += (u32)cur * step;
+        cur = 0;
+    }
+    else if (cur >= VIEW_N)
+    {
+        if (view)
+            mtop += (u32)(cur - VIEW_N + 1) * step;
+        else
+            dtop += (u32)(cur - VIEW_N + 1) * step;
+        cur = VIEW_N - 1;
+    }
+}
+
+static void quit_to_desktop(void)
+{
+    bps_remove();
+    ubc_off();
+    smpc_cmd(0x0D);                                 /* SYSRES: the SAROO starts the OS again */
+    for (;;)
+        ;
+}
+
+enum { A_RUN, A_STEP };
+
+static int ui(frame_t *f)
+{
+    u32 prev = pad_read(), held = 0;
+    int age = 0;
+
+    msg[0] = 0;
+    editing = 0;
+    quit_armed = 0;
+    for (;;)
+    {
+        u32 k, down;
+
+        draw(f);
+        wait_vblank();
+        k = pad_read();
+        down = k & ~prev;
+        if (k & (K_UP | K_DOWN | K_LEFT | K_RIGHT))
+        {
+            if ((k & held) == 0 || held != (k & (K_UP | K_DOWN | K_LEFT | K_RIGHT)))
+            {
+                held = k & (K_UP | K_DOWN | K_LEFT | K_RIGHT);
+                age = 0;
+            }
+            else if (++age > 18 && (age & 3) == 0)
+                down |= held;                       /* held: repeats */
+        }
+        else
+            held = 0;
+        prev = k;
+        if (!down)
+            continue;
+        if (quit_armed)
+        {
+            if (down & K_START)
+                quit_to_desktop();
+            quit_armed = 0;
+            msg[0] = 0;
+            continue;
+        }
+        if (editing)
+        {
+            u32 sh = (u32)(7 - edig) * 4, dg = (eval >> sh) & 15;
+
+            if (down & K_UP)
+                eval = (eval & ~(15u << sh)) | (((dg + 1) & 15) << sh);
+            if (down & K_DOWN)
+                eval = (eval & ~(15u << sh)) | (((dg + 15) & 15) << sh);
+            if ((down & K_LEFT) && edig > 0)
+                edig--;
+            if ((down & K_RIGHT) && edig < 7)
+                edig++;
+            if (down & K_A)
+            {
+                if (view)
+                    mtop = eval & ~7u;
+                else
+                    dtop = eval & ~1u;
+                cur = 0;
+                editing = 0;
+            }
+            if (down & K_B)
+                editing = 0;
+            continue;
+        }
+        msg[0] = 0;
+        if (down & K_A)
+            return A_RUN;
+        if (down & K_B)
+            return A_STEP;
+        if (down & K_UP)
+            move(-1);
+        if (down & K_DOWN)
+            move(1);
+        if (down & K_LEFT)
+            move(-VIEW_N);
+        if (down & K_RIGHT)
+            move(VIEW_N);
+        if (down & (K_L | K_R))
+        {
+            view ^= 1;
+            cur = 0;
+        }
+        if (down & K_X)
+        {
+            editing = 1;
+            edig = 0;
+            eval = cur_addr();
+        }
+        if (down & K_Y)
+        {
+            if (view)
+                mtop = f->r[15] & ~7u;
+            else
+                dtop = (f->pc & ~1u) - 8;
+            cur = view ? 0 : 4;
+        }
+        if (down & K_Z)
+        {
+            forced = 1;
+            screen_regs();
+            s_cpy(msg, "PICTURE SET: 224 LINES, DISPLAY ON");
+        }
+        if (down & K_C)
+        {
+            u32 a = cur_addr();
+
+            if (view)
+            {
+                if (watch_on && watch == a)
+                    watch_on = 0;
+                else
+                {
+                    watch = a;
+                    watch_on = 1;
+                }
+                s_cpy(msg, watch_on ? "WATCHING WRITES TO THESE 8 BYTES" : "WATCH OFF");
+            }
+            else
+            {
+                int i = bp_find(a);
+
+                if (i >= 0)
+                {
+                    for (; i < nbp - 1; i++)
+                        bp[i] = bp[i + 1];
+                    nbp--;
+                    s_cpy(msg, "BREAKPOINT OFF");
+                }
+                else if (!patchable(a))
+                    s_cpy(msg, "NOT IN RAM: NO BREAKPOINT HERE");
+                else if (delayed(CODE(a - 2)))
+                    s_cpy(msg, "DELAY SLOT: NO BREAKPOINT HERE");
+                else if (nbp >= MAX_BP)
+                    s_cpy(msg, "8 BREAKPOINTS ALREADY");
+                else
+                {
+                    bp[nbp++] = a;
+                    s_cpy(msg, "BREAKPOINT ON");
+                }
+            }
+        }
+        if (down & K_START)
+        {
+            quit_armed = 1;
+            s_cpy(msg, "START AGAIN: QUIT TO THE DESKTOP");
+        }
+    }
+}
+
+static void snapshot(const frame_t *f)
+{
+    volatile snap_t *s = SNAP;
+    int i;
+
+    if (s->magic != SNAP_MAGIC)
+        s->stops = 0;
+    s->stops++;
+    memcpy((void *)&s->f, f, sizeof(*f));
+    for (i = 0; i < 19 && why[i]; i++)
+        s->why[i] = why[i];
+    s->why[i] = 0;
+    for (i = 0; i < 31 && HDR->game[i]; i++)
+        s->game[i] = HDR->game[i];
+    s->game[i] = 0;
+    s->lines = lines;
+    s->clock = clock;
+    s->magic = SNAP_MAGIC;
+}
+
+/* ---- entry points ---- */
+
+/* from the firmware, before the game starts (its code is loaded) */
+void mon_install(u32 vbr)
+{
+    u32 *p;
+
+    HDR->magic = 0;                                 /* once: only the game the OS booted (not a later one from the SAROO menu) */
+    for (p = mon_bss_start; p < mon_bss_end; p++)
+        *p = 0;
+    R32(vbr + 4 * 4) = (u32)ginst_entry;
+    R32(vbr + 6 * 4) = (u32)sinst_entry;
+    R32(vbr + 9 * 4) = (u32)caddr_entry;
+    R32(vbr + 10 * 4) = (u32)daddr_entry;
+    R32(vbr + 11 * 4) = (u32)nmi_entry;
+    R32(vbr + 12 * 4) = (u32)ubr_entry;
+    ubc_off();
+    smpc_cmd(0x19);                                 /* RESENAB: the reset button gives an NMI */
+    if (HDR->flags & FLAG_START)
+    {
+        u32 e = R32(0x060020F0u);                   /* the first read address (IP.BIN) */
+
+        if (patchable(e) && !(e & 1))
+        {
+            start_bp = e;
+            bp[nbp++] = e;
+            bps_insert();
+        }
+    }
+}
+
+/* from crt.S, with the game's state in f */
+void mon_main(frame_t *f)
+{
+    u16 brcr = BRCR;
+    int was_tmp, was_bp;
+
+    mon_busy = 1;
+    ubc_off();
+    if (f->type == 4 && CODE(f->pc) != BP_OP && f->pc >= 2 && patchable(f->pc - 2) && CODE(f->pc - 2) == BP_OP)
+        f->pc -= 2;                                 /* (if the CPU saved the address after it) */
+    was_tmp = tmps_remove(f->pc);
+    was_bp = bps_in && bp_find(f->pc) >= 0;
+    bps_remove();
+    if (f->type == 12 && ubc_step && (brcr & 0x8000))
+        was_tmp = 1;
+    ubc_step = 0;
+    if (mode == M_PASS && was_tmp)                  /* past the breakpoint: on, without stopping */
+    {
+        mode = M_NONE;
+        bps_insert();
+        ubc_apply();
+        mon_busy = 0;
+        return;
+    }
+    if (f->type == 11)
+        why = "RESET BUTTON";
+    else if (f->type == 4 && was_tmp)
+        why = "STEP";
+    else if (f->type == 4 && f->pc == start_bp)
+        why = "GAME START";
+    else if (f->type == 4 && was_bp)
+        why = "BREAKPOINT";
+    else if (f->type == 4)
+        why = "ILLEGAL INSTRUCTION";
+    else if (f->type == 6)
+        why = "ILLEGAL IN DELAY SLOT";
+    else if (f->type == 9)
+        why = "ADDRESS ERROR";
+    else if (f->type == 10)
+        why = "DMA ADDRESS ERROR";
+    else if (was_tmp)
+        why = "STEP";
+    else if (brcr & 0x0080)
+        why = "WATCH: WRITE";
+    else
+        why = "USER BREAK";
+    mode = M_NONE;
+    if (f->pc == start_bp && start_bp)              /* the start breakpoint is used once */
+    {
+        int i = bp_find(start_bp);
+
+        if (i >= 0)
+        {
+            for (; i < nbp - 1; i++)
+                bp[i] = bp[i + 1];
+            nbp--;
+        }
+        start_bp = 0;
+    }
+    snapshot(f);
+    screen_on();
+    if (!was_tmp || f->pc < dtop || f->pc >= dtop + VIEW_N * 2)
+    {
+        dtop = (f->pc & ~1u) - 8;
+        cur = 4;
+    }
+    else
+        cur = (int)((f->pc - dtop) / 2);
+    if (!mtop)
+        mtop = f->r[15] & ~7u;
+    if (ui(f) == A_STEP)
+        step_arm(f, M_STEP);                        /* the screen stays up */
+    else
+    {
+        screen_off();
+        if (bp_find(f->pc) >= 0)
+            step_arm(f, M_PASS);                    /* first past the breakpoint here */
+        else
+            bps_insert();
+    }
+    ubc_apply();
+    mon_busy = 0;
+}
