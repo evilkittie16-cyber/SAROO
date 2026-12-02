@@ -152,3 +152,10 @@ SDRAM outside a Saturn command. An FPGA without the lock shows 0.
 cart ID at 0x24FFFFFE still answers, and closes the window again. An FPGA without the register shows "FPGA: NO CS1
 MAP". The refresh page shows SATURN RESETS (Saturn reset line low for 1 us, counted since power-up) and the reset
 line's level now. The CD load status moved to the RESULT line.
+
+1.10b (2026-12-02): test 13 compares only the cart ID byte (1.10 compared the whole word, then re-read it as a
+misaligned longword: SH-2 address error, the Saturn froze).
+
+1.11 (2026-12-02): the map register is saved when the program starts and always put back as it was. With the phase
+4b layout (the SAROO runs from CS1: register bit 1 on, bit 0 off) test 13 becomes "CS0 LOW 4MB" and tests
+0x22000000-0x223FFFFF, which is free RAM there; CS1 is never written then.

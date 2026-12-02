@@ -23,7 +23,7 @@ static const unsigned int vga_pal[16] = {
 
 
 #include "font_latin.h"
-static const u8 *font_cjk = (u8*)0x02020000;
+static const u8 *font_cjk = (u8*)0x04020000;	// [PHASE4] resident image in CS1 (was 0x02020000)
 
 static int pos_x, pos_y;
 static int text_color;

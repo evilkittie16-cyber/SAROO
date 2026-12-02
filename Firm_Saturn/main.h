@@ -57,10 +57,10 @@ typedef unsigned long long u64;
 #define SELECT_EXIT    0x4000
 
 
-#define IMGINFO_ADDR   0x22080000
-#define SYSINFO_ADDR   0x220a3000
-#define SAVINFO_ADDR   0x220a4000
-#define TMPBUFF_ADDR   0x220c7000
+#define IMGINFO_ADDR   0x24080000	/* [PHASE4] CS1, SDRAM bank 2 (was CS0 0x22080000) */
+#define SYSINFO_ADDR   0x240a3000
+#define SAVINFO_ADDR   0x240a4000
+#define TMPBUFF_ADDR   0x240c7000
 
 
 /*****************************************************************************/

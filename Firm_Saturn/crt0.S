@@ -55,11 +55,44 @@ _next_start:
 	! STM32 is doing); Sega's timing is set after it, just before the menu
 	! starts. Only the resident game-side code (game start, save hooks) still
 	! runs from the cart.
-	mov.l   asr0_ptr, r0
-	mov.l	asr0_safe, r1
+	mov.l   head_asr0_ptr, r0
+	mov.l	head_asr0_safe, r1
 	mov.l	r1, @r0
 	mov		#0x13, r1
 	mov.l	r1, @(8,r0)
+
+	! [PHASE4] The resident image is linked for CS1 (0x04000000, SDRAM bank 2).
+	! The BIOS starts it at 0x02000F00 through the FPGA's boot mirror (CS0's
+	! first 1MB shows bank 2 until we switch it off), and the CD player's
+	! START jumps to 0x02000F00 too, where a copy of these first bytes stays
+	! in CS0 RAM. So everything from 'start' to _stub_head_end must run at
+	! either address: PC-relative only, constants inside this head.
+	mov.l	head_cs1_start, r0
+	jmp		@r0
+	nop
+.align	4
+head_asr0_ptr:	.long 0x25fe00b0
+head_asr0_safe:	.long 0x38803880	! SAROO timing, external WAIT on (CS0 and CS1)
+head_cs1_start:	.long _cs1_start
+_stub_head_end:
+
+_cs1_start:
+	! [PHASE4] Running in CS1 now. Switch CS0 to plain RAM: FPGA memory map =
+	! CS1 window (bit 1) + boot mirror back on at a Saturn reset (bit 2), boot
+	! mirror (bit 0) off. Then copy the head above to CS0 0x22000F00, so
+	! 0x02000F00 (branch + homebrew function table) keeps working.
+	mov.l	map_ptr, r0
+	mov		#6, r1
+	mov.w	r1, @r0
+	mov.l	head_src, r1
+	mov.l	head_dst, r2
+	mov.l	head_end, r3
+5:
+	mov.l	@r1+, r0
+	mov.l	r0, @r2
+	cmp/hs	r3, r1
+	bf/s	5b
+	add		#4, r2
 
 	! Menu image header at __menu_lma (cart), see ldscript_menu:
 	!   +0 'MENU'  +4 entry  +8 run address  +12 size (bytes, x4)
@@ -173,8 +206,11 @@ bss_start:  .long __bss_start
 bss_end:    .long __bss_end
 asr0_ptr:   .long 0x25fe00b0
 asr0_val:   .long SAROO_ASR0
-asr0_safe:  .long 0x38803880	! SAROO timing, external WAIT on (for the copy)
 ccr_ptr:    .long 0xfffffe92	! SH-2 cache control register
+map_ptr:    .long 0x25807024	! [PHASE4] FPGA memory map register
+head_src:   .long start			! [PHASE4] the head, as linked (CS1)
+head_dst:   .long 0x22000F00		! [PHASE4] its copy in CS0 RAM (cache-through)
+head_end:   .long _stub_head_end
 
 
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!

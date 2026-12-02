@@ -84,7 +84,7 @@ enum { T_PROBE, T_ALIAS, T_ADDR, T_CACHED, T_RANDOM, T_INV, T_CHK16, T_RETAIN, T
 enum { S_PENDING, S_RUNNING, S_PASS, S_FAIL, S_SKIP, S_NOSAROO, S_NOROMCTL, S_MIRROR, S_UNSTABLE, S_NOCS1 };
 enum { PH_START, PH_FILL, PH_WAIT, PH_VERIFY, PH_RANDOM, PH_CODE, PH_XRAM, PH_DONE, PH_NOCART };
 
-static const char *const test_name[T_COUNT] =
+static const char *test_name[T_COUNT] =		/* 1.11: test 13's name depends on the layout */
 {
     "PROBE 16/32", "ALIASING", "ADDRESS", "CACHED READ", "RANDOM W/R", "INVERTED", "CHECKER 16BIT",
     "RETENTION 3S", "DMA SH2", "CODE FROM CART", "SAROO XRAM 8MB", "AA24 HIGH 16MB", "CS1 WINDOW 8MB"
@@ -115,6 +115,13 @@ static unsigned int     xr_size;
 #define MAP_REG         (*(volatile unsigned short *)0x25807024u)
 #define CS1_BASE        0x24000000u
 #define CS1_SIZE        KB(8192)
+/* 1.11: phase 4b layout (map register bit 1 on, bit 0 off at start): the SAROO runs from CS1 (bank 2), so test 13
+   must not write there. CS0 is plain RAM from 0x22000000 instead: test 13 tests the 4 MB that used to be the
+   SAROO's own (0x22000000-0x223FFFFF). The register is saved at start and always put back as it was. */
+#define CS0LOW_BASE     0x22000000u
+#define CS0LOW_SIZE     KB(4096)
+static unsigned int     map_orig;       /* the map register when the program started */
+static int             layout_4b;      /* 1: phase 4b layout */
 /* 1.10a: step markers for test 13. jo_printf writes straight into VDP2 VRAM, so the last marker stays on screen even
    if the bus hangs right after it. */
 static void             cs1_mark(const char *s)
@@ -1212,7 +1219,7 @@ static void             start_run(void)
     if (aa24_on)
         romctl(0);                      /* never leave AA24 on between runs */
     if (is_saroo())
-        MAP_REG = 0;                    /* 1.10: nor the CS1 window */
+        MAP_REG = (unsigned short)map_orig; /* 1.10/1.11: the map register as it was at start */
     cur_test = 0;
     pos = 0;
     ++run_count;
@@ -1391,12 +1398,22 @@ static void             step(void)
                     test_status[T_CS1] = S_NOSAROO;
                 return;
             }
-            cs1_mark("T13 A: WRITING MAP REG = 2");
-            MAP_REG = 2;
-            cs1_mark("T13 B: READING MAP REG BACK");
-            if ((MAP_REG & 7u) != 2u)
+            if (layout_4b)
             {
-                MAP_REG = 0;
+                /* 1.11: SAROO in CS1: test the freed CS0 low 4 MB instead */
+                pos = 0;
+                xr_base = CS0LOW_BASE;
+                xr_size = CS0LOW_SIZE;
+                xram_stage = XR_FILL;
+                phase = PH_XRAM;
+                return;
+            }
+            cs1_mark("T13 A: WRITING MAP REG");
+            MAP_REG = (unsigned short)(map_orig | 2u);
+            cs1_mark("T13 B: READING MAP REG BACK");
+            if ((MAP_REG & 7u) != ((map_orig | 2u) & 7u))
+            {
+                MAP_REG = (unsigned short)map_orig;
                 finish_test();
                 if (test_errors[T_CS1] == 0)
                     test_status[T_CS1] = S_NOCS1;
@@ -1419,8 +1436,11 @@ static void             step(void)
         }
         if (run_xram_frame())
         {
-            cs1_check_id();
-            MAP_REG = 0;
+            if (!layout_4b)
+            {
+                cs1_check_id();
+                MAP_REG = (unsigned short)map_orig;
+            }
             finish_test();
         }
         return;
@@ -1509,7 +1529,7 @@ static void             draw(void)
     unsigned int        percent;
 
     jo_set_printf_color_index(JO_COLOR_INDEX_White);
-    jo_printf(1, 1, "RAM CART STRESS 1.10B      RUN %u", run_count);
+    jo_printf(1, 1, "RAM CART STRESS 1.11       RUN %u", run_count);
     switch (cart_kind)
     {
     case KIND_4MB:
@@ -1635,13 +1655,13 @@ static void             draw(void)
 
         if (xram_stage == XR_RANDOM)
         {
-            jo_printf(1, 16, "%s %08X %s %4u    ", cur_test == T_AA24 ? "AA24" : cur_test == T_CS1 ? "CS1 " : "XRAM", xr_base,
+            jo_printf(1, 16, "%s %08X %s %4u    ", cur_test == T_AA24 ? "AA24" : cur_test == T_CS1 ? (layout_4b ? "CS0 " : "CS1 ") : "XRAM", xr_base,
                       stage_name[xram_stage], pos);
             draw_bar(17, (pos * 100u) / XRAM_RND_FRAMES);
         }
         else
         {
-            jo_printf(1, 16, "%s %08X %s %5u KB", cur_test == T_AA24 ? "AA24" : cur_test == T_CS1 ? "CS1 " : "XRAM", xr_base + pos,
+            jo_printf(1, 16, "%s %08X %s %5u KB", cur_test == T_AA24 ? "AA24" : cur_test == T_CS1 ? (layout_4b ? "CS0 " : "CS1 ") : "XRAM", xr_base + pos,
                       stage_name[xram_stage], pos >> 10);
             draw_bar(17, (pos >> 10) * 100u / (xr_size >> 10));
         }
@@ -1750,6 +1770,13 @@ void                    jo_main(void)
 {
     jo_core_init(JO_COLOR_Black);
     mon_clear();        /* 1.7: count this program only, not the power-up loading and the SAROO menu */
+    if (is_saroo())
+    {
+        map_orig = MAP_REG & 7u;            /* 1.11 */
+        layout_4b = ((map_orig & 3u) == 2u);
+        if (layout_4b)
+            test_name[T_CS1] = "CS0 LOW 4MB";
+    }
     start_run();
     jo_core_add_callback(step);
     jo_core_add_callback(draw);

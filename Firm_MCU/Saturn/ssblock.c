@@ -258,10 +258,12 @@ void blk_save_write(int cmd)
 	// and tell the Saturn with SS_ARG = 0xA55A ("done, the old way").
 	if(cdb.trans_type){
 		int flag = SS_ARG;
+		int ob = sdram_bank(SDRAM_BANK_SAROO);	// [PHASE4] save area in bank 2
 		if(cmd==SSCMD_SSAVE)
 			flush_savefile();
 		else
 			flush_smems(flag);
+		sdram_bank(ob);
 		SS_ARG = 0xA55A;
 		return;
 	}
@@ -285,9 +287,11 @@ void blk_load_mems(int id)
 	int retv;
 	if(cdb.trans_type){
 		// CD transfer open: load into the cart's SDRAM the old way
+		int ob = sdram_bank(SDRAM_BANK_SAROO);	// [PHASE4] save area in bank 2
 		blk_mode = 0;
 		load_smems(id);
 		blk_mode = 1;
+		sdram_bank(ob);
 		SS_ARG = 0xA55A;
 		return;
 	}

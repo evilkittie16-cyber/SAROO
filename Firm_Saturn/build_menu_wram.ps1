@@ -78,7 +78,7 @@ try {
     $img  = [IO.File]::ReadAllBytes("$src\obj\res.bin")
     if ($img.Length -ne 0x20000) { throw "resident image is $($img.Length) bytes, expected 131072" }
     $menu = [IO.File]::ReadAllBytes("$src\obj\menu.bin")
-    $lma  = (Get-MapAddr obj/res.map '__menu_lma') - 0x02000000
+    $lma  = (Get-MapAddr obj/res.map '__menu_lma') - 0x04000000	# [PHASE4] resident image in CS1
     for ($i = 0; $i -lt $menu.Length; $i++) { if ($img[$lma + $i] -ne $menu[$i]) { throw "menu image not at __menu_lma (byte $i)" } }
     $hsize = ([int]$menu[12] -shl 24) -bor ([int]$menu[13] -shl 16) -bor ([int]$menu[14] -shl 8) -bor $menu[15]
     if ($hsize -ne $menu.Length) { throw "menu header size $hsize != image $($menu.Length)" }
@@ -87,7 +87,7 @@ try {
     [IO.File]::WriteAllBytes($outPath, [byte[]]($img + $font))
 
     $bssEnd = Get-MapAddr obj/menu.map '__bss_end'
-    "resident image 0x02000000-0x{0:X8}, menu image stored at 0x{0:X8} ({1} bytes)" -f (0x02000000 + $lma), $menu.Length
+    "resident image 0x04000000-0x{0:X8}, menu image stored at 0x{0:X8} ({1} bytes)" -f (0x04000000 + $lma), $menu.Length
     "menu runs at 0x002C0000-0x{0:X8} (code, data, BSS, 16 KB stack)" -f $bssEnd
     "built $outPath ($((Get-Item $outPath).Length) bytes)"
 } finally { Pop-Location }

@@ -24,9 +24,9 @@
 #define REQBUF_SIZE   0x00008800	// 34KB, to the end of SRAM3
 #define COVERHDR_ADDR 0x38000000	// cover.bin header, 64KB in SRAM4 (was 0x614f0000)
 #define SDRAM_SYSINFO 0x610a3000	// where the Saturn reads the settings
-#define SAT_IMGINFO   0x22080000	// Saturn addresses of the same buffers
-#define SAT_SYSINFO   0x220a3000
-#define SAT_SAVINFO   0x220a4000	// [SDRAM_OWN] step 2: save area as the Saturn sees it
+#define SAT_IMGINFO   0x24080000	// Saturn addresses of the same buffers ([PHASE4] CS1, SDRAM bank 2)
+#define SAT_SYSINFO   0x240a3000
+#define SAT_SAVINFO   0x240a4000	// [SDRAM_OWN] step 2: save area as the Saturn sees it
 
 
 #define STIRQ_CDC  0x0001
@@ -34,6 +34,14 @@
 #define STIRQ_DAT  0x0004
 
 #define ST_CTRL   REG16(FPGA_BASE+0x04)
+// [PHASE4] FPGA memory map: bit 0 boot mirror (CS0 1MB = bank 2), bit 1 CS1 window
+// (bank 2), bit 2 boot mirror back on at a Saturn reset
+#define SS_MAP    REG16(FPGA_BASE+0x34)
+// [PHASE4] The SAROO image, settings, saves and mailbox live in SDRAM bank 2
+// (CS1 for the Saturn). The FSMC window 0x61000000 shows the bank in
+// ST_CTRL bits 11:10; it is 0 again after ss_hw_init (ST_CTRL = 0x0203).
+#define SDRAM_BANK_SAROO 2
+int sdram_bank(int bank);	// saturn_main.c: select the bank, returns the old one
 #define ST_STAT   REG16(FPGA_BASE+0x06)
 #define FIFO_DATA REG16(FPGA_BASE+0x08)
 #define FIFO_STAT REG16(FPGA_BASE+0x0c)

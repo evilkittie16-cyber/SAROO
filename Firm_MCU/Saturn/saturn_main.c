@@ -605,6 +605,16 @@ void cdc_dump(int status)
 /******************************************************************************/
 
 
+// [PHASE4] select the SDRAM bank the FSMC window 0x61000000 shows; returns the old one
+int sdram_bank(int bank)
+{
+	int key = disable_irq();
+	int old = (ST_CTRL>>10)&3;
+	ST_CTRL = (ST_CTRL&~0x0c00) | ((bank&3)<<10);
+	restore_irq(key);
+	return old;
+}
+
 void ss_cmd_handle(void)
 {
 	int retv;
@@ -615,7 +625,12 @@ void ss_cmd_handle(void)
 	switch(cmd){
 	case SSCMD_PRINTF:
 		// 输出信息
-		printk("%s", (char*)(TMPBUFF_ADDR+0x10));
+		{
+			// [PHASE4] the Saturn's mailbox is in bank 2 (CS1) now
+			int ob = sdram_bank(SDRAM_BANK_SAROO);
+			printk("%s", (char*)(TMPBUFF_ADDR+0x10));
+			sdram_bank(ob);
+		}
 		SS_CMD = 0;
 		break;
 	case SSCMD_LISTBIN:
@@ -1075,6 +1090,12 @@ void saturn_config(void)
 
 
 	// 检查是否有bootrom. 如果有,就加载到FPGA中
+	// [PHASE4] The SAROO image goes to SDRAM bank 2: the Saturn runs it from
+	// CS1 and the BIOS finds its header in CS0 through the FPGA's boot mirror.
+	// Map: mirror + CS1 window + mirror back on at a Saturn reset. Bank 2 stays
+	// selected for the settings and saves below; ss_hw_init puts bank 0 back.
+	SS_MAP = 0x0007;
+	sdram_bank(SDRAM_BANK_SAROO);
 	retv = f_open(&fp, "/SAROO/ssfirm.bin", FA_READ);
 	if(retv){
 		printk("NO bootrom file found!\n");
