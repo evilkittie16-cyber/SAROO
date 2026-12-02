@@ -481,37 +481,85 @@ static void read_1st(void)
 void boot_fast_body(int category, int index)
 {
 	int retv;
+	void (*go)(int);
 
 	*(u32*)(0x25fe00a0) = 0x0000bfff;	/* SCU: every interrupt masked */
 	*(u32*)(0x25fe00a4) = 0;
 	smpc_cmd(SSHOFF);			/* slave CPU off */
+	saroo_log("fast start: 1 masked\n");
 
+	/* the BIOS set up again, as my_cdplayer does before the BIOS CD player */
+	*(u8*)(0xfffffe92)  = 0x10;		/* cache purge, on */
+	*(u8*)(0xfffffe92)  = 0x01;
+	*(u32*)(0xffffff40) = 0x00;		/* division unit, DMA channels */
+	*(u32*)(0xffffff44) = 0x00;
+	*(u16*)(0xffffff48) = 0x00;
+	*(u32*)(0xffffff60) = 0x00;
+	*(u32*)(0xffffff64) = 0x00;
+	*(u16*)(0xffffff68) = 0x00;
+	*(u32*)(0xffffff70) = 0x00;
+	*(u32*)(0xffffff74) = 0x00;
+	*(u16*)(0xffffff78) = 0x00;
+	*(u8*)(0xfffffe71)  = 0x0;
+	*(u8*)(0xfffffe72)  = 0x0;
+	*(u32*)(0xffffff80) = 0x00;
+	*(u32*)(0xffffff84) = 0x00;
+	*(u32*)(0xffffff88) = 0x01;
+	*(u32*)(0xffffff8c) = 0x00;
+	*(u32*)(0xffffff90) = 0x00;
+	*(u32*)(0xffffff94) = 0x00;
+	*(u32*)(0xffffff98) = 0x01;
+	*(u32*)(0xffffff9c) = 0x00;
+	*(u32*)(0xffffff08) = 0x00;
+	*(u32*)(0xffffffb0) = 0x00;
+
+	*(u32*)(0x060002dc) = *(u32*)(0x2000111c);
+	go = (void*)*(u32*)(0x060002dc);
+	go(3);
+	*(u32*)(0x06000348) = 0xffffffff;
+	memcpy((u8*)0x00280000, _call_04c8, 64);	/* 0x04c8 must run from RAM; sets the cart timing after */
+	go = (void*)0x00280000;
+	go(0);
+	*(u32*)(0xffffffb0) = 0;
+	saroo_log("fast start: 2 BIOS init\n");
+
+	memset((u8*)0x0600a000, 0, 0xf6000);
+	memset((u8*)0x06000c00, 0, 0x09400);
+	memset((u8*)0x06000b00, 0, 0x00100);
 	memcpy((u8*)0x06000000, (u8*)0x20000600, 0x0210);
 	memcpy((u8*)0x06000220, (u8*)0x20000820, 0x08e0);
 	memcpy((u8*)0x06001100, (u8*)0x20001100, 0x0700);
 	memcpy((u8*)0x060002c0, (u8*)0x20001100, 0x0020);
+	*(u32*)(0x06000358) = (u32)bup_init;
 	*(u32*)(0x06000288) = 0x000018a8;	/* as _main: bios_loadcd_boot, readip, init */
 	*(u32*)(0x0600028c) = 0x00001874;
 	*(u32*)(0x0600029c) = 0x00001904;
 	*(u32*)(0x060002dc) = *(u32*)(0x2000111c);
 	__asm volatile ( "ldc %0,vbr" : : "r" (0x06000000) );
+	saroo_log("fast start: 3 BIOS memory\n");
 
 	{
 		void (*set_clock)(int) = (void (*)(int))*(u32*)(0x06000320);
 		set_clock(0);			/* 320 mode clock: VDPs, SCU and slave reset */
 	}
 	*(u32*)(0x25fe00b0) = SAROO_ASR0;	/* the cart's bus timing again */
+	saroo_log("fast start: 4 clock\n");
 
 	cdblock_off();
-	printk("fast start: category %d game %d\n", category, index);
 	blk_cmd(SSCMD_LISTDISC, category, 5000, NULL);
 	retv = blk_cmd(SSCMD_LOADDISC, index, 5000, NULL);
-	if(retv==0)
+	saroo_logf("fast start: 5 disc loaded (%d)\n", retv);
+	if(retv==0){
+		/* the interrupt mask the menu ran with after the reset (_main) */
+		u32 sr;
+		__asm volatile ( "stc sr,%0" : "=r" (sr) );
+		sr = (sr & ~0xf0) | (*(u32*)(IMGINFO_ADDR+0x22fe0) & 0xf0);
+		__asm volatile ( "ldc %0,sr" : : "r" (sr) );
 		retv = bios_cd_cmd(0);
-	printk("fast start failed: %d\n", retv);
+	}
+	saroo_logf("fast start failed: %d\n", retv);
 	res_boot_disc(-1, 0);			/* back to the SAROO menu */
 }
-
 __asm__(
 "	.text\n"
 "	.align	2\n"

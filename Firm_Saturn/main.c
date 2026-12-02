@@ -1023,6 +1023,12 @@ int _main(void)
 	// Master Volume
 	*(u16*)(0x25b00400) =  0x020f;
 
+	{	/* [OS] the interrupt mask after the reset, for the fast start (game_load.c) */
+		u32 sr;
+		__asm volatile ( "stc sr,%0" : "=r" (sr) );
+		*(u32*)(IMGINFO_ADDR+0x22fe0) = sr;
+	}
+
 	detect_bios_type();
 
 	/* [SDRAM_OWN] SSCMD_STARTUP moved below cdblock_off(): its answer (the game
