@@ -15,8 +15,10 @@
 *               mounted from the Games drawer with [MOUNT]) or in the
 *               console's own drive; track list, play, pause, stop;
 *               [FILES] shows a data disc's folders and files (ISO9660)
-*   Settings    desktop colour, pointer speed, game start (reset or fast);
-*               [SAVE] writes SETTINGS.CFG
+*   Settings    desktop colour, pointer speed, screen (320 or 352 x 224 or
+*               240), game start (reset or fast); [SAVE] writes SETTINGS.CFG
+*               (a new screen mode restarts the OS in place, in about a
+*               second: the pixel clock change resets the video chips)
 *   SAROO       resets into the SAROO's own menu
 *
 * The pad's d-pad (or a Shuttle Mouse in port 1) moves the pointer.
@@ -40,15 +42,28 @@
 #include "midi.h"
 #include "mod.h"
 
-#define VERSION     "0.12"
+#define VERSION     "0.13"
 
-/* screen: 352 x 224 = 44 x 28 text cells of 8 x 8 */
-#define SCR_W       352
-#define SCR_H       224
-#define COLS        44
-#define ROWS        28
-#define CX(x, w)    ((x) + (w) / 2 - SCR_W / 2)     /* top-left -> jo sprite centre */
-#define CY(y, h)    ((y) + (h) / 2 - SCR_H / 2)
+/* screen: 320 or 352 x 224 or 240 (Settings), text cells of 8 x 8: up to 44 x 30 */
+#define COLS_MAX    44
+#define ROWS_MAX    30
+#define SCR_W       scr_w
+#define SCR_H       scr_h
+#define COLS        txt_cols
+#define ROWS        txt_rows
+/* top-left -> jo sprite centre; jo's VDP1 origin stays at the centre of the compiled 352 x 224 */
+#define CX(x, w)    ((x) + (w) / 2 - JO_TV_WIDTH_2)
+#define CY(y, h)    ((y) + (h) / 2 - JO_TV_HEIGHT_2)
+static int          scr_w = 352, scr_h = 224, txt_cols = 44, txt_rows = 28;
+static const short  screen_modes[4][2] = { { 320, 224 }, { 352, 224 }, { 320, 240 }, { 352, 240 } };
+static const char  *const screen_names[4] = { "320X224", "352X224", "320X240", "352X240" };
+
+/* restart in place (a new screen mode): the program's initial data is kept in cart RAM */
+#define PRISTINE      ((unsigned char *)0x223C0000u)  /* CS0, past THUMBS (400 icons end at 0x22358000) */
+#define PRISTINE_MAX  0x3FF00u
+#define RESTART_FLAG  (*(volatile unsigned int *)0x223BFFF0u)
+#define RESTART_MAGIC 0x52535452u                     /* 'RSTR' */
+extern char         _etext[], _edata[];                 /* the linker's __etext, __edata */
 
 #define ICON        32
 #define TH_W        48
@@ -109,17 +124,17 @@ static window       win[N_WIN] =
     { 0, 9, 3, 34, 22, "HARD DISK" },
     { 0, 7, 2, 37, 25, "GAMES" },
     { 0, 8, 4, 35, 22, "CD DRIVE" },
-    { 0, 9, 6, 34, 12, "SETTINGS" },
+    { 0, 9, 5, 34, 14, "SETTINGS" },
     { 0, 3, 2, 40, 25, "TEXT" },
     { 0, 8, 9, 32, 9, "PLAYER" },
     { 0, 2, 1, 40, 26, "PICTURE" },
 };
 static int          order[N_WIN], nopen, dirty = 1;
-static signed char  cover[ROWS][COLS];              /* front-most window of each cell, -1 desktop */
+static signed char  cover[ROWS_MAX][COLS_MAX];      /* front-most window of each cell, -1 desktop */
 
 /* text: built every frame, rows written only when they change */
-static char         txt[ROWS][COLS + 1], txt_old[ROWS][COLS + 1];
-static unsigned char tcol[ROWS][COLS], tcol_old[ROWS][COLS];
+static char         txt[ROWS_MAX][COLS_MAX + 1], txt_old[ROWS_MAX][COLS_MAX + 1];
+static unsigned char tcol[ROWS_MAX][COLS_MAX], tcol_old[ROWS_MAX][COLS_MAX];
 
 /* desktop */
 static jo_color     icon_px[N_ICONS][ICON * ICON];
@@ -175,8 +190,8 @@ static int          niso, iso_files, iso_sel, iso_top, iso_depth;
 static unsigned int iso_dir_lba[ISO_DEPTH], iso_dir_size[ISO_DEPTH];
 static char         iso_path[64];
 
-/* settings (SETTINGS.CFG: COLOUR=n, POINTER=n, FASTSTART=n) */
-static int          set_colour, set_ptr = 1, set_fast;
+/* settings (SETTINGS.CFG: COLOUR=n, POINTER=n, FASTSTART=n, SCREEN=n) */
+static int          set_colour, set_ptr = 1, set_fast, set_screen = 1, cur_screen = 1, restarted;
 static const jo_color desk_cols[5] =
 {
     JO_COLOR_RGB(0, 84, 170), JO_COLOR_RGB(0, 110, 110), JO_COLOR_RGB(88, 88, 100),
@@ -342,7 +357,7 @@ static void text_end(void)
             continue;
         for (start = 0; start < COLS; start = c)    /* the row again, in runs of one colour */
         {
-            char run[COLS + 1];
+            char run[COLS_MAX + 1];
             int  n = 0;
 
             for (c = start; c < COLS && tcol[r][c] == tcol[r][start]; c++)
@@ -626,6 +641,7 @@ static void load_settings(void)
     set_colour = setting(buf, "COLOUR", 0, 4);
     set_ptr = setting(buf, "POINTER", 1, 2);
     set_fast = setting(buf, "FASTSTART", 0, 1);
+    set_screen = setting(buf, "SCREEN", 1, 3);
 }
 
 static int save_settings(void)
@@ -636,7 +652,7 @@ static int save_settings(void)
 
     if (!mounted || cd_real)
         return -1;
-    jo_sprintf(buf, "COLOUR=%d\r\nPOINTER=%d\r\nFASTSTART=%d\r\n", set_colour, set_ptr, set_fast);
+    jo_sprintf(buf, "COLOUR=%d\r\nPOINTER=%d\r\nFASTSTART=%d\r\nSCREEN=%d\r\n", set_colour, set_ptr, set_fast, set_screen);
     if (f_open(&f, "/SETTINGS.CFG", FA_WRITE | FA_CREATE_ALWAYS) != FR_OK)
         return -1;
     f_write(&f, buf, jo_strlen(buf), &n);
@@ -802,7 +818,7 @@ static void draw_desktop(void)
     }
     putf(-1, 0, 0, T_WHITE, "SATURN OS %s  %s  BOOT %d", VERSION, mounted ? label : "NO DISK", boots);
     if (status[0])
-        put(-1, 0, 27, status, T_YELLOW);
+        put(-1, 0, ROWS - 1, status, T_YELLOW);
 }
 
 static int title_color(int w)
@@ -1124,14 +1140,20 @@ static void draw_set(void)
     put(W_SET, c + 15, r + 4, "[<]", T_BLUE);
     put(W_SET, c + 19, r + 4, ptr_names[set_ptr], T_BLACK);
     put(W_SET, c + 28, r + 4, "[>]", T_BLUE);
-    put(W_SET, c, r + 6, "GAME START", T_BLACK);
+    put(W_SET, c, r + 6, "SCREEN", T_BLACK);
     put(W_SET, c + 15, r + 6, "[<]", T_BLUE);
-    put(W_SET, c + 19, r + 6, set_fast ? "FAST" : "RESET", T_BLACK);
+    put(W_SET, c + 19, r + 6, screen_names[set_screen], T_BLACK);
     put(W_SET, c + 28, r + 6, "[>]", T_BLUE);
-    put(W_SET, c, r + 7, set_fast ? "FAST: NO RESET, TRY IT PER GAME" : "RESET: THE SAFE WAY", T_BLACK);
+    if (set_screen != cur_screen)
+        put(W_SET, c, r + 7, "[SAVE] SWITCHES THE SCREEN", T_BLACK);
+    put(W_SET, c, r + 9, "GAME START", T_BLACK);
+    put(W_SET, c + 15, r + 9, "[<]", T_BLUE);
+    put(W_SET, c + 19, r + 9, set_fast ? "FAST" : "RESET", T_BLACK);
+    put(W_SET, c + 28, r + 9, "[>]", T_BLUE);
+    put(W_SET, c, r + 10, set_fast ? "FAST: NO RESET, TRY IT PER GAME" : "RESET: THE SAFE WAY", T_BLACK);
     if (set_fast && level < 4)
-        put(W_SET, c, r + 8, "FAST NEEDS SAROO API LEVEL 4", T_BLACK);
-    put(W_SET, c, r + 10, "[SAVE]", T_BLUE);
+        put(W_SET, c, r + 11, "FAST NEEDS SAROO API LEVEL 4", T_BLACK);
+    put(W_SET, c, r + 12, "[SAVE]", T_BLUE);
 }
 
 /* ---- file manager ---- */
@@ -1612,6 +1634,62 @@ static void boot_game(void)
     set_status("BOOT FAILED");
 }
 
+/* starts the OS again in place, in the screen mode just saved: the pixel clock
+   change (320 <-> 352) resets the VDPs and the SCU, so everything is set up
+   again from the start. The initial data saved at start-up is copied back and
+   jo's entry point runs (stack, .bss, main); the code itself doesn't change. */
+static void restart_os(void)
+{
+    unsigned int n = (unsigned int)(_edata - _etext), i;
+    volatile unsigned char *dst = (volatile unsigned char *)_etext;
+    const volatile unsigned char *src = PRISTINE;
+
+    if (n > PRISTINE_MAX)
+    {
+        set_status("SAVED: RESET TO SWITCH THE SCREEN");
+        return;
+    }
+    wav_close();
+    midi_close();
+    mod_close();
+    if (cd_real)
+        cd_back_to_saroo();
+    saroo_logf("Saturn OS %s: restart for screen %s\n", VERSION, screen_names[set_screen]);
+    /* the pad read (SMPC INTBACK, started at the end of VBLANK-IN) is over once the picture starts */
+    for (i = 0; i < 400000u && !(JO_VDP2_TVSTAT & 0x0008); i++)
+        ;
+    for (i = 0; i < 400000u && (JO_VDP2_TVSTAT & 0x0008); i++)
+        ;
+    __asm__ volatile ("ldc %0, sr" : : "r" (0xF0) : "memory");     /* no more interrupts */
+    *(volatile unsigned int *)0x25FE00A0u = 0x0000BFFFu;          /* SCU: all masked */
+    *(volatile unsigned int *)0x06000348u = 0xFFFFFFFFu;          /* and the BIOS's copy, as after a reset */
+    for (i = 0; i < 100000u && (*(volatile unsigned char *)0x20100063u & 1); i++)    /* SMPC idle */
+        ;
+    *(volatile unsigned char *)0x20100001u = 0x40;                /* IREG0: BREAK a pending INTBACK */
+    RESTART_FLAG = RESTART_MAGIC;
+    for (i = 0; i < n; i++)
+        dst[i] = src[i];
+    ((void (*)(void))0x06004000u)();                               /* jo's start: stack, .bss, main */
+}
+
+/* windows inside the screen (a smaller screen mode) */
+static void fit_windows(void)
+{
+    int i;
+
+    for (i = 0; i < N_WIN; i++)
+    {
+        window *w = &win[i];
+
+        if (w->cw > COLS)
+            w->cw = COLS;
+        if (w->c + w->cw > COLS)
+            w->c = COLS - w->cw;
+        if (w->r + w->ch > ROWS - 1)                /* the status line stays free */
+            w->r = ROWS - 1 - w->ch > 0 ? ROWS - 1 - w->ch : 0;
+    }
+}
+
 static void mount_game(void)
 {
     cd_back_to_saroo();
@@ -1730,17 +1808,18 @@ static int hit(void)
     }
     if (w == W_SET)
     {
+        static const unsigned char set_rows[4] = { 2, 4, 6, 9 };   /* colour, pointer, screen, game start */
         int c = p->c + 1;
 
-        for (i = 0; i < 3; i++)
+        for (i = 0; i < 4; i++)
         {
-            if (inside((c + 15) * 8, (p->r + 2 + i * 2) * 8, 24, 8))
+            if (inside((c + 15) * 8, (p->r + set_rows[i]) * 8, 24, 8))
                 return HIT_SET + i * 2;
-            if (inside((c + 28) * 8, (p->r + 2 + i * 2) * 8, 24, 8))
+            if (inside((c + 28) * 8, (p->r + set_rows[i]) * 8, 24, 8))
                 return HIT_SET + i * 2 + 1;
         }
-        if (inside(c * 8, (p->r + 10) * 8, 48, 8))
-            return HIT_SET + 6;
+        if (inside(c * 8, (p->r + 12) * 8, 48, 8))
+            return HIT_SET + 8;
     }
     if (w == W_GAMES && inside((p->c + 12) * 8, (p->r + p->ch - 2) * 8, 56, 8))
         return HIT_MOUNT;
@@ -1924,7 +2003,7 @@ static void step(void)
         if (twice)
             boot_game();
     }
-    else if (h >= HIT_SET && h < HIT_SET + 7)
+    else if (h >= HIT_SET && h < HIT_SET + 9)
     {
         int b = h - HIT_SET;
 
@@ -1936,9 +2015,15 @@ static void step(void)
         else if (b == 2 || b == 3)
             set_ptr = (set_ptr + (b == 3 ? 1 : 2)) % 3;
         else if (b == 4 || b == 5)
+            set_screen = (set_screen + (b == 5 ? 1 : 3)) % 4;
+        else if (b == 6 || b == 7)
             set_fast ^= 1;
+        else if (save_settings() != 0)
+            set_status("SETTINGS NOT SAVED");
+        else if (set_screen != cur_screen)
+            restart_os();                           /* the new screen mode */
         else
-            set_status(save_settings() == 0 ? "SETTINGS SAVED" : "SETTINGS NOT SAVED");
+            set_status("SETTINGS SAVED");
     }
     else if (h == HIT_MOUNT && ngames > 0)
         mount_game();
@@ -1986,7 +2071,7 @@ static void step(void)
 
 /* ------------------------------------------------------------------ */
 
-static void count_boot(void)
+static void count_boot(int add)                    /* add 0: only read the count (a restart) */
 {
     FIL  f;
     char buf[16];
@@ -2001,6 +2086,8 @@ static void count_boot(void)
         for (i = 0; i < (int)n && buf[i] >= '0' && buf[i] <= '9'; i++)
             boots = boots * 10 + (buf[i] - '0');
     }
+    if (!add)
+        return;
     ++boots;
     jo_sprintf(buf, "%d\r\n", boots);
     if (f_open(&f, "/BOOTS.TXT", FA_WRITE | FA_CREATE_ALWAYS) == FR_OK)
@@ -2015,25 +2102,48 @@ void jo_main(void)
     DWORD   nclst;
     FATFS   *pfs;
     int     cat, game;
+    unsigned int n = (unsigned int)(_edata - _etext), i;
 
+    /* a restart (new screen mode) or a fresh start: keep the initial data for the next restart */
+    restarted = (RESTART_FLAG == RESTART_MAGIC);
+    RESTART_FLAG = 0;
+    if (!restarted && n <= PRISTINE_MAX)
+        for (i = 0; i < n; i++)
+            PRISTINE[i] = (unsigned char)_etext[i];
+    /* the disk and the settings first: the screen mode is chosen before the video starts */
+    level = saroo_api_level();
+    mounted = (f_mount(&fs, "", 1) == FR_OK);
+    if (mounted)
+        load_settings();
+    cur_screen = set_screen;
+    scr_w = screen_modes[cur_screen][0];
+    scr_h = screen_modes[cur_screen][1];
+    txt_cols = scr_w / 8;
+    txt_rows = scr_h / 8;
+    fit_windows();
+    jo_core_set_tv_mode((unsigned short)scr_w, (unsigned short)scr_h);
     jo_core_init(C_DESK);
     if (!__jo_vdp2_nbg1_bitmap_reserved)            /* the window layer (256 KB of VDP2 VRAM) */
         __jo_vdp2_reserve_nbg1_bitmap();
     make_sprites();
-    level = saroo_api_level();
-    mounted = (f_mount(&fs, "", 1) == FR_OK);
     if (mounted)
     {
         label[0] = 0;
         f_getlabel("", label, 0);
         if (f_getfree("", &nclst, &pfs) == FR_OK)
             free_mb = (unsigned int)(nclst * pfs->csize / 2048u);
-        count_boot();
-        load_settings();
+        count_boot(!restarted);
         dirty = 1;
     }
-    saroo_logf("Saturn OS %s: started (API level %d), disk %s, boot %d\n", VERSION, level, mounted ? label : "missing", boots);
-    if (load_state(&cat, &game))
+    saroo_logf("Saturn OS %s: %s (API level %d), disk %s, boot %d, screen %s\n", VERSION, restarted ? "restarted" : "started",
+               level, mounted ? label : "missing", boots, screen_names[cur_screen]);
+    if (restarted)                                  /* back in the Settings window */
+    {
+        desk_sel = I_SET;
+        raise_win(W_SET);
+        set_status("SCREEN SWITCHED");
+    }
+    else if (load_state(&cat, &game))
     {
         desk_sel = I_GAMES;
         open_games(cat, game);
