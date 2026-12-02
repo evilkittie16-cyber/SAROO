@@ -1,8 +1,9 @@
 /*
- * saroo_dev.h 3 - SD card files, an emulated hard disk, a log file, crash
- * dumps, a microsecond timer and the cart RAM size for Saturn homebrew
- * running on a SAROO (saturn-owned-sdram phase 5 firmware or newer; the disk
- * needs no newer firmware than the file calls).
+ * saroo_dev.h 4 - SD card files, an emulated hard disk, the game list and
+ * game boot, a log file, crash dumps, a microsecond timer and the cart RAM
+ * size for Saturn homebrew running on a SAROO (saturn-owned-sdram phase 5
+ * firmware or newer; the disk needs no newer firmware than the file calls,
+ * the games need API level 2).
  *
  * One header, no library: it calls the SAROO's resident code through the
  * function table at 0x02000F04 (the SAROO fills it when a game or a BIN
@@ -68,7 +69,8 @@ static inline int saroo_present(void)
 }
 
 /* What the firmware offers: -1 no SAROO table, 0 phase 5 (files, log),
-   1 + saroo_logf, crash dumps, FRT left alone. */
+   1 + saroo_logf, crash dumps, FRT left alone, 2 + games (list, cover,
+   boot) and CD drive select. */
 static inline int saroo_api_level(void)
 {
     if (!saroo_present())
@@ -202,6 +204,93 @@ static inline int saroo_cart_ram_mb(void)
         return 16;
     }
     return 32;
+}
+
+/* ---------------------------------------------------------------------------
+ * Games (API level 2): list the CD images on the SD card, show their covers,
+ * boot one. The list and the category names are read from the SAROO's own
+ * memory (CS1), which programs may read but never write.
+ *
+ *   int n = saroo_list_games(0);              category 0
+ *   for (i = 0; i < n; i++) show(saroo_game_name(i));
+ *   saroo_boot_game(0, chosen);               never returns
+ *
+ * saroo_boot_game resets the console: the SAROO starts as after the reset
+ * button and boots the game exactly as its menu would (save, patches, CD
+ * timing). Save anything you need to keep (to a file or the disk) first.
+ * ------------------------------------------------------------------------- */
+#define SAROO_IMGINFO       ((const volatile unsigned char *)0x24080000u)
+#define SAROO_SYSINFO       ((const volatile unsigned char *)0x240A3000u)
+
+typedef int  (*saroo_list_fn)(int category);
+typedef void (*saroo_boot_fn)(int category, int index);
+typedef int  (*saroo_cover_fn)(int index, void *buf, int size);
+typedef int  (*saroo_cdsel_fn)(int real);
+
+static inline unsigned int saroo_le32_(const volatile unsigned char *p)
+{
+    return p[0] | (p[1] << 8) | (p[2] << 16) | ((unsigned int)p[3] << 24);
+}
+
+/* Number of game categories (set up in saroocfg.txt); 0 = none: all games
+   are in category 0. */
+static inline int saroo_category_count(void)
+{
+    if (saroo_api_level() < 2)
+        return -1;
+    return SAROO_SYSINFO[0x0C];
+}
+
+/* Name of category i (up to 31 characters). */
+static inline const char *saroo_category_name(int i)
+{
+    return (const char *)(SAROO_SYSINFO + 0x0E80 + i * 32);
+}
+
+/* Lists the games of a category. Returns how many, or < 0. The names stay
+   valid until the next list call. */
+static inline int saroo_list_games(int category)
+{
+    if (saroo_api_level() < 2)
+        return -1;
+    return ((saroo_list_fn)SAROO_TABLE[0x1C / 4])(category);
+}
+
+/* Name of game i of the last list (its folder or image name). */
+static inline const char *saroo_game_name(int i)
+{
+    return (const char *)(SAROO_IMGINFO + saroo_le32_(SAROO_IMGINFO + 4 + 4 * i));
+}
+
+/* Cover of game i of the last list into buf (4-byte aligned, size bytes):
+   1 KB palette (256 entries of B,G,R,0) then width*height 8-bit pixels, up
+   to 512 x 256 (129 KB). Returns width << 16 | height, 0 for no cover, < 0
+   on an error or a buffer too small. */
+static inline int saroo_game_cover(int i, void *buf, int size)
+{
+    if (saroo_api_level() < 2)
+        return -1;
+    return ((saroo_cover_fn)SAROO_TABLE[0x28 / 4])(i, buf, size);
+}
+
+/* Boots game i of category (numbered as saroo_list_games(category) lists
+   them). Resets the console; returns only without a level-2 SAROO. */
+static inline int saroo_boot_game(int category, int i)
+{
+    if (saroo_api_level() < 2)
+        return -1;
+    ((saroo_boot_fn)SAROO_TABLE[0x20 / 4])(category, i);
+    return -2;
+}
+
+/* 1: switch to the console's own CD drive (the SAROO steps aside: no file
+   or disk calls and no game list until switched back), 0: back to the
+   SAROO's drive. */
+static inline int saroo_cd_select(int real)
+{
+    if (saroo_api_level() < 2)
+        return -1;
+    return ((saroo_cdsel_fn)SAROO_TABLE[0x2C / 4])(real);
 }
 
 /* ---------------------------------------------------------------------------

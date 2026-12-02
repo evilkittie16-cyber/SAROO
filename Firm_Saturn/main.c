@@ -1037,11 +1037,28 @@ int _main(void)
 
 	cdblock_off();
 
+	/* [OS] a program asked for a game (saroo_boot_disc: request + console
+	   reset); taken before STARTUP rewrites the game list */
+	int boot_cat = 0, boot_idx = 0;
+	int boot_req = res_take_boot_request(&boot_cat, &boot_idx);
+
 	/* [SDRAM_OWN] the game list comes through the CD FIFO (the STM32 leaves
 	   SS_CMD set after STARTUP, so no wait for it) */
 	SS_ARG = 0;
 	SS_CMD = SSCMD_STARTUP;
 	blk_recv(5000, NULL);
+
+	if(boot_req){
+		/* the same steps as picking the game in the menu: its category's
+		   list, LOADDISC (save, patches), then the BIOS boot */
+		printk("boot request: category %d game %d\n", boot_cat, boot_idx);
+		blk_cmd(SSCMD_LISTDISC, boot_cat, 5000, NULL);
+		int retv = blk_cmd(SSCMD_LOADDISC, boot_idx, 5000, NULL);
+		if(retv==0)
+			retv = bios_cd_cmd(0);
+		printk("boot request failed: %d\n", retv);
+		blk_cmd(SSCMD_LISTDISC, 0, 5000, NULL);	/* back to the menu's list */
+	}
 
 	if((debug_flag&0x0003)==0x0003){
 		sci_shell();

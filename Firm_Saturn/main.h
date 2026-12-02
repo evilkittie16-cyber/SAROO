@@ -385,6 +385,11 @@ typedef struct {
 
 int saroo_logf(const char *fmt, ...);	// [PHASE5] res_util.c
 void crash_dump(REGS *r, int type);	// [PHASE5] res_util.c
+int  res_list_discs(int category);	// [OS] API level 2, res_util.c
+int  res_get_cover(int index, void *buf, int size);
+int  res_take_boot_request(int *category, int *index);
+void res_boot_disc(int category, int index);
+int  res_cd_select(int real);
 
 
 u32 crc32(u8 *buf, int len, u32 crc);

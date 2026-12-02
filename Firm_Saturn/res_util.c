@@ -366,6 +366,131 @@ static void blk_cmd_done(void)
 	while(SS_CMD && get_timer()<MS2TICK(1000));
 }
 
+/**********************************************************/
+/* [OS] API level 2: what a program (the OS) needs to list, show and boot the
+   games, through the function table (game_load.c res_fill_table). */
+
+/* Lists the games of a category (0 = the first, or all when there are no
+   categories) into IMGINFO (CS1 0x24080000, read-only for programs): +0 the
+   count, +4 an offset per game, each to its zero-terminated name. Returns the
+   count, or < 0. */
+int res_list_discs(int category)
+{
+	int retv = blk_cmd(SSCMD_LISTDISC, category, 5000, NULL);
+	if(retv<0)
+		return retv;
+	return LE32((u8*)IMGINFO_ADDR);
+}
+
+/* The cover of game index (of the last list) into buf: the 1 KB palette
+   (256 x B,G,R,0) then width*height 8-bit pixels. Returns width<<16 | height,
+   0 for no cover, < 0 on an error or when buf (size bytes) is too small (the
+   cover is then read and dropped). */
+int res_get_cover(int index, void *buf, int size)
+{
+	int n, longs, k;
+	u32 *p = (u32*)buf, v;
+	u16 hdr[8];
+
+	while(blk_fifo_count()>=2)
+		v = CDC_DPORT32;
+	while(blk_fifo_count())
+		n = REG16(0x25818000);
+
+	SS_ARG = index;
+	SS_CMD = SSCMD_COVER;
+
+	reset_timer();
+	while(blk_fifo_count()<8){
+		if(get_timer()>MS2TICK(3000))
+			return -2;
+	}
+	for(k=0; k<8; k+=2){
+		v = CDC_DPORT32;
+		hdr[k]   = v>>16;
+		hdr[k+1] = v;
+	}
+	int w = hdr[1];
+	int h = hdr[2];
+	if(hdr[0]!=0x4356 || w>512 || h>256)
+		return -1;
+
+	longs = (w && h)? (0x0400 + w*h + 3)/4 : 0;
+	int room = (((u32)buf&3)==0 && size>0)? size/4 : 0;
+	int fits = (longs<=room);
+	reset_timer();
+	while(longs){
+		n = blk_fifo_count()/2;
+		if(n==0){
+			if(get_timer()>MS2TICK(1000))
+				return -1;
+			continue;
+		}
+		reset_timer();
+		if(n>longs)
+			n = longs;
+		longs -= n;
+		while(n--){
+			v = CDC_DPORT32;
+			if(fits)
+				*p++ = v;
+		}
+	}
+	reset_timer();
+	while(SS_CMD && get_timer()<MS2TICK(1000));
+
+	if(!fits && w && h)
+		return -3;
+	return (w && h)? ((w<<16) | h) : 0;
+}
+
+/* Boot request, kept across a console reset in the SAROO's own memory (the
+   last 16 bytes of the IMGINFO area, which game lists never reach). */
+#define BOOT_REQ   ((volatile u32*)(IMGINFO_ADDR+0x22ff0))
+#define BOOT_MAGIC 0x53524254	/* 'SRBT' */
+
+/* Reads and clears a boot request. 1: *category, *index set. */
+int res_take_boot_request(int *category, int *index)
+{
+	u32 m = BOOT_REQ[0], c = BOOT_REQ[1], i = BOOT_REQ[2], x = BOOT_REQ[3];
+	BOOT_REQ[0] = 0;
+	if(m!=BOOT_MAGIC || x!=~(c^i))
+		return 0;
+	*category = c;
+	*index = i;
+	return 1;
+}
+
+/* Boots game index of category: leaves a boot request and resets the console
+   (SMPC SYSRES). The SAROO then starts as after the reset button, takes the
+   request and boots the game exactly as its menu does. Never returns. */
+void res_boot_disc(int category, int index)
+{
+	u32 sr;
+	__asm volatile ( "stc sr,%0" : "=r" (sr) );
+	sr |= 0xf0;
+	__asm volatile ( "ldc %0,sr" : : "r" (sr) );
+
+	BOOT_REQ[1] = category;
+	BOOT_REQ[2] = index;
+	BOOT_REQ[3] = ~(category^index);
+	BOOT_REQ[0] = BOOT_MAGIC;
+
+	smpc_cmd(SYSRES);
+	while(1);
+}
+
+/* 1: the console's own CD drive (the SAROO steps aside: no file or disk
+   calls until 0), 0: the SAROO's emulated drive. */
+int res_cd_select(int real)
+{
+	if(real)
+		cdblock_on(1);
+	else
+		cdblock_off();
+	return 0;
+}
+
 /* Issue cmd and send a payload of total bytes; the caller then sends them.
    arg goes in SS_ARG with the command. Returns -0x120 when the STM32 answered
    0xA55A instead of 0x5AA5: a CD transfer was open, so it did the job the old
