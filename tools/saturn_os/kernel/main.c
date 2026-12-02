@@ -1,5 +1,5 @@
 /*******************************************************************
-* Saturn OS kernel 0.6 (phase 4): desktop, windows, CD player, settings.
+* Saturn OS kernel 0.7 (phase 4): desktop, windows, CD player and files, settings.
 *
 * Loaded by the boot loader from KERNEL.BIN on /SAROO/DISK.VHD (the SAROO
 * starts it at power-on and reset, phase 3). Desktop icons:
@@ -10,7 +10,8 @@
 *               back here with the drawer open on that game (STATE.CFG)
 *   CD drive    the CD player: the disc in the SAROO's drive (a game image
 *               mounted from the Games drawer with [MOUNT]) or in the
-*               console's own drive; track list, play, pause, stop
+*               console's own drive; track list, play, pause, stop;
+*               [FILES] shows a data disc's folders and files (ISO9660)
 *   Settings    desktop colour, pointer speed, game start (reset or fast);
 *               [SAVE] writes SETTINGS.CFG
 *   SAROO       resets into the SAROO's own menu
@@ -32,7 +33,7 @@
 #include "ff.h"
 #include "cd.h"
 
-#define VERSION     "0.6"
+#define VERSION     "0.7"
 
 /* screen: 352 x 224 = 44 x 28 text cells of 8 x 8 */
 #define SCR_W       352
@@ -133,6 +134,22 @@ static unsigned int cd_toc_buf[CD_TOC_WORDS];
 static int          cd_real, cd_have_toc, cd_first, cd_last, cd_sel, cd_top;
 static int          cd_st = -1, cd_track, cd_fad, cd_poll;
 static char         cd_name[NAME_LEN];
+
+/* data disc files (ISO9660 on track 1): the folder shown, its parents */
+typedef struct
+{
+    char            name[32];
+    unsigned int    lba, size;
+    int             dir;
+} isoent;
+
+#define ISO_MAX     200
+#define ISO_DEPTH   8
+#define ISO_BUF     ((unsigned char *)0x00200000u)  /* low work RAM (as the cover buffer) */
+static isoent       iso[ISO_MAX];
+static int          niso, iso_files, iso_sel, iso_top, iso_depth;
+static unsigned int iso_dir_lba[ISO_DEPTH], iso_dir_size[ISO_DEPTH];
+static char         iso_path[64];
 
 /* settings (SETTINGS.CFG: COLOUR=n, POINTER=n, FASTSTART=n) */
 static int          set_colour, set_ptr = 1, set_fast;
@@ -849,6 +866,7 @@ static void cd_use(int real)
         if (real)
             copy_str(cd_name, "CONSOLE DRIVE", NAME_LEN);
     }
+    iso_files = 0;
     cd_init();
     cd_read_toc();
     cd_refresh();
@@ -861,6 +879,7 @@ static void cd_back_to_saroo(void)                  /* the hard disk works again
         saroo_cd_select(0);
         cd_real = 0;
         cd_have_toc = 0;
+        iso_files = 0;
         cd_name[0] = 0;
     }
 }
@@ -879,6 +898,114 @@ static void cd_play_track(int t)
     cd_sel = t - 1;
     set_status("");
     cd_refresh();
+}
+
+/* ---- ISO9660 ---- */
+
+typedef int (*saroo_sector_fn)(int fad, int size, unsigned char *buf);
+
+static unsigned int le32(const unsigned char *p)
+{
+    return p[0] | (p[1] << 8) | (p[2] << 16) | ((unsigned int)p[3] << 24);
+}
+
+/* n 2048-byte sectors from logical block lba (FAD = LBA + 150) */
+static int iso_read(unsigned int lba, int n, unsigned char *buf)
+{
+    return ((saroo_sector_fn)SAROO_TABLE[0x04 / 4])((int)lba + 150, n * 2048, buf);
+}
+
+static void iso_list(unsigned int lba, unsigned int size)
+{
+    int nsec = (int)((size + 2047) / 2048), off = 0;
+
+    niso = iso_sel = iso_top = 0;
+    if (nsec > 16)                                  /* up to 32 KB of folder (about 700 entries) */
+        nsec = 16;
+    if (iso_read(lba, nsec, ISO_BUF) <= 0)
+    {
+        set_status("CAN'T READ THE DISC");
+        return;
+    }
+    while (off < nsec * 2048 && niso < ISO_MAX)
+    {
+        const unsigned char *r = ISO_BUF + off;
+        int len = r[0], nl, k;
+
+        if (len == 0)                               /* padding to the end of the sector */
+        {
+            off = (off / 2048 + 1) * 2048;
+            continue;
+        }
+        nl = r[32];
+        if (!(nl == 1 && (r[33] == 0 || r[33] == 1)))   /* not "." or ".." */
+        {
+            isoent *e = &iso[niso++];
+
+            for (k = 0; k < nl && k < 31 && r[33 + k] != ';'; k++)
+                e->name[k] = (char)r[33 + k];
+            e->name[k] = 0;
+            e->lba = le32(r + 2);
+            e->size = le32(r + 10);
+            e->dir = (r[25] & 0x02) != 0;
+        }
+        off += len;
+    }
+}
+
+static void iso_open_root(void)
+{
+    iso_depth = 0;
+    if (iso_read(16, 1, ISO_BUF) <= 0 || ISO_BUF[1] != 'C' || ISO_BUF[2] != 'D' || ISO_BUF[3] != '0' ||
+        ISO_BUF[4] != '0' || ISO_BUF[5] != '1')
+    {
+        set_status("NO ISO9660 FILES ON THIS DISC");
+        return;
+    }
+    iso_dir_lba[0] = le32(ISO_BUF + 156 + 2);       /* the root directory record */
+    iso_dir_size[0] = le32(ISO_BUF + 156 + 10);
+    copy_str(iso_path, "/", sizeof(iso_path));
+    iso_list(iso_dir_lba[0], iso_dir_size[0]);
+    iso_files = 1;
+    set_status("");
+}
+
+static void iso_enter(int i)
+{
+    int n;
+
+    if (i < 0 || i >= niso || !iso[i].dir || iso_depth + 1 >= ISO_DEPTH)
+        return;
+    ++iso_depth;
+    iso_dir_lba[iso_depth] = iso[i].lba;
+    iso_dir_size[iso_depth] = iso[i].size;
+    n = jo_strlen(iso_path);
+    if (n + jo_strlen(iso[i].name) + 2 < (int)sizeof(iso_path))
+    {
+        copy_str(iso_path + n, iso[i].name, sizeof(iso_path) - n);
+        n = jo_strlen(iso_path);
+        iso_path[n] = '/';
+        iso_path[n + 1] = 0;
+    }
+    iso_list(iso_dir_lba[iso_depth], iso_dir_size[iso_depth]);
+}
+
+static int iso_up(void)                             /* 0: was at the top: back to the tracks */
+{
+    int n;
+
+    if (iso_depth == 0)
+    {
+        iso_files = 0;
+        return 0;
+    }
+    --iso_depth;
+    n = jo_strlen(iso_path) - 1;                    /* drop the last "name/" */
+    while (n > 0 && iso_path[n - 1] != '/')
+        --n;
+    iso_path[n > 0 ? n : 1] = 0;
+    iso_list(iso_dir_lba[iso_depth], iso_dir_size[iso_depth]);
+    return 1;
 }
 
 static void mmss(char *buf, int frames)             /* 75 frames a second */
@@ -909,7 +1036,26 @@ static void draw_cd(void)
     }
     else
         putf(W_CD, c, r + 2, T_BLACK, "%s", st);
-    if (cd_have_toc)
+    if (iso_files)
+        put(W_CD, c + 26, r + 2, "[TRACKS]", T_BLUE);
+    else if (cd_have_toc && CD_IS_DATA(cd_toc_buf[cd_first - 1]))
+        put(W_CD, c + 26, r + 2, "[FILES]", T_BLUE);
+    if (iso_files)
+    {
+        put(W_CD, c, r + 3, cut(iso_path, p->cw - 2), T_BLUE);
+        for (i = 0; i < CD_ROWS; i++)
+        {
+            int e = iso_top + i;
+
+            if (e >= niso)
+                break;
+            if (iso[e].dir)
+                putf(W_CD, c, r + 4 + i, e == iso_sel ? T_BLUE : T_BLACK, "%s %-20s  <DIR>", e == iso_sel ? ">" : " ", cut(iso[e].name, 20));
+            else
+                putf(W_CD, c, r + 4 + i, e == iso_sel ? T_BLUE : T_BLACK, "%s %-20s %9u", e == iso_sel ? ">" : " ", cut(iso[e].name, 20), iso[e].size);
+        }
+    }
+    else if (cd_have_toc)
         for (i = 0; i < CD_ROWS; i++)
         {
             int t = cd_first + cd_top + i;
@@ -1060,6 +1206,15 @@ static void page(int w, int dir)
         if (gcur < 0)
             gcur = 0;
     }
+    else if (w == W_CD && iso_files)
+    {
+        iso_top += dir * CD_ROWS;
+        if (iso_top > niso - CD_ROWS)
+            iso_top = niso > CD_ROWS ? niso - CD_ROWS : 0;
+        if (iso_top < 0)
+            iso_top = 0;
+        iso_sel = iso_top;
+    }
     else if (w == W_CD)
     {
         int n = cd_have_toc ? cd_last - cd_first + 1 : 0;
@@ -1085,6 +1240,11 @@ static void back(void)
 {
     int w = front();
 
+    if (w == W_CD && iso_files)
+    {
+        iso_up();
+        return;
+    }
     if (w == W_DISK && path[0] && !(path[0] == '/' && path[1] == 0) && f_chdir("..") == FR_OK)
         read_dir();
     else if (w >= 0)
@@ -1155,6 +1315,12 @@ static void cd_button(int b)
     case 6:
         cd_use(1);
         break;
+    case 7:                                         /* [FILES] / [TRACKS] */
+        if (iso_files)
+            iso_files = 0;
+        else
+            iso_open_root();
+        break;
     }
     cd_refresh();
 }
@@ -1163,7 +1329,7 @@ static void cd_button(int b)
 /* input */
 
 enum { HIT_NONE = -1, HIT_DESK = 100, HIT_TITLE = 200, HIT_CLOSE = 300, HIT_PREV = 400, HIT_NEXT = 500,
-       HIT_BODY = 600, HIT_MOUNT = 700, HIT_CDBTN = 800, HIT_SET = 900, HIT_GAME = 1000, HIT_FILE = 2000, HIT_TRACK = 3000 };
+       HIT_BODY = 600, HIT_MOUNT = 700, HIT_CDBTN = 800, HIT_SET = 900, HIT_GAME = 1000, HIT_FILE = 2000, HIT_TRACK = 3000, HIT_ISO = 4000 };
 
 static int inside(int x, int y, int w, int h)
 {
@@ -1196,12 +1362,19 @@ static int hit(void)
         return HIT_NEXT + w;
     if (w == W_CD)
     {
-        static const unsigned char bx[7] = { 0, 7, 15, 22, 27, 0, 15 }, bw[7] = { 6, 7, 6, 4, 4, 13, 15 };
+        static const unsigned char bx[8] = { 0, 7, 15, 22, 27, 0, 15, 26 }, bw[8] = { 6, 7, 6, 4, 4, 13, 15, 8 };
         int c = p->c + 1;
 
-        for (i = 0; i < 7; i++)
-            if (inside((c + bx[i]) * 8, (p->r + p->ch - (i < 5 ? 5 : 3)) * 8, bw[i] * 8, 8))
+        for (i = 0; i < 8; i++)
+            if (inside((c + bx[i]) * 8, (i == 7 ? p->r + 2 : p->r + p->ch - (i < 5 ? 5 : 3)) * 8, bw[i] * 8, 8))
                 return HIT_CDBTN + i;
+        if (iso_files)
+        {
+            for (i = 0; i < CD_ROWS; i++)
+                if (iso_top + i < niso && inside(c * 8, (p->r + 4 + i) * 8, (p->cw - 2) * 8, 8))
+                    return HIT_ISO + iso_top + i;
+            return HIT_BODY + w;
+        }
         for (i = 0; i < CD_ROWS; i++)
             if (cd_have_toc && cd_first + cd_top + i <= cd_last && inside(c * 8, (p->r + 4 + i) * 8, (p->cw - 2) * 8, 8))
                 return HIT_TRACK + cd_first + cd_top + i;
@@ -1399,7 +1572,13 @@ static void step(void)
     }
     else if (h == HIT_MOUNT && ngames > 0)
         mount_game();
-    else if (h >= HIT_CDBTN && h < HIT_CDBTN + 7)
+    else if (h >= HIT_ISO && h < HIT_ISO + ISO_MAX)
+    {
+        iso_sel = h - HIT_ISO;
+        if (twice)
+            iso_enter(iso_sel);
+    }
+    else if (h >= HIT_CDBTN && h < HIT_CDBTN + 8)
         cd_button(h - HIT_CDBTN);
     else if (h >= HIT_TRACK && h < HIT_TRACK + 100)
     {
