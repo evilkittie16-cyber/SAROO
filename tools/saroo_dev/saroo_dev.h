@@ -283,6 +283,13 @@ static inline int saroo_boot_game(int category, int i)
     return -2;
 }
 
+/* Resets the console into the SAROO's own menu (auto-boot skipped once).
+   Needs the firmware with auto-boot (phase 3 or newer). */
+static inline int saroo_reboot_to_menu(void)
+{
+    return saroo_boot_game(-1, 0);
+}
+
 /* 1: switch to the console's own CD drive (the SAROO steps aside: no file
    or disk calls and no game list until switched back), 0: back to the
    SAROO's drive. */

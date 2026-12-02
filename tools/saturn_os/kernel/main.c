@@ -1,35 +1,82 @@
 /*******************************************************************
-* Saturn OS kernel 0.1 (phase 2): boots from the SAROO hard disk.
+* Saturn OS kernel 0.2 (phase 4): the desktop.
 *
-* Loaded by the boot loader (BOOT@200000.BIN) from KERNEL.BIN on
-* /SAROO/DISK.VHD. Mounts the disk's FAT16 partition with FatFs, counts
-* its boots in BOOTS.TXT (a write test) and lists the files:
+* Loaded by the boot loader from KERNEL.BIN on /SAROO/DISK.VHD (the SAROO
+* starts it at power-on and reset, phase 3). The desktop holds three icons:
 *
-*   UP/DOWN  move     A  open a folder     B  back to the parent folder
+*   Hard disk   the files on DISK.VHD (FAT16, FatFs)
+*   Games       a drawer with a cover icon for every CD image on the SD card;
+*               A boots the game; reset during the game comes back here,
+*               with the drawer open on the same game (STATE.CFG)
+*   SAROO       resets into the SAROO's own menu
 *
+*   D-pad  move    A  open / boot    B  close    L/R  category or page
+*
+* Cover icons are made once from the SAROO's covers and cached in ICONS.DAT.
 * Public domain. FatFs R0.15 (C) ChaN, BSD-style licence (ff.c).
 *******************************************************************/
 #include <jo/jo.h>
 #include "saroo_dev.h"
 #include "ff.h"
 
-#define VERSION     "0.1"
-#define MAX_ENTRIES 200
-#define ROWS        16
+#define VERSION     "0.2"
+
+/* screen: 352 x 224, text 44 x 28 */
+#define SCR_W       352
+#define SCR_H       224
+#define CX(x, w)    ((x) + (w) / 2 - SCR_W / 2)     /* top-left -> jo sprite centre */
+#define CY(y, h)    ((y) + (h) / 2 - SCR_H / 2)
+
+#define ICON        32                              /* desktop icons */
+#define TH_W        48                              /* game icons */
+#define TH_H        64
+#define TH_BYTES    (TH_W * TH_H * 2)
+#define FR_W        56                              /* selection frame */
+#define FR_H        72
+#define PAGE        10                              /* 5 x 2 game icons */
+#define MAX_GAMES   400
+#define NAME_LEN    40
+
+#define THUMBS      ((jo_color *)0x22100000u)       /* cart RAM (CS0), past the reset copy */
+#define COVER_BUF   ((unsigned char *)0x00200000u)  /* low work RAM */
+#define COVER_SIZE  (0x400u + 512u * 256u)
+
+#define BG          JO_COLOR_RGB(0, 84, 170)
+
+enum { DESK, DISK, GAMES };
+enum { I_DISK, I_GAMES, I_SAROO, N_ICONS };
 
 typedef struct
 {
-    char            name[40];
+    char            name[NAME_LEN];
     unsigned int    size;
     int             dir;
 } entry;
 
 static FATFS        fs;
-static entry        list[MAX_ENTRIES];
-static int          count, cursor, top, mounted, boots;
-static char         label[24], path[64];
+static int          mounted, boots, mode, desk_sel;
+static char         label[24];
 static unsigned int free_mb, total_mb;
-static FRESULT      mount_res;
+
+/* desktop */
+static jo_color     icon_px[N_ICONS][ICON * ICON];
+static int          icon_id[N_ICONS];
+static const char  *const icon_name[N_ICONS] = { "HARD DISK", "GAMES", "SAROO" };
+
+/* hard disk window */
+static entry        files[200];
+static int          nfiles, fcur, ftop;
+static char         path[64];
+
+/* games drawer */
+static jo_color     frame_px[FR_W * FR_H];
+static jo_color     slot_px[TH_W * TH_H];
+static int          frame_id, slot_id[PAGE], slot_shown[PAGE];
+static char         gname[MAX_GAMES][NAME_LEN];
+static int          level, categories, category, ngames, gcur, gpage = -1;
+static char         status[44];
+
+/* ------------------------------------------------------------------ */
 
 static void copy_str(char *d, const char *s, int max)
 {
@@ -40,27 +87,499 @@ static void copy_str(char *d, const char *s, int max)
     d[i] = 0;
 }
 
+static int same_str(const char *a, const char *b)
+{
+    while (*a && *a == *b)
+        ++a, ++b;
+    return *a == *b;
+}
+
+static const char *cut(const char *s, int n)
+{
+    static char buf[48];
+
+    copy_str(buf, s, n + 1);
+    return buf;
+}
+
+static void set_status(const char *s)
+{
+    copy_str(status, s, sizeof(status));
+}
+
+/* ------------------------------------------------------------------ */
+/* desktop icons, drawn in code */
+
+static void rect(jo_color *px, int w, int x0, int y0, int x1, int y1, jo_color c)
+{
+    int x, y;
+
+    for (y = y0; y < y1; y++)
+        for (x = x0; x < x1; x++)
+            px[y * w + x] = c;
+}
+
+static void make_icons(void)
+{
+    const jo_color clear = 0x0000;                  /* transparent */
+    jo_color *p;
+    int i;
+
+    for (i = 0; i < N_ICONS; i++)
+        rect(icon_px[i], ICON, 0, 0, ICON, ICON, clear);
+
+    p = icon_px[I_DISK];                            /* a grey drive with a slot and a light */
+    rect(p, ICON, 2, 8, 30, 26, JO_COLOR_RGB(190, 190, 190));
+    rect(p, ICON, 2, 24, 30, 26, JO_COLOR_RGB(90, 90, 90));
+    rect(p, ICON, 6, 14, 22, 16, JO_COLOR_RGB(40, 40, 40));
+    rect(p, ICON, 24, 19, 27, 21, JO_COLOR_RGB(255, 60, 60));
+
+    p = icon_px[I_GAMES];                           /* an orange drawer with a handle */
+    rect(p, ICON, 3, 7, 29, 27, JO_COLOR_RGB(230, 150, 40));
+    rect(p, ICON, 3, 7, 29, 9, JO_COLOR_RGB(255, 200, 90));
+    rect(p, ICON, 3, 16, 29, 17, JO_COLOR_RGB(150, 90, 20));
+    rect(p, ICON, 12, 11, 20, 13, JO_COLOR_RGB(80, 40, 10));
+    rect(p, ICON, 12, 20, 20, 22, JO_COLOR_RGB(80, 40, 10));
+
+    p = icon_px[I_SAROO];                           /* a dark cartridge with a white label */
+    rect(p, ICON, 5, 4, 27, 28, JO_COLOR_RGB(50, 50, 60));
+    rect(p, ICON, 9, 8, 23, 18, JO_COLOR_RGB(240, 240, 240));
+    rect(p, ICON, 9, 24, 23, 28, JO_COLOR_RGB(200, 170, 60));
+
+    for (i = 0; i < N_ICONS; i++)
+    {
+        jo_img img = { ICON, ICON, icon_px[i] };
+
+        icon_id[i] = jo_sprite_add(&img);
+    }
+
+    rect(frame_px, FR_W, 0, 0, FR_W, FR_H, clear);  /* selection frame: 2-pixel yellow border */
+    rect(frame_px, FR_W, 0, 0, FR_W, 2, JO_COLOR_RGB(255, 220, 0));
+    rect(frame_px, FR_W, 0, FR_H - 2, FR_W, FR_H, JO_COLOR_RGB(255, 220, 0));
+    rect(frame_px, FR_W, 0, 0, 2, FR_H, JO_COLOR_RGB(255, 220, 0));
+    rect(frame_px, FR_W, FR_W - 2, 0, FR_W, FR_H, JO_COLOR_RGB(255, 220, 0));
+    {
+        jo_img img = { FR_W, FR_H, frame_px };
+
+        frame_id = jo_sprite_add(&img);
+    }
+
+    rect(slot_px, TH_W, 0, 0, TH_W, TH_H, JO_COLOR_RGB(60, 60, 70));
+    for (i = 0; i < PAGE; i++)
+    {
+        jo_img img = { TH_W, TH_H, slot_px };
+
+        slot_id[i] = jo_sprite_add(&img);
+        slot_shown[i] = -1;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* hard disk window */
+
 static void read_dir(void)
 {
     DIR     dir;
     FILINFO fi;
 
-    count = cursor = top = 0;
+    nfiles = fcur = ftop = 0;
     if (f_opendir(&dir, "") != FR_OK)
         return;
-    while (count < MAX_ENTRIES && f_readdir(&dir, &fi) == FR_OK && fi.fname[0])
+    while (nfiles < 200 && f_readdir(&dir, &fi) == FR_OK && fi.fname[0])
     {
-        copy_str(list[count].name, fi.fname, sizeof(list[count].name));
-        list[count].size = fi.fsize;
-        list[count].dir = (fi.fattrib & AM_DIR) != 0;
-        ++count;
+        copy_str(files[nfiles].name, fi.fname, NAME_LEN);
+        files[nfiles].size = fi.fsize;
+        files[nfiles].dir = (fi.fattrib & AM_DIR) != 0;
+        ++nfiles;
     }
     f_closedir(&dir);
     f_getcwd(path, sizeof(path));
+}
+
+/* ------------------------------------------------------------------ */
+/* desktop state across a game: STATE.CFG = "G category game" or "D" */
+
+static void save_state(int games_open)
+{
+    FIL  f;
+    char buf[32];
+    UINT n;
+
+    if (!mounted)
+        return;
+    if (games_open)
+        jo_sprintf(buf, "G %d %d\r\n", category, gcur);
+    else
+        jo_sprintf(buf, "D\r\n");
+    if (f_open(&f, "/STATE.CFG", FA_WRITE | FA_CREATE_ALWAYS) == FR_OK)
+    {
+        f_write(&f, buf, jo_strlen(buf), &n);
+        f_close(&f);
+    }
+}
+
+static int parse_int(const char **s)
+{
+    int v = 0;
+
+    while (**s == ' ')
+        ++*s;
+    while (**s >= '0' && **s <= '9')
+        v = v * 10 + (*(*s)++ - '0');
+    return v;
+}
+
+/* 1: the drawer was open, *cat and *game set */
+static int load_state(int *cat, int *game)
+{
+    FIL  f;
+    char buf[32];
+    UINT n = 0;
+    const char *s = buf;
+
+    if (!mounted || f_open(&f, "/STATE.CFG", FA_READ) != FR_OK)
+        return 0;
+    f_read(&f, buf, sizeof(buf) - 1, &n);
+    f_close(&f);
+    buf[n] = 0;
+    if (buf[0] != 'G')
+        return 0;
+    ++s;
+    *cat = parse_int(&s);
+    *game = parse_int(&s);
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* games drawer: names, cover icons and their cache */
+
+static jo_color *thumb(int i)
+{
+    return THUMBS + i * (TH_W * TH_H);
+}
+
+static void make_thumb(int i)
+{
+    int r = saroo_game_cover(i, COVER_BUF, COVER_SIZE), w, h, x, y;
+    jo_color *t = thumb(i);
+
+    if (r <= 0)
+    {
+        rect(t, TH_W, 0, 0, TH_W, TH_H, JO_COLOR_RGB(60, 60, 70));
+        rect(t, TH_W, 4, 4, TH_W - 4, TH_H - 4, JO_COLOR_RGB(110, 110, 120));
+        return;
+    }
+    w = r >> 16;
+    h = r & 0xFFFF;
+    for (y = 0; y < TH_H; y++)
+        for (x = 0; x < TH_W; x++)
+        {
+            const unsigned char *c = COVER_BUF + 4 * COVER_BUF[0x400 + (y * h / TH_H) * w + x * w / TH_W];
+
+            t[y * TH_W + x] = JO_COLOR_RGB(c[2], c[1], c[0]);
+        }
+}
+
+/* ICONS.DAT: "SOI1", count, then per game its name (40 bytes) + icon */
+static int load_cache(unsigned char *have)
+{
+    FIL f;
+    unsigned int hdr[2], i, k, found = 0;
+    char name[NAME_LEN];
+    UINT n;
+
+    if (f_open(&f, "/ICONS.DAT", FA_READ) != FR_OK)
+        return 0;
+    if (f_read(&f, hdr, 8, &n) == FR_OK && n == 8 && hdr[0] == 0x534F4931u)
+    {
+        for (i = 0; i < hdr[1]; i++)
+        {
+            if (f_read(&f, name, NAME_LEN, &n) != FR_OK || n != NAME_LEN)
+                break;
+            for (k = 0; k < (unsigned int)ngames; k++)
+                if (!have[k] && same_str(name, gname[k]))
+                    break;
+            if (k < (unsigned int)ngames)
+            {
+                f_read(&f, thumb(k), TH_BYTES, &n);
+                have[k] = 1;
+                ++found;
+            }
+            else
+                f_lseek(&f, f_tell(&f) + TH_BYTES);
+        }
+    }
+    f_close(&f);
+    return found;
+}
+
+static void save_cache(void)
+{
+    FIL f;
+    unsigned int hdr[2] = { 0x534F4931u, (unsigned int)ngames };
+    int i;
+    UINT n;
+
+    if (f_open(&f, "/ICONS.DAT", FA_WRITE | FA_CREATE_ALWAYS) != FR_OK)
+        return;
+    f_write(&f, hdr, 8, &n);
+    for (i = 0; i < ngames; i++)
+    {
+        f_write(&f, gname[i], NAME_LEN, &n);
+        f_write(&f, thumb(i), TH_BYTES, &n);
+    }
+    f_close(&f);
+}
+
+static void load_games(void)
+{
+    static unsigned char have[MAX_GAMES];
+    int i, made = 0;
+
+    jo_clear_screen();
+    jo_printf(8, 12, "READING THE GAME LIST...");
+    ngames = saroo_list_games(category);
+    if (ngames < 0)
+        ngames = 0;
+    if (ngames > MAX_GAMES)
+        ngames = MAX_GAMES;
+    for (i = 0; i < ngames; i++)
+    {
+        copy_str(gname[i], saroo_game_name(i), NAME_LEN);
+        have[i] = 0;
+    }
+    if (mounted)
+        load_cache(have);
+    for (i = 0; i < ngames; i++)
+        if (!have[i])
+        {
+            jo_printf(8, 14, "MAKING ICONS %d/%d    ", i + 1, ngames);
+            make_thumb(i);
+            ++made;
+        }
+    if (made && mounted)
+        save_cache();
+    saroo_logf("Saturn OS %s: %d games, %d new icons\n", VERSION, ngames, made);
+    gpage = -1;
     jo_clear_screen();
 }
 
-/* BOOTS.TXT holds the number of boots: read, add one, write back */
+static void show_page(void)
+{
+    int page = gcur / PAGE, i;
+
+    if (page == gpage)
+        return;
+    gpage = page;
+    for (i = 0; i < PAGE; i++)
+    {
+        int g = page * PAGE + i;
+
+        slot_shown[i] = -1;
+        if (g < ngames)
+        {
+            jo_img img = { TH_W, TH_H, thumb(g) };
+
+            jo_sprite_replace(&img, slot_id[i]);
+            slot_shown[i] = g;
+        }
+    }
+    jo_clear_screen();
+}
+
+/* ------------------------------------------------------------------ */
+/* drawing */
+
+static void draw_desktop(void)
+{
+    int i;
+
+    for (i = 0; i < N_ICONS; i++)
+    {
+        int y = 24 + i * 56;
+
+        jo_sprite_draw3D(icon_id[i], CX(16, ICON), CY(y, ICON), 500);
+        if (mode == DESK && i == desk_sel)
+            jo_sprite_draw3D(frame_id, CX(4, FR_W), CY(y - 4, FR_H), 510);
+        jo_printf_with_color(1, (y + 40) / 8, (mode == DESK && i == desk_sel) ? JO_COLOR_INDEX_Yellow : JO_COLOR_INDEX_White,
+                             "%-9s", icon_name[i]);
+    }
+}
+
+static void draw_disk(void)
+{
+    int i;
+
+    jo_printf(12, 2, "HARD DISK: %-11s %4u MB FREE", label, free_mb);
+    jo_printf(12, 3, "%-31s", path);
+    for (i = 0; i < 18; i++)
+    {
+        int e = ftop + i;
+
+        if (e < nfiles)
+            jo_printf_with_color(12, 5 + i, e == fcur ? JO_COLOR_INDEX_Yellow : JO_COLOR_INDEX_White,
+                                 files[e].dir ? "%s %-18s  <DIR>  " : "%s %-18s %8u", e == fcur ? ">" : " ",
+                                 cut(files[e].name, 18), files[e].size);
+        else
+            jo_printf(12, 5 + i, "%-31s", "");
+    }
+    jo_printf(12, 24, "A:OPEN FOLDER  B:BACK/CLOSE");
+}
+
+static void draw_games(void)
+{
+    int i;
+
+    show_page();
+    if (categories > 0)
+        jo_printf(8, 1, "GAMES: %-20s %3d", cut(saroo_category_name(category), 20), ngames);
+    else
+        jo_printf(8, 1, "GAMES                       %3d", ngames);
+    for (i = 0; i < PAGE; i++)
+    {
+        int g = slot_shown[i], col = i % 5, row = i / 5;
+        int x = 64 + col * 56, y = 24 + row * 80;
+
+        if (g < 0)
+        {
+            jo_printf(x / 8, (y + 64) / 8, "      ");
+            continue;
+        }
+        jo_sprite_draw3D(slot_id[i], CX(x, TH_W), CY(y, TH_H), 500);
+        if (g == gcur)
+            jo_sprite_draw3D(frame_id, CX(x - 4, FR_W), CY(y - 4, FR_H), 510);
+        jo_printf_with_color(x / 8, (y + 64) / 8, g == gcur ? JO_COLOR_INDEX_Yellow : JO_COLOR_INDEX_White,
+                             "%-6s", cut(gname[g], 6));
+    }
+    jo_printf(8, 23, "%-36s", ngames ? cut(gname[gcur], 36) : "NO GAMES FOUND");
+    jo_printf(8, 24, "PAGE %d/%d  %-24s", gcur / PAGE + 1, (ngames + PAGE - 1) / PAGE, status);
+    jo_printf(8, 26, categories > 1 ? "A:BOOT  B:CLOSE  L/R:CATEGORY" : "A:BOOT  B:CLOSE  L/R:PAGE    ");
+}
+
+static void draw(void)
+{
+    jo_printf(0, 0, "SATURN OS %s  %-11s BOOT %-5d", VERSION, mounted ? label : "NO DISK", boots);
+    draw_desktop();
+    if (mode == DISK)
+        draw_disk();
+    else if (mode == GAMES)
+        draw_games();
+    else if (status[0])
+        jo_printf(8, 26, "%-36s", status);
+}
+
+/* ------------------------------------------------------------------ */
+/* input */
+
+static void open_games(int cat, int game)
+{
+    if (level < 2)
+    {
+        set_status("GAMES NEED SAROO API LEVEL 2");
+        return;
+    }
+    categories = saroo_category_count();
+    category = (cat >= 0 && cat < (categories > 0 ? categories : 1)) ? cat : 0;
+    load_games();
+    gcur = (game >= 0 && game < ngames) ? game : 0;
+    set_status("");
+    mode = GAMES;
+}
+
+static void close_window(void)
+{
+    if (mode == GAMES)
+        save_state(0);
+    mode = DESK;
+    set_status("");
+    jo_clear_screen();
+}
+
+static void step(void)
+{
+    if (mode == DESK)
+    {
+        if (jo_is_pad1_key_down(JO_KEY_DOWN) && desk_sel + 1 < N_ICONS)
+            ++desk_sel;
+        if (jo_is_pad1_key_down(JO_KEY_UP) && desk_sel > 0)
+            --desk_sel;
+        if (jo_is_pad1_key_down(JO_KEY_A))
+        {
+            if (desk_sel == I_DISK && mounted)
+            {
+                read_dir();
+                mode = DISK;
+                jo_clear_screen();
+            }
+            else if (desk_sel == I_DISK)
+                set_status("NO DISK.VHD");
+            else if (desk_sel == I_GAMES)
+                open_games(0, 0);
+            else if (desk_sel == I_SAROO)
+            {
+                save_state(0);
+                saroo_logf("Saturn OS %s: to the SAROO menu\n", VERSION);
+                saroo_reboot_to_menu();
+                set_status("NEEDS THE AUTO-BOOT FIRMWARE");
+            }
+        }
+        return;
+    }
+    if (mode == DISK)
+    {
+        if (jo_is_pad1_key_down(JO_KEY_DOWN) && fcur + 1 < nfiles && ++fcur >= ftop + 18)
+            ++ftop;
+        if (jo_is_pad1_key_down(JO_KEY_UP) && fcur > 0 && --fcur < ftop)
+            --ftop;
+        if (jo_is_pad1_key_down(JO_KEY_A) && nfiles > 0 && files[fcur].dir && f_chdir(files[fcur].name) == FR_OK)
+        {
+            read_dir();
+            jo_clear_screen();
+        }
+        if (jo_is_pad1_key_down(JO_KEY_B))
+        {
+            if (path[0] && !(path[0] == '/' && path[1] == 0) && f_chdir("..") == FR_OK)
+            {
+                read_dir();
+                jo_clear_screen();
+            }
+            else
+                close_window();
+        }
+        return;
+    }
+    /* GAMES */
+    if (jo_is_pad1_key_down(JO_KEY_RIGHT) && gcur + 1 < ngames)
+        ++gcur;
+    if (jo_is_pad1_key_down(JO_KEY_LEFT) && gcur > 0)
+        --gcur;
+    if (jo_is_pad1_key_down(JO_KEY_DOWN))
+        gcur = (gcur + 5 < ngames) ? gcur + 5 : (ngames ? ngames - 1 : 0);
+    if (jo_is_pad1_key_down(JO_KEY_UP))
+        gcur = (gcur >= 5) ? gcur - 5 : 0;
+    if (categories > 1 && (jo_is_pad1_key_down(JO_KEY_R) || jo_is_pad1_key_down(JO_KEY_L)))
+    {
+        open_games((category + (jo_is_pad1_key_down(JO_KEY_R) ? 1 : categories - 1)) % categories, 0);
+        return;
+    }
+    if (categories <= 1 && jo_is_pad1_key_down(JO_KEY_R))
+        gcur = (gcur + PAGE < ngames) ? gcur + PAGE : (ngames ? ngames - 1 : 0);
+    if (categories <= 1 && jo_is_pad1_key_down(JO_KEY_L))
+        gcur = (gcur >= PAGE) ? gcur - PAGE : 0;
+    if (jo_is_pad1_key_down(JO_KEY_A) && ngames > 0)
+    {
+        save_state(1);
+        saroo_logf("Saturn OS %s: booting %s\n", VERSION, gname[gcur]);
+        jo_printf(8, 24, "BOOTING...                          ");
+        saroo_boot_game(category, gcur);
+        set_status("BOOT FAILED");
+    }
+    if (jo_is_pad1_key_down(JO_KEY_B))
+        close_window();
+}
+
+/* ------------------------------------------------------------------ */
+
 static void count_boot(void)
 {
     FIL  f;
@@ -85,74 +604,16 @@ static void count_boot(void)
     }
 }
 
-static void draw(void)
-{
-    int i;
-
-    jo_printf(1, 1, "SATURN OS %s   BOOT %d        ", VERSION, boots);
-    if (!mounted)
-    {
-        jo_printf(1, 3, "DISK.VHD NOT MOUNTED (FATFS ERROR %d)", (int)mount_res);
-        jo_printf(1, 4, "MAKE IT WITH TOOLS/SATURN_OS/MKDISK.PY");
-        return;
-    }
-    jo_printf(1, 2, "%-11s %4u OF %4u MB FREE    ", label, free_mb, total_mb);
-    jo_printf(1, 3, "%-38s", path);
-    for (i = 0; i < ROWS; i++)
-    {
-        int e = top + i;
-
-        if (e < count)
-        {
-            if (list[e].dir)
-                jo_printf_with_color(1, 5 + i, e == cursor ? JO_COLOR_INDEX_Yellow : JO_COLOR_INDEX_White,
-                                     "%s %-24s  <DIR>   ", e == cursor ? ">" : " ", list[e].name);
-            else
-                jo_printf_with_color(1, 5 + i, e == cursor ? JO_COLOR_INDEX_Yellow : JO_COLOR_INDEX_White,
-                                     "%s %-24s %9u", e == cursor ? ">" : " ", list[e].name, list[e].size);
-        }
-        else
-            jo_printf(1, 5 + i, "                                       ");
-    }
-    jo_printf(1, 22, "%d ITEMS                    ", count);
-    jo_printf(1, 24, "A:OPEN FOLDER  B:PARENT FOLDER");
-}
-
-static void step(void)
-{
-    if (!mounted)
-        return;
-    if (jo_is_pad1_key_down(JO_KEY_DOWN) && cursor + 1 < count)
-    {
-        if (++cursor >= top + ROWS)
-            ++top;
-    }
-    if (jo_is_pad1_key_down(JO_KEY_UP) && cursor > 0)
-    {
-        if (--cursor < top)
-            --top;
-    }
-    if (jo_is_pad1_key_down(JO_KEY_A) && count > 0 && list[cursor].dir)
-    {
-        if (f_chdir(list[cursor].name) == FR_OK)
-            read_dir();
-    }
-    if (jo_is_pad1_key_down(JO_KEY_B))
-    {
-        if (f_chdir("..") == FR_OK)
-            read_dir();
-    }
-}
-
 void jo_main(void)
 {
     DWORD   nclst;
     FATFS   *pfs;
+    int     cat, game;
 
-    jo_core_init(JO_COLOR_Black);
-    saroo_logf("Saturn OS %s: kernel started (API level %d)\n", VERSION, saroo_api_level());
-    mount_res = f_mount(&fs, "", 1);
-    mounted = (mount_res == FR_OK);
+    jo_core_init(BG);
+    make_icons();
+    level = saroo_api_level();
+    mounted = (f_mount(&fs, "", 1) == FR_OK);
     if (mounted)
     {
         label[0] = 0;
@@ -163,12 +624,13 @@ void jo_main(void)
             total_mb = (unsigned int)((pfs->n_fatent - 2) * pfs->csize / 2048u);
         }
         count_boot();
-        read_dir();
-        saroo_logf("Saturn OS %s: disk %s mounted, %u of %u MB free, boot %d, %d items in /\n",
-                   VERSION, label, free_mb, total_mb, boots, count);
     }
-    else
-        saroo_logf("Saturn OS %s: mounting DISK.VHD failed (FatFs %d)\n", VERSION, (int)mount_res);
+    saroo_logf("Saturn OS %s: started (API level %d), disk %s, boot %d\n", VERSION, level, mounted ? label : "missing", boots);
+    if (load_state(&cat, &game))
+    {
+        desk_sel = I_GAMES;
+        open_games(cat, game);
+    }
     jo_core_add_callback(step);
     jo_core_add_callback(draw);
     jo_core_run();

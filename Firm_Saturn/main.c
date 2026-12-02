@@ -1094,7 +1094,11 @@ int _main(void)
 	SS_CMD = SSCMD_STARTUP;
 	blk_recv(5000, NULL);
 
-	if(boot_req){
+	if(boot_req && boot_cat<0){
+		/* [OS] category -1: a program asked for the SAROO menu (no game,
+		   no auto-boot this time) */
+		printk("boot request: SAROO menu\n");
+	}else if(boot_req){
 		/* the same steps as picking the game in the menu: its category's
 		   list, LOADDISC (save, patches), then the BIOS boot */
 		printk("boot request: category %d game %d\n", boot_cat, boot_idx);

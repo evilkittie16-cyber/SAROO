@@ -463,7 +463,8 @@ int res_take_boot_request(int *category, int *index)
 
 /* Boots game index of category: leaves a boot request and resets the console
    (SMPC SYSRES). The SAROO then starts as after the reset button, takes the
-   request and boots the game exactly as its menu does. Never returns. */
+   request and boots the game exactly as its menu does. Never returns.
+   category -1: the SAROO menu instead (auto-boot skipped once). */
 void res_boot_disc(int category, int index)
 {
 	u32 sr;
