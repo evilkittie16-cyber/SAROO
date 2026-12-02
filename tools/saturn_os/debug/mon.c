@@ -56,7 +56,8 @@ typedef struct
     char game[32];
     u32  lines, clock;
     u32  vreadable;                                 /* the VDP2 registers read back (1), or not (0) */
-    u16  vregs[0x90];                               /* the VDP2 registers as read at the stop */
+    u16  vregs[0x90];                               /* the VDP2 registers as read at the stop (or from the game's copy) */
+    u32  vcopy;                                     /* where the game's copy was found (0: none) */
 } snap_t;
 
 #define SNAP        ((volatile snap_t *)0x223BF000u)
@@ -279,15 +280,6 @@ static void measure(void)                           /* the game's clock (BIOS) a
     lines = R16(0x25F8000Au) & 0x3FFu;
 }
 
-static u16 tvmd_guess(void)
-{
-    u16 t = (u16)(0x8000u | (clock ? 1u : 0u));
-
-    if (lines >= 236 && lines < 252)
-        t |= 0x10;                                  /* 240 lines */
-    return t;
-}
-
 static void screen_regs(void)
 {
     static const u16 pal[4] = { 0x7FFF, 0x03FF, 0x03E0, 0x001F };   /* white, yellow, green, red (BGR555) */
@@ -344,6 +336,55 @@ static void screen_regs(void)
 static u16  vregs[N_VREGS], vrb[3];
 static int  vreadable = -1;                         /* -1: not tested yet */
 
+/* On hardware only TVMD and RAMCTL (and the status registers) read back. Most
+   games keep a copy of all the registers in work RAM and copy it to the VDP2
+   in VBLANK (SGL does): found by those two values and a sane layout, it
+   gives the rest. 0: none found. */
+static u32  vcopy;
+
+static int copy_score(u32 a, u16 tv, u16 rc)
+{
+    u16 bgon;
+    int i, s = 0;
+
+    if (R16(a) != tv || R16(a + 0x0E) != rc)
+        return -1;
+    bgon = R16(a + 0x20);
+    if (bgon == 0 || (bgon & ~0x1F3Fu))
+        return -1;
+    for (i = 0x10; i < 0x20; i += 2)                /* the VRAM cycle patterns: set by every game */
+        if (R16(a + (u32)i) != 0)
+            s++;
+    if (s < 4)
+        return -1;
+    if (R16(a + 0xF8) || R16(a + 0xFA) || R16(a + 0xFC))   /* layer priorities */
+        s += 4;
+    if (R16(a + 0xF0) || R16(a + 0xF2))                    /* sprite priorities */
+        s += 2;
+    return s;
+}
+
+static void find_copy(void)
+{
+    static const u32 area[2][2] = { { 0x06000000u, 0x06100000u }, { 0x00200000u, 0x00300000u } };
+    u16 tv = vregs[0], rc = vregs[7];
+    int best = -1, k, s;
+    u32 a;
+
+    vcopy = 0;
+    for (k = 0; k < 2; k++)
+        for (a = area[k][0]; a < area[k][1] - 0x120; a += 2)
+            if (R16(a) == tv && (s = copy_score(a, tv, rc)) > best)
+            {
+                best = s;
+                vcopy = a;
+            }
+    if (vcopy)                                      /* the registers that can't be read: from the copy */
+        for (k = 1; k < N_VREGS; k++)
+            if (k != 7 && (k < 2 || k > 5))
+                vregs[k] = R16(vcopy + (u32)k * 2);
+}
+
 static void screen_on(void)
 {
     u32 i;
@@ -352,6 +393,8 @@ static void screen_on(void)
     {
         for (i = 0; i < N_VREGS; i++)
             vregs[i] = VREG(i * 2);
+        if (vreadable <= 0)
+            find_copy();
         for (i = 0; i < SAVE_LEN / 2; i++)
             save_vram[i] = R16(VRAM + SAVE_OFF + i * 2);
         for (i = 0; i < CRAM_LEN / 2; i++)
@@ -385,15 +428,18 @@ static void screen_off(void)
         R16(VRAM + SAVE_OFF + i * 2) = save_vram[i];
     for (i = 0; i < CRAM_LEN / 2; i++)
         R16(0x25F00000u + CRAM_OFF + i * 2) = save_cram[i];
-    if (vreadable > 0)                              /* the game's own settings back, the screen mode last */
+    if (vreadable > 0 || vcopy)                     /* the game's own settings back, the screen mode last */
     {
         for (i = 1; i < N_VREGS; i++)
             if (i < 2 || i > 5)
                 VREG(i * 2) = vregs[i];
         VREG(0x00) = vregs[0];
     }
-    else if (forced)
-        VREG(0x00) = tvmd_guess();
+    else                                            /* only what reads back */
+    {
+        VREG(0x0E) = vregs[7];
+        VREG(0x00) = vregs[0];                      /* (TVMD reads back: also after Z) */
+    }
     R16(0x25B00400u) = save_mvol;
     screen_up = 0;
     forced = 0;
@@ -804,13 +850,15 @@ static void draw(const frame_t *f)
 
     if (view == 2)
     {
-        p = s_cpy(b, "VDP2 READ BACK: ");
-        p = s_cpy(p, vreadable > 0 ? "YES" : "NO ");
-        for (i = 0; i < 3; i++)
+        if (vreadable > 0)
+            p = s_cpy(b, "VDP2 REGISTERS: READ BACK");
+        else if (vcopy)
         {
-            *p++ = ' ';
-            p = s_hex(p, vrb[i], 4);
+            p = s_cpy(b, "VDP2 REGISTERS: GAME COPY AT ");
+            p = s_hex(p, vcopy, 8);
         }
+        else
+            p = s_cpy(b, "VDP2: NO COPY FOUND, 2 REGISTERS ONLY");
     }
     else
     {
@@ -1134,6 +1182,7 @@ static void snapshot(const frame_t *f)
     s->vreadable = vreadable > 0;
     for (i = 0; i < 0x90; i++)
         s->vregs[i] = vregs[i];
+    s->vcopy = vcopy;
     s->magic = SNAP_MAGIC;
 }
 

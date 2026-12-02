@@ -92,6 +92,11 @@ int dbg_last_stop(char *buf, int size)
     p += jo_sprintf(p, "\r\nSCREEN   CLOCK %u, LINE AT VBLANK %u\r\n", s[2 + 24 + 14], s[2 + 24 + 13]);
     /* then: VDP2 registers read back (1/0), and the 0x90 VDP2 registers as read at the stop */
     p += jo_sprintf(p, "\r\nVDP2 REGISTERS AS READ (READ BACK %s)\r\n", s[2 + 24 + 15] ? "YES: RESTORED ON RUN" : "NO");
+    /* after the 0x90 registers (72 words): where the game's own copy of them was found */
+    if (s[2 + 24 + 16 + 72])
+        p += jo_sprintf(p, "GAME'S COPY OF THEM AT %08X: USED FOR THE ONES THAT DON'T READ BACK, RESTORED ON RUN\r\n", s[2 + 24 + 16 + 72]);
+    else if (!s[2 + 24 + 15])
+        p += jo_sprintf(p, "NO COPY OF THEM FOUND IN WORK RAM: ONLY TVMD AND RAMCTL RESTORED ON RUN\r\n");
     {
         const volatile unsigned short *v = (const volatile unsigned short *)(SNAP_BASE + (2 + 24 + 16) * 4);
         int r, k;
