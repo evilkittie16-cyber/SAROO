@@ -937,6 +937,7 @@ static int cover_lookup(int index)
 // free space is read once, then that many words are written back to back with
 // no FPGA read in between (a FIFO_STAT read before every write lost words on
 // hardware). Gives up after ~0.5 s without room (the Saturn stopped reading).
+#define FIFO_FILL_MAX 1024	// words
 int cover_fifo_push(u8 *p, int n)
 {
 	int i = 0, k, words, room, wait;
@@ -945,7 +946,12 @@ int cover_fifo_push(u8 *p, int n)
 		wait = 0;
 		while(1){
 			int st = FIFO_STAT;
-			room = (st&0x0800)? 0 : 2048-(st&0x07ff);
+			// [SDRAM_OWN] never more than half full: filled to the top (the
+			// Saturn copying a 64KB save into the cart, slower than work RAM)
+			// the FIFO lost words on hardware. The CD code keeps it below that.
+			room = (st&0x0800)? 0 : FIFO_FILL_MAX-(st&0x07ff);
+			if(room<0)
+				room = 0;
 			if(room>=64 || room>=(n-i)/2)
 				break;
 			if(++wait > 2000000)
