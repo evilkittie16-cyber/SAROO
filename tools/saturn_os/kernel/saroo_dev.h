@@ -1,0 +1,413 @@
+/*
+ * saroo_dev.h 4 - SD card files, an emulated hard disk, the game list and
+ * game boot, a log file, crash dumps, a microsecond timer and the cart RAM
+ * size for Saturn homebrew running on a SAROO (saturn-owned-sdram phase 5
+ * firmware or newer; the disk needs no newer firmware than the file calls,
+ * the games need API level 2).
+ *
+ * One header, no library: it calls the SAROO's resident code through the
+ * function table at 0x02000F04 (the SAROO fills it when a game or a BIN
+ * starts) and reads the FPGA's registers at 0x25807000 / 0x25897000.
+ * Every call checks for a SAROO first: on a Saturn without one, or in an
+ * emulator, they do nothing and return < 0 (or 0), so the same build runs
+ * everywhere.
+ *
+ *   saroo_logf("level %d loaded in %u us\n", lvl, saroo_time_us() - t0);
+ *   int n = saroo_read_file("/SAROO/DATA/MAP01.BIN", 0, 0, (void *)0x22400000);
+ *   saroo_write_file("/SAROO/DATA/SAVE.BIN", buf, 2048);
+ *   saroo_disk_read(&hd, lba, 8, buf);       (see Emulated hard disk below)
+ *
+ * Crash dumps (API level 1): if the program crashes with an illegal
+ * instruction or an address error, colour 0 turns red and the registers,
+ * the stack and the code at PC are appended to /SAROO/saroo.log. Your own
+ * exception handlers, if you install any, replace the SAROO's.
+ *
+ * Rules
+ *  - Call from normal code, not from an interrupt handler, with no CD read of
+ *    your own in progress: file transfers share the CD data FIFO with CD
+ *    reads. If a CD transfer is open the SAROO refuses (the call returns < 0)
+ *    rather than mix the two.
+ *  - Paths are FAT paths on the SD card, e.g. "/SAROO/DATA/X.BIN" (max ~110
+ *    characters). The SAROO creates files but not directories.
+ *  - Measured on one board: about 2.5 MB/s reading, 0.8 MB/s writing.
+ *  - Don't overwrite 0x22000000-0x22000FFF (CS0): the table and the cart
+ *    header copy live there (phase 4 layout). CS1 0x24000000-0x24FEFFFF is
+ *    the SAROO's own: never write it.
+ *  - API level 1 firmware leaves the SH-2's free-running timer (FRT) to you;
+ *    level 0 firmware reprogrammed it during every file call.
+ *
+ * Based on tpunix/SAROO (GPL-3.0). This header: public domain.
+ */
+#ifndef SAROO_DEV_H
+#define SAROO_DEV_H
+
+#include <stdarg.h>
+
+#define SAROO_REG16(a)      (*(volatile unsigned short *)(a))
+#define SAROO_ID            SAROO_REG16(0x25807000u)    /* "SR" = 0x5253 on a SAROO */
+#define SAROO_MON           SAROO_REG16(0x25807020u)    /* timing monitor: write sel, read 32 bits */
+#define SAROO_MON_LO        SAROO_REG16(0x25807022u)
+#define SAROO_MAP           SAROO_REG16(0x25807024u)    /* memory map: 2 = phase 4 layout */
+#define SAROO_TIMER_HI      SAROO_REG16(0x2580700Cu)    /* free-running 1 us counter (0x258070xx: */
+#define SAROO_TIMER_LO      SAROO_REG16(0x2580700Eu)    /* via 0x258970xx +E reads +C) */
+#define SAROO_CMD           SAROO_REG16(0x25897010u)
+#define SAROO_ARG           SAROO_REG16(0x25897014u)
+
+#define SAROO_TABLE         ((volatile unsigned int *)0x02000F00u)
+#define SAROO_TABLE_MAGIC   0x53523035u                 /* 'SR05' at 0x02000F40 */
+
+typedef int (*saroo_read_fn)(char *name, int offset, int size, void *buf);
+typedef int (*saroo_write_fn)(char *name, int offset, int size, void *buf);
+typedef int (*saroo_log_fn)(const char *text);
+typedef int (*saroo_logf_fn)(const char *fmt, ...);
+typedef int (*saroo_printk_fn)(const char *fmt, ...);
+
+/* 1: running on a SAROO whose firmware filled the function table */
+static inline int saroo_present(void)
+{
+    return SAROO_ID == 0x5253u && SAROO_TABLE[0x40 / 4] == SAROO_TABLE_MAGIC;
+}
+
+/* What the firmware offers: -1 no SAROO table, 0 phase 5 (files, log),
+   1 + saroo_logf, crash dumps, FRT left alone, 2 + games (list, cover,
+   boot) and CD drive select. */
+static inline int saroo_api_level(void)
+{
+    if (!saroo_present())
+        return -1;
+    return (int)SAROO_TABLE[0x18 / 4];
+}
+
+/* Read size bytes from offset of a file to buf (size 0: to the end of the
+   file). Returns the bytes read, or < 0 (no file, busy or no SAROO). */
+static inline int saroo_read_file(const char *name, int offset, int size, void *buf)
+{
+    if (!saroo_present())
+        return -1;
+    return ((saroo_read_fn)SAROO_TABLE[0x08 / 4])((char *)name, offset, size, buf);
+}
+
+/* Create (or truncate) a file and write size bytes. Returns the bytes
+   written, or < 0. */
+static inline int saroo_write_file(const char *name, const void *buf, int size)
+{
+    if (!saroo_present())
+        return -1;
+    return ((saroo_write_fn)SAROO_TABLE[0x0C / 4])((char *)name, -1, size, (void *)buf);
+}
+
+/* Write size bytes at offset of an existing file (created if missing). */
+static inline int saroo_write_at(const char *name, int offset, const void *buf, int size)
+{
+    if (!saroo_present())
+        return -1;
+    return ((saroo_write_fn)SAROO_TABLE[0x0C / 4])((char *)name, offset, size, (void *)buf);
+}
+
+/* Append size bytes to the end of a file (created if missing). */
+static inline int saroo_append_file(const char *name, const void *buf, int size)
+{
+    if (!saroo_present())
+        return -1;
+    return ((saroo_write_fn)SAROO_TABLE[0x0C / 4])((char *)name, -2, size, (void *)buf);
+}
+
+/* Append a text to /SAROO/saroo.log (a debug console without a serial
+   adapter). Returns the bytes written, or < 0. */
+static inline int saroo_log(const char *text)
+{
+    if (!saroo_present())
+        return -1;
+    return ((saroo_log_fn)SAROO_TABLE[0x10 / 4])(text);
+}
+
+/* printf-style saroo_log (API level 1; up to 255 characters per call):
+   %d %u %x %s %c, widths like %08x. Returns the bytes written, or < 0. */
+#define saroo_logf(...)     (saroo_api_level() >= 1 ? \
+                             ((saroo_logf_fn)SAROO_TABLE[0x14 / 4])(__VA_ARGS__) : -1)
+
+/* printf-style output to the SAROO's serial port (only seen with a serial
+   adapter on the STM32's debug UART). */
+#define saroo_printk(...)   (saroo_present() ? ((saroo_printk_fn)SAROO_TABLE[0x3C / 4])(__VA_ARGS__) : -1)
+
+/* Free-running microsecond counter in the FPGA (wraps after about 71
+   minutes; use differences: t1 - t0). Derived from the board's oscillator,
+   accurate to the oscillator's tolerance (50 MHz, a few ppm). 0 without a
+   SAROO. */
+static inline unsigned int saroo_time_us(void)
+{
+    unsigned int h1, h2, l;
+
+    if (SAROO_ID != 0x5253u)
+        return 0;
+    do {                                    /* two bus reads: retry on a carry */
+        h1 = SAROO_TIMER_HI;
+        l = SAROO_TIMER_LO;
+        h2 = SAROO_TIMER_HI;
+    } while (h1 != h2);
+    return (h1 << 16) | l;
+}
+
+/* FPGA timing monitor counter sel (0 reads, 1 longest read in clocks, 2
+   closest margin, 5 late reads, 30 Saturn resets ...), see abusmon.v.
+   clear = 1 also clears the counters. */
+static inline unsigned int saroo_monitor(int sel, int clear)
+{
+    if (SAROO_ID != 0x5253u)
+        return 0;
+    SAROO_MON = (unsigned short)((clear ? 0x8000u : 0u) | (sel & 31));
+    return ((unsigned int)SAROO_MON << 16) | SAROO_MON_LO;
+}
+
+/* Sends ROMCTL to the SAROO's STM32 (cart address line AA24 on/off).
+   Returns its answer, or -1 if it didn't answer. */
+static inline int saroo_romctl(int on)
+{
+    unsigned int n;
+
+    SAROO_ARG = (unsigned short)(on ? 1 : 0);
+    SAROO_CMD = 0x0041u;
+    for (n = 0; n < 400000u; n++)
+        if (SAROO_CMD == 0)
+            return SAROO_ARG & 0xFFu;
+    SAROO_CMD = 0;
+    return -1;
+}
+
+/* Cart RAM in CS0 for the program, in MB: switches the upper 16 MB
+   (0x23000000-0x23FFFFFF) on if the board routes cart address line AA24 and
+   returns 32; otherwise leaves it off and returns 16 (0 without a SAROO).
+   Briefly changes and restores one word at 0x22800000 and at 0x23800000.
+   On boards where that FPGA pin is the CD audio clock instead, AA24 is
+   switched off again, so CD audio is not affected. */
+static inline int saroo_cart_ram_mb(void)
+{
+    volatile unsigned int *lo = (volatile unsigned int *)0x22800000u;
+    volatile unsigned int *hi = (volatile unsigned int *)0x23800000u;
+    unsigned int save_lo, save_hi;
+    int separate;
+
+    if (SAROO_ID != 0x5253u)
+        return 0;
+    if (saroo_romctl(1) < 0)
+        return 16;                          /* STM32 firmware without ROMCTL */
+    save_lo = *lo;
+    save_hi = *hi;
+    *lo = 0x5A5A1234u;
+    *hi = 0xA5A5ED7Bu;
+    separate = (*lo == 0x5A5A1234u && *hi == 0xA5A5ED7Bu);
+    *hi = save_hi;
+    *lo = save_lo;
+    if (!separate)
+    {
+        saroo_romctl(0);
+        return 16;
+    }
+    return 32;
+}
+
+/* ---------------------------------------------------------------------------
+ * Games (API level 2): list the CD images on the SD card, show their covers,
+ * boot one. The list and the category names are read from the SAROO's own
+ * memory (CS1), which programs may read but never write.
+ *
+ *   int n = saroo_list_games(0);              category 0
+ *   for (i = 0; i < n; i++) show(saroo_game_name(i));
+ *   saroo_boot_game(0, chosen);               never returns
+ *
+ * saroo_boot_game resets the console: the SAROO starts as after the reset
+ * button and boots the game exactly as its menu would (save, patches, CD
+ * timing). Save anything you need to keep (to a file or the disk) first.
+ * ------------------------------------------------------------------------- */
+#define SAROO_IMGINFO       ((const volatile unsigned char *)0x24080000u)
+#define SAROO_SYSINFO       ((const volatile unsigned char *)0x240A3000u)
+
+typedef int  (*saroo_list_fn)(int category);
+typedef void (*saroo_boot_fn)(int category, int index);
+typedef int  (*saroo_cover_fn)(int index, void *buf, int size);
+typedef int  (*saroo_cdsel_fn)(int real);
+
+static inline unsigned int saroo_le32_(const volatile unsigned char *p)
+{
+    return p[0] | (p[1] << 8) | (p[2] << 16) | ((unsigned int)p[3] << 24);
+}
+
+/* Number of game categories (set up in saroocfg.txt); 0 = none: all games
+   are in category 0. */
+static inline int saroo_category_count(void)
+{
+    if (saroo_api_level() < 2)
+        return -1;
+    return SAROO_SYSINFO[0x0C];
+}
+
+/* Name of category i (up to 31 characters). */
+static inline const char *saroo_category_name(int i)
+{
+    return (const char *)(SAROO_SYSINFO + 0x0E80 + i * 32);
+}
+
+/* Lists the games of a category. Returns how many, or < 0. The names stay
+   valid until the next list call. */
+static inline int saroo_list_games(int category)
+{
+    if (saroo_api_level() < 2)
+        return -1;
+    return ((saroo_list_fn)SAROO_TABLE[0x1C / 4])(category);
+}
+
+/* Name of game i of the last list (its folder or image name). */
+static inline const char *saroo_game_name(int i)
+{
+    return (const char *)(SAROO_IMGINFO + saroo_le32_(SAROO_IMGINFO + 4 + 4 * i));
+}
+
+/* Cover of game i of the last list into buf (4-byte aligned, size bytes):
+   1 KB palette (256 entries of B,G,R,0) then width*height 8-bit pixels, up
+   to 512 x 256 (129 KB). Returns width << 16 | height, 0 for no cover, < 0
+   on an error or a buffer too small. */
+static inline int saroo_game_cover(int i, void *buf, int size)
+{
+    if (saroo_api_level() < 2)
+        return -1;
+    return ((saroo_cover_fn)SAROO_TABLE[0x28 / 4])(i, buf, size);
+}
+
+/* Boots game i of category (numbered as saroo_list_games(category) lists
+   them). Resets the console; returns only without a level-2 SAROO. */
+static inline int saroo_boot_game(int category, int i)
+{
+    if (saroo_api_level() < 2)
+        return -1;
+    ((saroo_boot_fn)SAROO_TABLE[0x20 / 4])(category, i);
+    return -2;
+}
+
+/* 1: switch to the console's own CD drive (the SAROO steps aside: no file
+   or disk calls and no game list until switched back), 0: back to the
+   SAROO's drive. */
+static inline int saroo_cd_select(int real)
+{
+    if (saroo_api_level() < 2)
+        return -1;
+    return ((saroo_cdsel_fn)SAROO_TABLE[0x2C / 4])(real);
+}
+
+/* ---------------------------------------------------------------------------
+ * Emulated hard disk (header 3): an image file on the SD card used as a disk
+ * of 512-byte sectors, for an OS or anything that wants a block device.
+ *
+ *   saroo_disk hd;
+ *   if (saroo_disk_open(&hd, "/SAROO/DISK.IMG") > 0)
+ *       saroo_disk_read(&hd, 0, 1, sector_buf);      sector 0
+ *
+ * Make the image on a PC: any size up to 2 GB (2147483648 bytes, 4194304
+ * sectors), a multiple of 512 bytes. In PowerShell, for the full 2 GB:
+ *     fsutil file createnew O:\SAROO\DISK.IMG 2147483648
+ * (images of exactly 2 GB need the STM32 firmware from phase 5.2 or newer;
+ * 2 GB - 512 bytes works with phase 5). Smaller images open and seek faster.
+ * saroo_disk_create() makes one from the Saturn (slow: about 1.3 s per MB). The image can hold any
+ * filesystem; formatted as FAT on the PC it can be opened there too.
+ *
+ * Every write reaches the SD card before the call returns (the SAROO closes
+ * the file after each call): no flush needed, and a power cut loses at most
+ * the call in progress. Each call costs a request to the SAROO, so move
+ * sectors in runs (e.g. 8-64 at a time) rather than one by one.
+ * Buffers: 4-byte aligned, in work RAM or CS0 (not CS1). The rules at the top
+ * apply (normal code, no CD read of your own in progress).
+ * ------------------------------------------------------------------------- */
+#define SAROO_SECTOR        512u
+#define SAROO_DISK_MAX      (1u << 22)                  /* sectors: 2 GB */
+
+typedef struct
+{
+    const char     *path;       /* the image file (kept as a pointer) */
+    unsigned int    sectors;    /* its size in sectors */
+} saroo_disk;
+
+/* 1 if sector n of the image exists (reads its last 4 bytes) */
+static inline int saroo_disk_has_(const char *path, unsigned int n)
+{
+    unsigned int w;
+
+    return saroo_read_file(path, (int)(n * SAROO_SECTOR + SAROO_SECTOR - 4u), 4, &w) == 4;
+}
+
+/* Opens an image: finds its size (about 25 small reads, once). Returns the
+   number of sectors, or < 0 (no SAROO, no file, smaller than one sector). */
+static inline int saroo_disk_open(saroo_disk *d, const char *path)
+{
+    unsigned int lo, hi;
+
+    d->path = path;
+    d->sectors = 0;
+    if (!saroo_present())
+        return -1;
+    if (!saroo_disk_has_(path, 0))
+        return -2;
+    lo = 1;                                 /* sectors 0 .. lo-1 exist */
+    while (lo < SAROO_DISK_MAX && saroo_disk_has_(path, lo * 2u - 1u))
+        lo *= 2u;
+    hi = (lo < SAROO_DISK_MAX) ? lo * 2u - 1u : SAROO_DISK_MAX;   /* sector hi-1.. may not */
+    while (hi - lo > 0u)                    /* largest count with all sectors present */
+    {
+        unsigned int mid = lo + (hi - lo + 1u) / 2u;
+
+        if (saroo_disk_has_(path, mid - 1u))
+            lo = mid;
+        else
+            hi = mid - 1u;
+    }
+    d->sectors = lo;
+    return (int)lo;
+}
+
+/* Reads count sectors from sector lba. Returns count, or < 0 (outside the
+   image, busy, SD error). */
+static inline int saroo_disk_read(const saroo_disk *d, unsigned int lba, unsigned int count, void *buf)
+{
+    int n;
+
+    if (count == 0u || count >= SAROO_DISK_MAX || lba >= d->sectors || count > d->sectors - lba)
+        return -1;
+    n = saroo_read_file(d->path, (int)(lba * SAROO_SECTOR), (int)(count * SAROO_SECTOR), buf);
+    return (n == (int)(count * SAROO_SECTOR)) ? (int)count : (n < 0 ? n : -3);
+}
+
+/* Writes count sectors at sector lba. Returns count, or < 0. Never grows the
+   image. */
+static inline int saroo_disk_write(const saroo_disk *d, unsigned int lba, unsigned int count, const void *buf)
+{
+    int n;
+
+    if (count == 0u || count >= SAROO_DISK_MAX || lba >= d->sectors || count > d->sectors - lba)
+        return -1;
+    n = saroo_write_at(d->path, (int)(lba * SAROO_SECTOR), buf, (int)(count * SAROO_SECTOR));
+    return (n == (int)(count * SAROO_SECTOR)) ? (int)count : (n < 0 ? n : -3);
+}
+
+/* Creates (or replaces) an image of sectors sectors from the Saturn, filled
+   from buf (buf_bytes, a multiple of 512: zero it for an empty disk), then
+   opens it. Takes about 1.3 s per MB. Returns the sectors, or < 0. */
+static inline int saroo_disk_create(saroo_disk *d, const char *path, unsigned int sectors,
+                                    const void *buf, unsigned int buf_bytes)
+{
+    unsigned int done = 0, per = buf_bytes / SAROO_SECTOR;
+    int n;
+
+    if (!saroo_present() || per == 0u || sectors == 0u || sectors > SAROO_DISK_MAX)
+        return -1;
+    while (done < sectors)
+    {
+        unsigned int k = (sectors - done < per) ? sectors - done : per;
+
+        n = (done == 0u) ? saroo_write_file(path, buf, (int)(k * SAROO_SECTOR))
+                         : saroo_append_file(path, buf, (int)(k * SAROO_SECTOR));
+        if (n != (int)(k * SAROO_SECTOR))
+            return n < 0 ? n : -3;
+        done += k;
+    }
+    return saroo_disk_open(d, path);
+}
+
+#endif
