@@ -1110,6 +1110,16 @@ void saturn_config(void)
 	ss_hw_init();
 	ss_sw_init();
 
+	// [SDRAM_LOCK] Done with the cart's SDRAM (bootrom, memory-card header,
+	// settings): from here the FPGA lets the STM32 at it only while a Saturn
+	// command is pending. Self-test: this read must be dropped; it shows as
+	// 2 blocked accesses in the FPGA monitor (sel 29, RAMCART-Stress 1.9).
+	ST_CTRL |= 0x8000;
+	{
+		u32 probe = *(volatile u32*)SDRAM_SYSINFO;
+		printk("SDRAM lock: %s (probe %08x)\n", (ST_CTRL&0x8000)? "on" : "no lock in this FPGA", probe);
+	}
+
 	sem_wait_irq   = osSemaphoreNew(1, 0, NULL);
 	sem_wait_disc  = osSemaphoreNew(1, 0, NULL);
 	sem_wait_pause = osSemaphoreNew(1, 0, NULL);

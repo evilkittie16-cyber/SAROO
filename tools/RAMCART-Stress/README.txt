@@ -141,3 +141,8 @@ phase 3 step 1 FPGA, an older monitor FPGA shows 0). The counters are cleared wh
 
 1.8 (2026-12-01): Y cycles tests -> histogram -> refresh page: Saturn A-Bus refresh cycles (count, average gap,
 shortest/longest gap and length in 10 ns FPGA clocks) and SDRAM refreshes by slot (needs the phase 3 step 1c FPGA).
+
+1.9 (2026-12-02): the histogram page also shows BLOCKED: STM32 SDRAM accesses the FPGA's SDRAM lock dropped since
+power-up (not cleared by START). With the lock FPGA and its mcuapp.bin this is 2: the STM32's own self-test read right
+after it sets the lock. More than 2 (yellow) means something in the STM32 firmware still tried to use the cart's
+SDRAM outside a Saturn command. An FPGA without the lock shows 0.

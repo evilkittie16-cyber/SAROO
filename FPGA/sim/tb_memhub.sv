@@ -132,6 +132,7 @@ module tb;
 		.reset(reset), .clk(clk),
 		.cs0(ss_ram_cs), .rd_start(ss_rd_start), .nwait(ss_ram_wait),
 		.st_op((st_rd || st_wr)),
+		.st_blk(1'b0),		// [SDRAM_LOCK] the lock is in SSMaster.v, outside this testbench
 		.ref_busy(u_hub.ref_busy), .ref_why(u_hub.ref_why), .fc1(SS_FC1),
 		.clear(1'b0), .load(1'b0), .sel(5'd0), .value(mon_value)
 	);

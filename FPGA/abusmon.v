@@ -48,6 +48,7 @@ module abusmon(
 	input rd_start,			// ss_rd_start: synchronised read start pulse
 	input nwait,			// Saturn-port cachebus nwait (1 = data ready / idle)
 	input st_op,			// pulse: STM32 SDRAM access started
+	input st_blk,			// [SDRAM_LOCK] pulse: STM32 SDRAM access dropped by the lock
 	input ref_busy,			// tsdram: a refresh is in progress
 	input [2:0] ref_why,		// tsdram: its slot (1..5)
 	input fc1,			// Saturn FC1 pin (low = A-Bus refresh cycle), asynchronous
@@ -78,6 +79,7 @@ module abusmon(
 	reg [7:0] mcnt;
 
 	reg [31:0] n_reads, n_abort, n_st, n_near;
+	reg [31:0] n_blk;		// [SDRAM_LOCK] since power-up: 'clear' leaves it
 	reg [7:0]  max_lat, min_margin;
 	reg [31:0] hist [0:7];		// 32 bits: 24 wrapped within one RAMCART-Stress run
 	reg [31:0] coll [1:5];
@@ -107,6 +109,7 @@ module abusmon(
 			max_lat <= 0; min_margin <= 8'hff; c_en <= 0; h_en <= 0;
 			for (i = 0; i < 8; i = i + 1) hist[i] <= 0;
 			for (i = 1; i <= 5; i = i + 1) coll[i] <= 0;
+			n_blk <= 0;
 		end else if (clear) begin
 			busy <= 0; after <= 0; lat <= 0; mcnt <= 0;
 			n_reads <= 0; n_abort <= 0; n_st <= 0; n_near <= 0;
@@ -115,6 +118,7 @@ module abusmon(
 			for (i = 1; i <= 5; i = i + 1) coll[i] <= 0;
 		end else begin
 			if (st_op) n_st <= n_st + 1'b1;
+			if (st_blk) n_blk <= n_blk + 1'b1;
 
 			// a read that starts during a refresh, counted by the refresh's slot;
 			// histogram of L. Enables are decided one clock earlier (timing).
@@ -231,6 +235,7 @@ module abusmon(
 			5'd26:   value <= rcnt[3];
 			5'd27:   value <= rcnt[4];
 			5'd28:   value <= rcnt[5];
+			5'd29:   value <= n_blk;		// [SDRAM_LOCK] (16-23 are the histogram)
 			default: value <= (sel[4:3] == 2'b10) ? hist[sel[2:0]] : 32'b0;
 			endcase
 		end

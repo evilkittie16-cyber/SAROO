@@ -217,6 +217,13 @@ module SSMaster(
 ///////////////////////////////////////////////////////
 
 	reg[15:0] st_reg_ctrl;
+	// [SDRAM_LOCK] Set once by the STM32 (bit 15 of register 0x04) after its
+	// power-up writes; only an FPGA reset clears it. While set, the STM32
+	// reaches the SDRAM only while a Saturn command is pending (SS_CMD != 0:
+	// the Saturn asked for something and waits for it). Other accesses are
+	// dropped (they never reach the SDRAM) and counted (abusmon sel 29).
+	reg st_lock;
+	wire st_sd_allow;
 	wire[31:0] mon_value;	// [ABUS_EXP] timing monitor snapshot (abusmon, near the end)
 	reg[15:0] ss_resp1;
 	reg[15:0] ss_resp2;
@@ -376,7 +383,7 @@ module SSMaster(
 		st_reg_data_out <= 
 						(fsmc_addr[7:0]==8'h00)? 16'h5253 : // ID: "SR"
 						(fsmc_addr[7:0]==8'h02)? 16'h1206 : // ver: HW1.2 && SW0.6
-						(fsmc_addr[7:0]==8'h04)? st_reg_ctrl :
+						(fsmc_addr[7:0]==8'h04)? {st_lock, st_reg_ctrl[14:0]} :	// [SDRAM_LOCK] bit 15 reads the lock
 						(fsmc_addr[7:0]==8'h06)? st_reg_stat :
 						(fsmc_addr[7:0]==8'h08)? st_fifo_data_out :
 						(fsmc_addr[7:0]==8'h0a)? st_fifo_data_out :
@@ -416,9 +423,13 @@ module SSMaster(
 	assign ST_AD = (st_rd_delay==0)? (
 						(fsmc_addr[24]==0)? st_reg_data_out : st_ram_data_out
 					) : 16'hzzzz;
+	// [SDRAM_LOCK] a blocked read returns the STM32 port's last word (no
+	// zeroing here: a fifth input on this path cost a LUT level, -0.09 ns
+	// against the STM32 output cap). It never reaches the SDRAM.
 
 
 	wire st_ram_cs = (fsmc_cs==0 && ST_ADDR[7]==1);
+	wire st_ram_cs_g = st_ram_cs & st_sd_allow;	// [SDRAM_LOCK] to memhub
 
 	wire[15:0] st_reg_stat = {
 		pll_locked, ST_IRQ, SS_SCLK, ss_in_cmd, 4'b0,
@@ -539,6 +550,22 @@ module SSMaster(
 		else if(ss_wr_start==1 && ss_reg_cs==1 && SS_ADDR[5:2]==4'b01_00)
 			ss_reg_cmd <= SS_DATA;
 	end
+
+	// [SDRAM_LOCK] see st_lock above. st_sd_allow is registered (one clock
+	// late either way: the STM32 answers a command microseconds after it).
+	reg st_sd_allow_r;
+	always @(negedge NRESET or posedge mclk)
+	begin
+		if(NRESET==0) begin
+			st_lock <= 0;
+			st_sd_allow_r <= 1;
+		end else begin
+			if(st_wr_start==1 && fsmc_addr[24]==0 && fsmc_addr[7:0]==8'h04 && ST_AD[15]==1)
+				st_lock <= 1;
+			st_sd_allow_r <= (st_lock==0) || (ss_reg_cmd!=16'h0000);
+		end
+	end
+	assign st_sd_allow = st_sd_allow_r;
 
 	// Saturn or STM32 set
 	always @(negedge NRESET or posedge mclk)
@@ -718,7 +745,7 @@ module SSMaster(
 	memhub _mh(
 		NRESET, mclk,
 		ss_ram_cs, ss_rd_start, ss_wr_start, ss_mask, ss_ram_wait, ss_ram_addr, ss_ram_din, ss_ram_dout,
-		st_ram_cs, st_rd_start, st_wr_start, st_mask, st_ram_wait, st_ram_addr, ST_AD,      st_ram_data_out,
+		st_ram_cs_g, st_rd_start, st_wr_start, st_mask, st_ram_wait, st_ram_addr, ST_AD,      st_ram_data_out,	// [SDRAM_LOCK] st_ram_cs_g
 		SD_CKE, SD_CS, SD_RAS, SD_CAS, SD_WE, SD_ADDR, SD_BA, SD_DQM, SD_DQ, ss_refresh, st_reg_sdram,
 		ref_busy, ref_why,		// [SDRAM_OWN] for the timing monitor
 		SS_FC1				// [SDRAM_OWN] step 1d: refresh inside Saturn refresh cycles
@@ -735,11 +762,12 @@ module SSMaster(
 	wire mon_st_wr = (st_wr_start==1 && fsmc_addr[24]==0 && fsmc_addr[7:0]==8'h30);
 	wire[15:0] mon_cmd = mon_ss_wr ? SS_DATA : ST_AD;
 
-	// [step 1c-lite] collision and per-slot refresh counters left out (size)
-	abusmon #(.COLL_STATS(0), .SLOT_STATS(0), .FC1_STATS(1)) _mon(
+	// [PIN_TIMING] all counters on again: with the pins constrained the size no longer matters
+	abusmon #(.COLL_STATS(1), .SLOT_STATS(1), .FC1_STATS(1)) _mon(
 		.reset(NRESET), .clk(mclk),
 		.cs0(ss_ram_cs), .rd_start(ss_rd_start), .nwait(ss_ram_wait),
-		.st_op((st_rd_start==1 || st_wr_start==1) && fsmc_addr[24]==1),
+		.st_op((st_rd_start==1 || st_wr_start==1) && fsmc_addr[24]==1 && st_sd_allow==1),
+		.st_blk((st_rd_start==1 || st_wr_start==1) && fsmc_addr[24]==1 && st_sd_allow==0),	// [SDRAM_LOCK]
 		.ref_busy(ref_busy), .ref_why(ref_why), .fc1(SS_FC1),
 		.clear((mon_ss_wr || mon_st_wr) && mon_cmd[15]),
 		.load(mon_ss_wr || mon_st_wr),

@@ -1131,7 +1131,14 @@ static void             draw_mon_page(void)
         jo_printf_with_color(1, 12, late ? JO_COLOR_INDEX_Red : JO_COLOR_INDEX_Green,
                              "LATE %-6u ABORT %-6u     ", late, mon_read(3));
     }
-    jo_printf_with_color(1, 13, JO_COLOR_INDEX_White, "STM32 SDRAM OPS %-10u    ", mon_read(4));
+    /* 1.9: STM32 SDRAM accesses the FPGA lock dropped since power-up (sel 29).
+       2 = the STM32's own power-up self-test only: the lock is on and nothing
+       else tried. 0 = an FPGA without the lock. */
+    {
+        unsigned int blk = mon_read(29);
+        jo_printf_with_color(1, 13, (blk > 2) ? JO_COLOR_INDEX_Yellow : JO_COLOR_INDEX_White,
+                             "STM32 SDRAM OPS %-8u BLOCKED %-6u", mon_read(4), blk);
+    }
     /* 1.7: reads that started during an SDRAM refresh, by the refresh's slot:
        E Saturn refresh cycle, A after a Saturn read, H cache hit, Q quiet bus, F forced */
     jo_printf_with_color(1, 14, JO_COLOR_INDEX_White, "IN REF E%-4u A%-5u H%-4u Q%-4u F%-4u",
@@ -1428,7 +1435,7 @@ static void             draw(void)
     unsigned int        percent;
 
     jo_set_printf_color_index(JO_COLOR_INDEX_White);
-    jo_printf(1, 1, "RAM CART STRESS 1.8        RUN %u", run_count);
+    jo_printf(1, 1, "RAM CART STRESS 1.9        RUN %u", run_count);
     switch (cart_kind)
     {
     case KIND_4MB:
