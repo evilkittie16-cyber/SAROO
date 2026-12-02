@@ -413,6 +413,8 @@ static u16  rec[N_VREGS];
 static u32  rec_have[(N_VREGS + 31) / 32];
 static int  nrec;                                   /* registers recorded */
 static u32  nrec_writes;                            /* traps taken */
+static int  watch_on, ubc_step;                     /* (the user break controller's other uses) */
+int mon_rec_fast(const u32 *r, u32 pc);
 
 static void rec_put(u32 a, u16 v)
 {
@@ -532,13 +534,27 @@ static int replay(u32 from, u32 to, u32 base, int vreg, int xreg, s32 *delta)   
     return 1;
 }
 
+/* A store decoded: which registers give its address and value. All of it
+   depends only on the code (the replay of the instructions since the store
+   gives a fixed delta), so it is worked out once per trap PC and kept;
+   each later trap there takes the registers' values and is done. */
+typedef struct
+{
+    u32 pc;                                         /* the trap's PC; 0: an empty entry */
+    u16 op_t, op_s;                                 /* the code at the trap and the store, checked on each use */
+    u32 s;                                          /* the store; 0: nothing found for this trap */
+    s32 delta;                                      /* added to the base since the store */
+    u16 x;                                          /* displacement */
+    s8  base, vreg, xreg, lng;                      /* base 16: GBR; xreg -1: none */
+} memo_t;
+
 /* the store at s, then the instructions from..to and from2..to2 (not
-   including the ends): 1 if it was a word or long store to the VDP2
-   registers, recorded */
-static int rec_store(const frame_t *f, u32 s, u32 from, u32 to, u32 from2, u32 to2)
+   including the ends): 1 if it is a word or long store whose registers
+   weren't changed since (other than the base moved by a known amount) */
+static int rec_decode(u32 s, u32 from, u32 to, u32 from2, u32 to2, memo_t *d)
 {
     u16 op;
-    u32 n, m, a, v, x, base;
+    u32 n, m, x, base;
     int lng, vreg, xreg;
     s32 delta = 0;
 
@@ -591,11 +607,28 @@ static int rec_store(const frame_t *f, u32 s, u32 from, u32 to, u32 from2, u32 t
     }
     if (!replay(from, to, base, vreg, xreg, &delta) || !replay(from2, to2, base, vreg, xreg, &delta))
         return 0;                                   /* (replayed: what changed the registers since) */
-    a =(base < 16 ? f->r[base] : f->gbr) - (u32)delta + x + (xreg >= 0 ? f->r[0] : 0u);
-    v = f->r[vreg];
+    d->op_s = op;
+    d->s = s;
+    d->delta = delta;
+    d->x = (u16)x;
+    d->base = (s8)base;
+    d->vreg = (s8)vreg;
+    d->xreg = (s8)xreg;
+    d->lng = (s8)lng;
+    return 1;
+}
+
+/* the decoded store with these register values (r0-r15, gbr): 1 if it
+   wrote a VDP2 register, recorded */
+static int rec_apply(const memo_t *d, const u32 *r, u32 gbr)
+{
+    u32 a, v;
+
+    a = (d->base < 16 ? r[(int)d->base] : gbr) - (u32)d->delta + d->x + (d->xreg >= 0 ? r[0] : 0u);
+    v = r[(int)d->vreg];
     if ((a & 0x1FFFFE00u) != 0x05F80000u || (a & 0x1FFu) >= N_VREGS * 2u)
         return 0;
-    if (lng)
+    if (d->lng)
     {
         rec_put(a, (u16)(v >> 16));
         rec_put(a + 2, (u16)v);
@@ -605,60 +638,60 @@ static int rec_store(const frame_t *f, u32 s, u32 from, u32 to, u32 from2, u32 t
     return 1;
 }
 
-/* What the search found for each trap PC (or that it found nothing), so a
-   trap at a PC seen before costs one replay: games write their VDP2
-   registers from the same few places every frame, hundreds of times. */
+/* What was found for each trap PC (or that nothing was): games write their
+   VDP2 registers from the same few places every frame, hundreds of times. */
 #define REC_MEMO 32
-static u32 memo_pc[REC_MEMO];                       /* 0: empty */
-static u32 memo_arg[REC_MEMO][5];                   /* rec_store's s, from, to, from2, to2; s = 0: none */
+static memo_t memo[REC_MEMO];
 static int memo_next;
 
-static void memo_put(u32 t, u32 s, u32 from, u32 to, u32 from2, u32 to2)
+static memo_t *memo_find(u32 t)
 {
-    int i = memo_next;
-
-    memo_next = (memo_next + 1) % REC_MEMO;
-    memo_pc[i] = t;
-    memo_arg[i][0] = s;
-    memo_arg[i][1] = from;
-    memo_arg[i][2] = to;
-    memo_arg[i][3] = from2;
-    memo_arg[i][4] = to2;
-}
-
-static int rec_search(const frame_t *f);
-
-static int rec_trap(const frame_t *f)               /* the store behind this trap: 1 if found and recorded */
-{
-    u32 t = f->pc;
     int i;
 
     for (i = 0; i < REC_MEMO; i++)
-        if (memo_pc[i] == t && t)
+        if (memo[i].pc == t && t)
         {
-            const u32 *a = memo_arg[i];
+            memo_t *d = &memo[i];
 
-            if (!a[0])
-                return 0;
-            if (rec_store(f, a[0], a[1], a[2], a[3], a[4]))
-                return 1;
-            memo_pc[i] = 0;                         /* (not this time: searched again) */
-            break;
+            if (CODE(t) == d->op_t && (!d->s || CODE(d->s) == d->op_s))
+                return d;
+            d->pc = 0;                              /* the code there changed (another part of the game loaded) */
+            return 0;
         }
-    return rec_search(f);
+    return 0;
 }
 
-static int rec_search(const frame_t *f)
+static void memo_put(u32 t, const memo_t *d)
+{
+    memo_t *e = &memo[memo_next];
+
+    memo_next = (memo_next + 1) % REC_MEMO;
+    if (d)
+        *e = *d;
+    else
+        e->s = 0;
+    e->op_t = CODE(t);
+    e->pc = t;
+}
+
+static int rec_try(const frame_t *f, u32 s, u32 from, u32 to, u32 from2, u32 to2)
+{
+    memo_t d;
+
+    if (!rec_decode(s, from, to, from2, to2, &d) || !rec_apply(&d, f->r, f->gbr))
+        return 0;
+    memo_put(f->pc, &d);
+    return 1;
+}
+
+static int rec_search(const frame_t *f)             /* the store behind this trap, looked for */
 {
     u32 t = f->pc, s, b, e, top;
     int k;
 
     for (k = 1; k <= REC_BACK; k++)                 /* before the trap: it ran, then everything up to the trap */
-        if (rec_store(f, t - (u32)k * 2, t - (u32)k * 2 + 2, t, t, t))
-        {
-            memo_put(t, t - (u32)k * 2, t - (u32)k * 2 + 2, t, t, t);
+        if (rec_try(f, t - (u32)k * 2, t - (u32)k * 2 + 2, t, t, t))
             return 1;
-        }
     for (k = 0; k < REC_AHEAD; k++)                 /* from the trap on: a loop's store, then its branch back */
     {
         u16 o;
@@ -680,14 +713,49 @@ static int rec_search(const frame_t *f)
         e = b + ((o & 0x0400) || (o >> 12) == 0xA ? 4u : 2u);   /* delayed: the slot too */
         if (top > t || top + 64 < t)                /* back to the loop's top, at or before the trap */
             continue;
-        if (rec_store(f, s, s + 2, e, top, t))      /* the rest of the loop, then its top up to the trap */
-        {
-            memo_put(t, s, s + 2, e, top, t);
+        if (rec_try(f, s, s + 2, e, top, t))        /* the rest of the loop, then its top up to the trap */
             return 1;
-        }
     }
-    memo_put(t, 0, 0, 0, 0, 0);                     /* nothing found here: not searched again */
+    if (readable(t) && !(t & 1))
+        memo_put(t, 0);                             /* nothing found here: not searched again */
     return 0;
+}
+
+static int rec_trap(const frame_t *f)               /* the store behind this trap: 1 if found and recorded */
+{
+    memo_t *d = readable(f->pc) && !(f->pc & 1) ? memo_find(f->pc) : 0;
+
+    if (d)
+    {
+        if (!d->s)
+            return 0;
+        if (rec_apply(d, f->r, f->gbr))
+            return 1;
+        d->pc = 0;                                  /* (not a VDP2 write this time: searched again) */
+    }
+    return rec_search(f);
+}
+
+/* From ubr_entry (crt.S), before anything else: a trap for a VDP2 register
+   write at a PC seen before is handled here, on the game's stack, without
+   the debugger's full entry. r: the game's r0-r15, then GBR. 0: take the
+   full entry (anything else, a new PC, every 64th trap). */
+int mon_rec_fast(const u32 *r, u32 pc)
+{
+    memo_t *d;
+    u16 brcr = R16(0xFFFFFF78u);                    /* BRCR */
+
+    if (mon_busy || watch_on || ubc_step || !(brcr & 0x0080) || (pc & 1) || (nrec_writes & 63) == 63)
+        return 0;
+    if (!(pc >= 0x06000000u && pc < 0x06100000u) && !(pc >= 0x00200000u && pc < 0x00300000u) &&
+        !(pc >= 0x26000000u && pc < 0x26100000u) && !(pc >= 0x20200000u && pc < 0x20300000u))
+        return 0;                                   /* (work RAM only: the memo check reads the code) */
+    d = memo_find(pc);
+    if (!d || (d->s && !rec_apply(d, r, r[16])))
+        return 0;
+    nrec_writes++;
+    R16(0xFFFFFF78u) = (u16)(brcr & ~0x00C0u);                  /* channel B's match flags cleared: armed again */
+    return 1;
 }
 
 static void screen_on(void)
@@ -986,7 +1054,6 @@ static int  ntmp;
 static int  mode;                                   /* what the temporary breakpoints are for */
 enum { M_NONE, M_STEP, M_PASS };                     /* M_PASS: past a breakpoint, then on without stopping */
 static u32  watch;
-static int  watch_on, ubc_step;
 static u32  ubc_step_pc;
 
 #define BARA        R32(0xFFFFFF40u)
@@ -1321,8 +1388,15 @@ static void move(int d)                             /* the cursor d rows down (u
 
 static void quit_to_desktop(void)
 {
+    int s;
+
     bps_remove();
     ubc_off();
+    smpc_cmd(0x07);                                 /* SNDOFF: the game's sound CPU stopped (SYSRES leaves it running) */
+    for (s = 0; s < 32; s++)                        /* every SCSP slot keyed off */
+        R16(0x25B00000u + (u32)s * 0x20) = (u16)(R16(0x25B00000u + (u32)s * 0x20) & ~0x1800u);
+    R16(0x25B00000u) = (u16)(R16(0x25B00000u) | 0x1000u);   /* KYONEX: applied */
+    R16(0x25B00400u) = (u16)(R16(0x25B00400u) & ~0x000Fu);  /* and the volume off, as when stopped */
     smpc_cmd(0x0D);                                 /* SYSRES: the SAROO starts the OS again */
     for (;;)
         ;

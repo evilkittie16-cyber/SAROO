@@ -22,7 +22,7 @@ game's start" on, it also stops at the game's first instruction. A crash
   Y       CODE: back to the PC; MEMORY: the stack (R15)
   L, R    CODE / MEMORY view
   Z       force the picture on (320 or 352 x 224) if the screen stays black
-  START   twice: quit to the desktop (a reset)
+  START   twice: quit to the desktop (a reset; the game's sound is stopped)
 
 The game's sound is muted while it is stopped. The debugger's screen uses
 12 KB of VDP2 RAM and 128 bytes of colour RAM, saved and put back when the
@@ -36,7 +36,9 @@ how many were recorded. While a watch is set, recording pauses. The user
 break is a level-15 interrupt, the level games' VBLANK handlers run at
 (where they copy their VDP2 registers), so the debugger runs the game's
 VBLANK-IN handler at level 14 instead (nothing else uses 15); otherwise the
-traps would wait until the handler ended.
+traps would wait until the handler ended. A trap at a place seen before is
+handled by a short path on the game's stack (the store found there is kept),
+so recording slows the game as little as it can.
 
 Breakpoints are an invalid instruction written over the game's code while it
 runs. A step puts them on the next instruction(s); code in the BIOS ROM is

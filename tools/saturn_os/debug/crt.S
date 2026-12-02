@@ -38,7 +38,70 @@ _mon_header:
 	entry	_caddr_entry, 9		! CPU address error
 	entry	_daddr_entry, 10	! DMA address error
 	entry	_nmi_entry, 11		! NMI: the reset button
-	entry	_ubr_entry, 12		! user break (watchpoint, a step in ROM)
+	! user break (watchpoint, a step in ROM, a VDP2 register write): first
+	! mon_rec_fast (mon.c) on the game's stack, for a write at a PC seen
+	! before; it returns 0 for anything else, and the full entry follows.
+	! The stack: r0-r15, GBR (mon_rec_fast's array), MACL, MACH, PR, then
+	! the exception's PC, SR.
+	.global	_ubr_entry
+_ubr_entry:
+	sts.l	pr, @-r15
+	sts.l	mach, @-r15
+	sts.l	macl, @-r15
+	stc.l	gbr, @-r15
+	add	#-4, r15		! r15, below
+	mov.l	r14, @-r15
+	mov.l	r13, @-r15
+	mov.l	r12, @-r15
+	mov.l	r11, @-r15
+	mov.l	r10, @-r15
+	mov.l	r9, @-r15
+	mov.l	r8, @-r15
+	mov.l	r7, @-r15
+	mov.l	r6, @-r15
+	mov.l	r5, @-r15
+	mov.l	r4, @-r15
+	mov.l	r3, @-r15
+	mov.l	r2, @-r15
+	mov.l	r1, @-r15
+	mov.l	r0, @-r15
+	mov	r15, r0
+	add	#88, r0
+	mov.l	r0, @(60, r15)		! r15 as it was before the exception
+	mov	r15, r5
+	add	#80, r5
+	mov.l	@r5, r5			! PC
+	mov.l	rec_fast_p, r1
+	jsr	@r1
+	mov	r15, r4
+	tst	r0, r0			! T = 1: not handled here
+	mov.l	@r15+, r0
+	mov.l	@r15+, r1
+	mov.l	@r15+, r2
+	mov.l	@r15+, r3
+	mov.l	@r15+, r4
+	mov.l	@r15+, r5
+	mov.l	@r15+, r6
+	mov.l	@r15+, r7
+	mov.l	@r15+, r8
+	mov.l	@r15+, r9
+	mov.l	@r15+, r10
+	mov.l	@r15+, r11
+	mov.l	@r15+, r12
+	mov.l	@r15+, r13
+	mov.l	@r15+, r14
+	add	#4, r15
+	ldc.l	@r15+, gbr
+	lds.l	@r15+, macl
+	lds.l	@r15+, mach
+	lds.l	@r15+, pr
+	bt	ubr_full
+	rte
+	nop
+ubr_full:
+	mov.l	r0, @-r15
+	bra	common
+	mov	#12, r0
 
 common:
 	mov.l	r1, @-r15		! the game's stack: r1, r0, PC, SR
@@ -158,6 +221,7 @@ _vbi_entry:
 
 	.align	2
 game_vbi_p:	.long	_mon_game_vbi
+rec_fast_p:	.long	_mon_rec_fast
 busy_p:		.long	_mon_busy
 frame_p:	.long	_mon_frame
 stack_p:	.long	_mon_stack + 8192
