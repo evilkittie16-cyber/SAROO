@@ -331,6 +331,8 @@ int blk_recv(int first_ms, u32 *aux);
 int blk_cmd(int cmd, int arg, int first_ms, u32 *aux);
 int blk_request(int cmd, void *payload, int len, u32 *aux);
 int blk_save(int cmd, int kind, int flag, u8 *data, int len);
+int saroo_log(const char *text);	// [PHASE5] res_util.c
+void res_fill_table(void);		// [PHASE5] game_load.c (resident)
 
 u32 BE32(void *ptr);
 u32 LE32(void *ptr);

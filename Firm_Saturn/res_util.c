@@ -502,6 +502,8 @@ int read_file (char *name, int offset, int size, void *buf)
 }
 
 
+/* [PHASE5] offset: >= 0 write there, -1 create (truncate) and write from 0,
+   -2 append to the end of the file (created if it isn't there). */
 int write_file(char *name, int offset, int size, void *buf)
 {
 	u32 req[32];
@@ -527,12 +529,20 @@ int write_file(char *name, int offset, int size, void *buf)
 		total += put;
 		p += n;
 		size -= n;
-		offset = ((offset<0)? 0 : offset) + n;
+		if(offset!=-2)		// [PHASE5] -2 = append: every chunk goes to the end
+			offset = ((offset<0)? 0 : offset) + n;
 	}while(size>0 && put>0);
 
 	return total;
 }
 
+
+/* [PHASE5] append text to /SAROO/saroo.log on the SD card (debug console
+   without a serial adapter). Returns the bytes written or < 0. */
+int saroo_log(const char *text)
+{
+	return write_file("/SAROO/saroo.log", -2, strlen(text), (void*)text);
+}
 
 /**********************************************************/
 /* from sci_shell.c */

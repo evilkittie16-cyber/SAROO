@@ -559,6 +559,7 @@ int run_binary(int index, int run)
 
 	if(run){
 		printk("Jump to %08x ...\n", load_addr);
+		res_fill_table();	// [PHASE5] the homebrew table points at resident code
 		void (*go)(void) = (void(*)(void))(load_addr+offset);
 		go();
 	}else{

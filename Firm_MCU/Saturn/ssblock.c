@@ -179,10 +179,23 @@ int blk_send_sysinfo(void)
 
 #define REQ_BUF  ((u8*)REQBUF_ADDR)
 
+// [PHASE5] A CD data transfer is open: the FIFO belongs to it. Refuse a file
+// request (SS_ARG = 0xA55A, no payload taken): the Saturn's read_file /
+// write_file return an error instead of mixing the two in the FIFO.
+static int blk_file_busy(void)
+{
+	if(cdb.trans_type==0)
+		return 0;
+	SS_ARG = 0xA55A;
+	return 1;
+}
+
 int blk_file_read(void)
 {
 	FIL fp;
 	u32 rsize = 0;
+	if(blk_file_busy())
+		return 0xA55A;	// the caller puts it in SS_ARG
 	int n = blk_recv_req(REQ_BUF, 0x80);
 	blk_turn();
 	if(n<16){
@@ -216,6 +229,8 @@ int blk_file_write(void)
 {
 	FIL fp;
 	u32 wsize = 0;
+	if(blk_file_busy())
+		return 0xA55A;	// the caller puts it in SS_ARG
 	int n = blk_recv_req(REQ_BUF, REQBUF_SIZE);
 	blk_turn();
 	if(n<0x80){
@@ -232,7 +247,9 @@ int blk_file_write(void)
 	int flags = (offset==-1)? FA_CREATE_ALWAYS : FA_OPEN_ALWAYS;
 	int retv = f_open(&fp, name, flags|FA_WRITE);
 	if(retv==FR_OK){
-		if(offset<0)
+		if(offset==-2)		// [PHASE5] append
+			offset = f_size(&fp);
+		else if(offset<0)
 			offset = 0;
 		f_lseek(&fp, offset);
 		retv = f_write(&fp, REQ_BUF+0x80, size, &wsize);

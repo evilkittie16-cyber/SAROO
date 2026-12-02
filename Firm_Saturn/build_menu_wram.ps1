@@ -41,7 +41,7 @@ try {
 
     $robj = (($res_only + $shared) | ForEach-Object { "obj/$_.o" }) + 'obj/menu_blob.o'
     $mobj = ($menu_only + $shared) | ForEach-Object { "obj/$_.o" }
-    $keep = 'bios_cd_cmd', 'my_cdplayer', 'sys_bup_init', 'use_sys_bup', 'use_sys_load'
+    $keep = 'bios_cd_cmd', 'res_fill_table', 'my_cdplayer', 'sys_bup_init', 'use_sys_bup', 'use_sys_load'
     foreach ($isr in 'ginst', 'sinst', 'caddr', 'daddr', 'nmi', 'ubr') { foreach ($c in 'm', 's') { $keep += "${c}_${isr}_isr_entry" } }
     $alias = @{ debug_flag = 'res_debug_flag'; bios_type = 'res_bios_type'; to_stm32 = 'res_to_stm32';
                 printk_putc = 'res_printk_putc'; sci_putc = 'res_sci_putc' }

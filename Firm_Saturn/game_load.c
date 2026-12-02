@@ -467,6 +467,21 @@ static void read_1st(void)
 }
 
 
+/* [PHASE5] The SAROO function table at 0x02000F04 (homebrew calls through it,
+   see saroo_dev.h). The menu fills it with its own copies, which live in low
+   work RAM that a game is free to overwrite; this points the entries a running
+   program may use at the resident copies (CS1) instead. Called when a game or
+   a BIN starts. 0x02000F40 = 'SR05': the table has these entries. */
+void res_fill_table(void)
+{
+	*(u32*)(0x02000f04) = (u32)cdc_read_sector;
+	*(u32*)(0x02000f08) = (u32)read_file;
+	*(u32*)(0x02000f0c) = (u32)write_file;
+	*(u32*)(0x02000f10) = (u32)saroo_log;
+	*(u32*)(0x02000f3c) = (u32)printk;
+	*(u32*)(0x02000f40) = 0x53523035;
+}
+
 int bios_cd_cmd(int type)
 {
 	int retv, ip_size;
@@ -536,6 +551,7 @@ int bios_cd_cmd(int type)
 
 	*(u32*)(0x06002270) = (u32)read_1st;
 	*(u32*)(0x02000f04) = (u32)cdc_read_sector;
+	res_fill_table();	// [PHASE5] the homebrew table points at resident code (CS1)
 	*(u16*)(0x0600220c) = 9;
 
 	int (*go)(void) = (void*)0x18d2;
