@@ -1,5 +1,5 @@
 /*******************************************************************
-* SAROO-DevTest 1.5: tests saroo_dev.h 3 (SAROO phase 5.1) on hardware.
+* SAROO-DevTest 1.6: tests saroo_dev.h 3 (SAROO phase 5.1) on hardware.
 *
 *  1. SAROO and its function table ('SR05' at 0x02000F40)
 *  2. API level (1: saroo_logf, crash dumps, FRT left alone)
@@ -18,6 +18,9 @@
 * 14. write 64 sectors at a different place each run, read back, check
 * 15. 32 single-sector writes (timed), read back in one call, check
 * 16. writes and reads past the end of the image are refused
+* 17. /SAROO/DISK.IMG if there is one (read only): its size in MB, and 8
+*     sectors read at its start and at its end, timed (the end costs more:
+*     the SAROO follows the file's cluster chain on every call)
 * START runs it again. C crashes the program on purpose (a misaligned read):
 * the screen should turn red and /SAROO/saroo.log get a crash dump; then
 * reset the console.
@@ -32,16 +35,16 @@
 #define TEST_FILE   "/SAROO/DEVTEST.BIN"
 #define SH2_TCR     (*(volatile unsigned char *)0xFFFFFE16u)  /* FRT timer control */
 #define VDP2_TVSTAT (*(volatile unsigned short *)0x25F80004u) /* bit 0: 1 = PAL (50 Hz) */
-#define NTESTS      16
+#define NTESTS      17
 #define DISK_FILE   "/SAROO/DEVDISK.IMG"
 #define DISK_SECT   2048u                                  /* 1 MB */
 
-enum { R_WAIT, R_PASS, R_FAIL };
+enum { R_WAIT, R_PASS, R_FAIL, R_SKIP };
 
 static int          res[NTESTS];
 static int          val[NTESTS];
 static unsigned int write_ms, read_ms, runs, total_w_kbs, total_r_kbs, us_per_sec;
-static unsigned int disk_open_us, disk64_w_us, disk64_r_us, disk1_us;
+static unsigned int disk_open_us, disk64_w_us, disk64_r_us, disk1_us, big_open_us, big_first_us, big_last_us;
 static saroo_disk   hd;
 static char         line[96];
 
@@ -49,7 +52,7 @@ static const char *const names[NTESTS] =
 {
     "SAROO + TABLE", "API LEVEL", "LOG APPEND", "LOGF", "WRITE 512KB", "READ + CHECK", "WRITE AT 1000",
     "MISSING FILE", "TIMER 60 FRAMES", "FRT LEFT ALONE", "CART RAM (MB)", "LOG RESULTS",
-    "DISK OPEN", "DISK 64 SECTORS", "DISK 32 x 1 SECT", "DISK BOUNDS"
+    "DISK OPEN", "DISK 64 SECTORS", "DISK 32 x 1 SECT", "DISK BOUNDS", "DISK.IMG (MB)"
 };
 
 static int text_len(const char *s)
@@ -102,7 +105,7 @@ static void run_tests(void)
     set(1, saroo_api_level() >= 1, saroo_api_level());
 
     /* 3, 4 */
-    jo_sprintf(line, "SAROO-DevTest 1.5 run %u: start\n", runs);
+    jo_sprintf(line, "SAROO-DevTest 1.6 run %u: start\n", runs);
     n = saroo_log(line);
     set(2, n == text_len(line), n);
     n = saroo_logf("  logf: %d %u %x %s %c %08x\n", -12, 34u, 0xBEEFu, "ok", 'Z', 0x1234u);
@@ -263,6 +266,34 @@ static void run_tests(void)
 
         set(15, a < 0 && b < 0 && c == (int)DISK_SECT, c);
     }
+
+    /* 17: the user's own image, read only */
+    {
+        saroo_disk  big;
+        unsigned int t0 = saroo_time_us();
+
+        n = saroo_disk_open(&big, "/SAROO/DISK.IMG");
+        big_open_us = saroo_time_us() - t0;
+        if (n <= 0)
+        {
+            res[16] = R_SKIP;
+            big_first_us = big_last_us = 0;
+        }
+        else
+        {
+            int a, b;
+
+            t0 = saroo_time_us();
+            a = saroo_disk_read(&big, 0, 8, BUF);
+            big_first_us = saroo_time_us() - t0;
+            t0 = saroo_time_us();
+            b = (big.sectors >= 8u) ? saroo_disk_read(&big, big.sectors - 8u, 8, BUF) : 8;
+            big_last_us = saroo_time_us() - t0;
+            set(16, a == 8 && b == 8, (int)(big.sectors / 2048u));
+            saroo_logf("  DISK.IMG: %u sectors (%u MB), open %u us, 8 sectors at the start %u us, at the end %u us\n",
+                       big.sectors, big.sectors / 2048u, big_open_us, big_first_us, big_last_us);
+        }
+    }
     /* 12 */
     n = saroo_logf("  write %u ms, read %u ms (512 KB), check %s, timer %u us/60 frames (%s), cart %d MB\n", write_ms, read_ms,
                    res[5] == R_PASS ? "ok" : "BAD", us_per_sec, (VDP2_TVSTAT & 1u) ? "50 Hz" : "60 Hz", val[10]);
@@ -277,7 +308,7 @@ static void draw(void)
     int i;
 
     jo_set_printf_color_index(JO_COLOR_INDEX_White);
-    jo_printf(1, 1, "SAROO-DEVTEST 1.5  %s    RUN %u", (VDP2_TVSTAT & 1u) ? "50HZ" : "60HZ", runs);
+    jo_printf(1, 1, "SAROO-DEVTEST 1.6  %s    RUN %u", (VDP2_TVSTAT & 1u) ? "50HZ" : "60HZ", runs);
     for (i = 0; i < NTESTS; i++)
     {
         jo_printf_with_color(1, 3 + i, JO_COLOR_INDEX_White, "%2d %-15s", i + 1, names[i]);
@@ -285,11 +316,13 @@ static void draw(void)
             jo_printf_with_color(20, 3 + i, JO_COLOR_INDEX_Green, "PASS %-10d", val[i]);
         else if (res[i] == R_FAIL)
             jo_printf_with_color(20, 3 + i, JO_COLOR_INDEX_Red, "FAIL %-10d", val[i]);
+        else if (res[i] == R_SKIP)
+            jo_printf_with_color(20, 3 + i, JO_COLOR_INDEX_Yellow, "NONE (SKIPPED)   ");
         else
             jo_printf_with_color(20, 3 + i, JO_COLOR_INDEX_White, "-                ");
     }
     jo_set_printf_color_index(JO_COLOR_INDEX_White);
-    jo_printf(1, 20, "MAP %u  (2 = PHASE 4 LAYOUT)       ", val[0]);
+    jo_printf(1, 20, "IMG START %6u  END %6u US     ", big_first_us, big_last_us);
     jo_printf(1, 21, "FILE W %4u R %4u MS  %4u/%4u KB/S ", write_ms, read_ms, write_ms ? (BUF_BYTES / 1024u) * 1000u / write_ms : 0u,
               read_ms ? (BUF_BYTES / 1024u) * 1000u / read_ms : 0u);
     if (runs)
@@ -312,7 +345,7 @@ static void step(void)
         unsigned int odd = 0x06040002u + (runs & 0u);   /* not 4-byte aligned, known only at run time */
         unsigned int v;
 
-        saroo_log("SAROO-DevTest 1.5: crashing on purpose (mov.l from 06040002)\n");
+        saroo_log("SAROO-DevTest 1.6: crashing on purpose (mov.l from 06040002)\n");
         /* 1.2: a real 32-bit load; 1.1's C read was split into two 16-bit
            reads by the compiler, so nothing crashed */
         __asm__ volatile ("mov.l @%1, %0" : "=r" (v) : "r" (odd) : "memory");

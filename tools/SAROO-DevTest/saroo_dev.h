@@ -212,9 +212,12 @@ static inline int saroo_cart_ram_mb(void)
  *   if (saroo_disk_open(&hd, "/SAROO/DISK.IMG") > 0)
  *       saroo_disk_read(&hd, 0, 1, sector_buf);      sector 0
  *
- * Make the image on a PC (any size up to 2 GB, a multiple of 512 bytes), e.g.
- * in PowerShell:  fsutil file createnew O:\SAROO\DISK.IMG 67108864   (64 MB)
- * or from the Saturn with saroo_disk_create(). The image can hold any
+ * Make the image on a PC: any size up to 2 GB (2147483648 bytes, 4194304
+ * sectors), a multiple of 512 bytes. In PowerShell, for the full 2 GB:
+ *     fsutil file createnew O:\SAROO\DISK.IMG 2147483648
+ * (images of exactly 2 GB need the STM32 firmware from phase 5.2 or newer;
+ * 2 GB - 512 bytes works with phase 5). Smaller images open and seek faster.
+ * saroo_disk_create() makes one from the Saturn (slow: about 1.3 s per MB). The image can hold any
  * filesystem; formatted as FAT on the PC it can be opened there too.
  *
  * Every write reaches the SD card before the call returns (the SAROO closes
@@ -276,7 +279,7 @@ static inline int saroo_disk_read(const saroo_disk *d, unsigned int lba, unsigne
 {
     int n;
 
-    if (count == 0u || lba >= d->sectors || count > d->sectors - lba)
+    if (count == 0u || count >= SAROO_DISK_MAX || lba >= d->sectors || count > d->sectors - lba)
         return -1;
     n = saroo_read_file(d->path, (int)(lba * SAROO_SECTOR), (int)(count * SAROO_SECTOR), buf);
     return (n == (int)(count * SAROO_SECTOR)) ? (int)count : (n < 0 ? n : -3);
@@ -288,7 +291,7 @@ static inline int saroo_disk_write(const saroo_disk *d, unsigned int lba, unsign
 {
     int n;
 
-    if (count == 0u || lba >= d->sectors || count > d->sectors - lba)
+    if (count == 0u || count >= SAROO_DISK_MAX || lba >= d->sectors || count > d->sectors - lba)
         return -1;
     n = saroo_write_at(d->path, (int)(lba * SAROO_SECTOR), buf, (int)(count * SAROO_SECTOR));
     return (n == (int)(count * SAROO_SECTOR)) ? (int)count : (n < 0 ? n : -3);

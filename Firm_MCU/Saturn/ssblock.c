@@ -210,11 +210,14 @@ int blk_file_read(void)
 
 	int retv = f_open(&fp, name, FA_READ);
 	if(retv==FR_OK){
-		int fsize = f_size(&fp);
-		if(offset>fsize)
+		// unsigned: a 2 GB disk image is one past the largest int (it read
+		// as negative and every read failed). Files over 4 GB: their first 4 GB.
+		FSIZE_t fs64 = f_size(&fp);
+		u32 fsize = (fs64>0xffffffffu)? 0xffffffffu : (u32)fs64;
+		if((u32)offset>fsize)
 			offset = fsize;
-		if(size==0 || size>fsize-offset)
-			size = fsize-offset;
+		if(size==0 || (u32)size>fsize-(u32)offset)
+			size = fsize-(u32)offset;
 		f_lseek(&fp, offset);
 		retv = blk_put_file(dst, &fp, size)? FR_DISK_ERR : FR_OK;
 		rsize = size;
