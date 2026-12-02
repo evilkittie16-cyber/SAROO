@@ -496,6 +496,16 @@ void boot_fast_body(int category, int index)
 	smpc_cmd(SSHOFF);			/* slave CPU off */
 	saroo_log("fast start: 1 masked\n");
 
+	/* the 320 mode clock first, while the BIOS work area is still as the BIOS
+	   left it (where jo engine's call works; after the BIOS re-init below it
+	   hung in the BIOS routine). It also resets the VDPs, the SCU, the slave
+	   and the cart timing (ASR0): called from RAM like 0x04c8, which puts the
+	   SAROO's timing back before returning to the cart */
+	memcpy((u8*)0x00280000, _call_clock320, 96);
+	go = (void*)0x00280000;
+	go(0);
+	saroo_log("fast start: 2 clock\n");
+
 	/* the BIOS set up again, as my_cdplayer does before the BIOS CD player */
 	*(u8*)(0xfffffe92)  = 0x10;		/* cache purge, on */
 	*(u8*)(0xfffffe92)  = 0x01;
@@ -529,7 +539,7 @@ void boot_fast_body(int category, int index)
 	go = (void*)0x00280000;
 	go(0);
 	*(u32*)(0xffffffb0) = 0;
-	saroo_log("fast start: 2 BIOS init\n");
+	saroo_log("fast start: 3 BIOS init\n");
 
 	memset((u8*)0x0600a000, 0, 0xf6000);
 	memset((u8*)0x06000c00, 0, 0x09400);
@@ -544,25 +554,8 @@ void boot_fast_body(int category, int index)
 	*(u32*)(0x0600029c) = 0x00001904;
 	*(u32*)(0x060002dc) = *(u32*)(0x2000111c);
 	__asm volatile ( "ldc %0,vbr" : : "r" (0x06000000) );
-	saroo_log("fast start: 3 BIOS memory\n");
+	saroo_log("fast start: 4 BIOS memory\n");
 
-	/* the 320 mode clock (VDPs, SCU and slave reset). It also resets the cart
-	   timing (ASR0), so it is called from RAM like 0x04c8: back in the cart
-	   with the BIOS timing, the next fetch was garbage (hardware: hung here) */
-	{	/* the interrupt state after a reset (saved by _main): the clock change
-		   waits on it (hardware: hung here with everything masked) */
-		u32 sr, ims = *(u32*)(IMGINFO_ADDR+0x22fe4);
-		*(u32*)(0x06000348) = ims;
-		*(u32*)(0x25fe00a0) = ims;
-		__asm volatile ( "stc sr,%0" : "=r" (sr) );
-		sr = (sr & ~0xf0) | (*(u32*)(IMGINFO_ADDR+0x22fe0) & 0xf0);
-		__asm volatile ( "ldc %0,sr" : : "r" (sr) );
-		saroo_logf("fast start: 3b sr %08x scu mask %08x\n", sr, ims);
-	}
-	memcpy((u8*)0x00280000, _call_clock320, 96);
-	go = (void*)0x00280000;
-	go(0);
-	saroo_log("fast start: 4 clock\n");
 
 	cdblock_off();
 	blk_cmd(SSCMD_LISTDISC, category, 5000, NULL);
