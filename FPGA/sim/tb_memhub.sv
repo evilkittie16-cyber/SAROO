@@ -35,7 +35,18 @@ module tb;
 
 	// clocks / reset
 	logic clk = 0;  always #5 clk = ~clk;			// mclk 100MHz
-	logic sdclk;    assign sdclk = ~clk;			// SD_CLK: 180 deg (mainpll clk1)
+	// SD_CLK. SD_DLY < 0: ~clk, the original 180 deg with the model's tuned
+	// output timing. SD_DLY >= 0 [PIN_TIMING]: SD_CLK = clk delayed SD_DLY ns
+	// (PLL phase + SD_CLK pin delay, 288 deg build: 8.0 + ~1.2) and the
+	// model uses the K4S511632B datasheet output timing (+ SD_BD back).
+	parameter real SD_DLY = -1.0;
+	parameter real SD_BD  = 1.3;
+	logic sdclk = 1;
+	generate if (SD_DLY < 0.0) begin : g_sd180
+		always @(clk) sdclk = ~clk;
+	end else begin : g_sdphase
+		always @(clk) sdclk <= #(SD_DLY) clk;	// transport delay (longer than a half period)
+	end endgenerate
 	logic sclk = 0; initial begin #3.3; forever #(TSCU/2) sclk = ~sclk; end
 	logic reset = 0; initial #100 reset = 1;		// active-low
 
@@ -94,7 +105,7 @@ module tb;
 `endif
 	);
 
-	sdram_model u_sdram(
+	sdram_model #(.DATASHEET(SD_DLY >= 0.0), .T_BD(SD_BD)) u_sdram(
 		.clk(sdclk), .cke(sd_cke), .cs_n(sd_cs), .ras_n(sd_ras), .cas_n(sd_cas), .we_n(sd_we),
 		.a(sd_addr), .ba(sd_ba), .dqm(sd_dqm), .dq(sd_data)
 	);

@@ -23,6 +23,13 @@ module sdram_model(
 	parameter real T_RP  = 19.9;
 	parameter real T_WR  = 14.9;
 	parameter real T_RFC = 60.0;
+	// [PIN_TIMING] DATASHEET=1: K4S511632B-75 output timing. Word k of a
+	// burst is valid from T_SAC after SDRAM edge k+1 (CL2) until T_OH after
+	// edge k+2 (X in between), plus T_BD of board/pin delay back to the FPGA.
+	parameter bit  DATASHEET = 0;
+	parameter real T_SAC = 6.0;
+	parameter real T_OH  = 3.0;
+	parameter real T_BD  = 0.0;
 
 	logic [15:0] mem [int];
 	logic [12:0] open_row [4];
@@ -62,6 +69,20 @@ module sdram_model(
 
 	// one burst output process per READ
 	task automatic do_burst(int b, logic [12:0] row, logic [9:0] col);
+		if (DATASHEET) begin
+			for (int k = 0; k < BL; k++) begin
+				logic [9:0] c;
+				c = {col[9:2], col[1:0] + k[1:0]};
+				#((k == 0) ? ((CL - 1) * TCK + T_OH + T_BD) : (TCK - (T_SAC - T_OH)));
+				dq_out = 16'hxxxx;
+				dq_oe = 1;
+				#(T_SAC - T_OH);
+				dq_out = rd_word(index(b, row, c));
+			end
+			#(TCK - (T_SAC - T_OH));
+			dq_oe = 0;
+			return;
+		end
 		for (int k = 0; k < BL; k++) begin
 			logic [9:0] c;
 			c = {col[9:2], col[1:0] + k[1:0]};

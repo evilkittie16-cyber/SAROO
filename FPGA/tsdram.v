@@ -566,6 +566,14 @@ module tsdram(
 	end
 
 
+	// [PIN_TIMING] The read data is registered in the SD_DQ input cells
+	// (FAST_INPUT_REGISTER in the .qsf) at the edge that used to capture it
+	// straight from the pins deep in the cache logic; the cache then takes it
+	// one clock later. Without this the pin-to-cache routing (9.6 ns at the
+	// slow corner) depended on placement and grew with the design: -2.5 ns
+	// setup slack against the SDRAM datasheet. RD_REG = the extra clock.
+	localparam RD_REG = 1;
+
 	reg[2:0] cl_count;
 	reg data_valid;
 
@@ -576,7 +584,7 @@ module tsdram(
 		end else begin
 			if(m_state==M_READ) begin
 				cl_count <= 1;
-			end else if(cl_count==tCL+BL) begin
+			end else if(cl_count==tCL+BL+RD_REG) begin
 				cl_count <= 0;
 			end else if(cl_count) begin
 				cl_count <= cl_count+1'b1;
@@ -588,19 +596,19 @@ module tsdram(
 	begin
 		if(reset==0) begin
 			data_valid <= 0;
-		end else if (cl_count==tCL) begin
+		end else if (cl_count==tCL+RD_REG) begin
 			data_valid <= 1;
-		end else if (cl_count==tCL+BL) begin
+		end else if (cl_count==tCL+BL+RD_REG) begin
 			data_valid <= 0;
 		end
 	end
 
-//	reg[15:0] cmd_dout;
-//	always @(posedge clk)
-//	begin
-//		cmd_dout <= sd_din;
-//	end
-	wire[15:0] cmd_dout = sd_din;
+	reg[15:0] sd_din_r;	// [PIN_TIMING] in the I/O cells
+	always @(posedge clk)
+	begin
+		sd_din_r <= sd_din;
+	end
+	wire[15:0] cmd_dout = sd_din_r;
 
 
 ///////////////////////////////////////////////////////
