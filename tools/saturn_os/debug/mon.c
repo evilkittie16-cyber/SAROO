@@ -631,23 +631,16 @@ static int rec_decode(u32 s, u16 op, u32 from, u32 to, u32 from2, u32 to2, memo_
 }
 
 /* the decoded store with these register values (r0-r15, gbr): 1 if it
-   wrote a VDP2 register, recorded */
+   wrote a VDP2 register. Not recorded: a trap can come late (held while
+   the game masks interrupts, a copy loop many times round since), and the
+   replay can't see that, so a wrong register got a wrong value (os43:
+   0xE0-0xFE). Only the store breakpoints, which are exact, record. */
 static int rec_apply(const memo_t *d, const u32 *r, u32 gbr)
 {
-    u32 a, v;
+    u32 a;
 
     a = (d->base < 16 ? r[(int)d->base] : gbr) - (u32)d->delta + d->x + (d->xreg >= 0 ? r[0] : 0u);
-    v = r[(int)d->vreg];
-    if ((a & 0x1FFFFE00u) != 0x05F80000u || (a & 0x1FFu) >= N_VREGS * 2u)
-        return 0;
-    if (d->lng)
-    {
-        rec_put(a, (u16)(v >> 16));
-        rec_put(a + 2, (u16)v);
-    }
-    else
-        rec_put(a, (u16)v);
-    return 1;
+    return (a & 0x1FFFFE00u) == 0x05F80000u && (a & 0x1FFu) < N_VREGS * 2u;
 }
 
 /* What was found for each trap PC (or that nothing was): games write their
@@ -754,7 +747,7 @@ static int rec_trap(const frame_t *f)               /* the store behind this tra
    address register reloaded before the trap lands), the store instructions
    around the trap get a breakpoint: when one is reached the registers are
    exact; the store is done by the debugger and the game goes on after it. */
-#define REC_FRAMES  3
+#define REC_FRAMES  4                               /* the first finds the stores, the rest record them exactly */
 #define MAX_SBP     32
 #define SBP_TRIES   8                               /* hits without a VDP2 write: taken out */
 u32         mon_rec_frames;                         /* counted down by vbi_entry (crt.S): 0 = stop */

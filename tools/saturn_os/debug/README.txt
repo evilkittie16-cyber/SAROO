@@ -27,11 +27,13 @@ game's start" on, it also stops at the game's first instruction. A crash
 The game's sound is muted while it is stopped. The debugger's screen uses
 12 KB of VDP2 RAM and 128 bytes of colour RAM, saved and put back when the
 game runs on. Most VDP2 registers can't be read (only TVMD and RAMCTL), so
-when the reset button is pressed the game runs on for 3 more frames while
-the debugger records its writes to them (the user break controller's
-channel B traps each CPU write; not SCU DMA), then stops at the start of
-its VBLANK handler. A store the trap can't explain gets a breakpoint, so
-the next frame shows its registers exactly (the debugger does the store).
+when the reset button is pressed the game runs on for 4 more frames while
+the debugger records its writes to them, then stops at the start of its
+VBLANK handler. The user break controller's channel B traps each CPU write
+(not SCU DMA); the stores just before the trap get a breakpoint, and when
+one is reached the debugger takes the exact address and value and does the
+store itself. Only those are recorded (a trap can come late, so what it
+shows isn't trusted).
 Recording all the time slowed games enough to spoil their picture. At a
 stop it also looks in work RAM for a copy of them (SGL games keep one).
 A store that copies a value from work RAM also tells where the game keeps it,
