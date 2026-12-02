@@ -471,15 +471,36 @@ static void read_1st(void)
    see saroo_dev.h). The menu fills it with its own copies, which live in low
    work RAM that a game is free to overwrite; this points the entries a running
    program may use at the resident copies (CS1) instead. Called when a game or
-   a BIN starts. 0x02000F40 = 'SR05': the table has these entries. */
+   a BIN starts. 0x02000F40 = 'SR05': the table is there; 0x02000F18 = API level. */
 void res_fill_table(void)
 {
 	*(u32*)(0x02000f04) = (u32)cdc_read_sector;
 	*(u32*)(0x02000f08) = (u32)read_file;
 	*(u32*)(0x02000f0c) = (u32)write_file;
 	*(u32*)(0x02000f10) = (u32)saroo_log;
+	*(u32*)(0x02000f14) = (u32)saroo_logf;
 	*(u32*)(0x02000f3c) = (u32)printk;
-	*(u32*)(0x02000f40) = 0x53523035;
+	*(u32*)(0x02000f18) = 1;		// API level: 1 = saroo_logf, crash dumps, FPGA timer free for programs
+	*(u32*)(0x02000f40) = 0x53523035;	// 'SR05': the table is there (kept for programs built against level 0)
+
+	// [PHASE5] crash dumps: point the master's and the slave's exception
+	// vectors (illegal instruction, illegal slot instruction, CPU / DMA
+	// address error) at crt0's entries -> exc_handle -> crash_dump. A program
+	// that installs its own handlers later replaces these.
+	{
+		extern void m_ginst_isr_entry(void), m_sinst_isr_entry(void), m_caddr_isr_entry(void), m_daddr_isr_entry(void);
+		extern void s_ginst_isr_entry(void), s_sinst_isr_entry(void), s_caddr_isr_entry(void), s_daddr_isr_entry(void);
+		u32 mvbr, svbr = 0x06000400;
+		__asm volatile ( "stc\tvbr,%0": "=r" (mvbr) );
+		*(u32*)(mvbr+ISR_GEN_INST*4)  = (u32)m_ginst_isr_entry;
+		*(u32*)(mvbr+ISR_SLOT_INST*4) = (u32)m_sinst_isr_entry;
+		*(u32*)(mvbr+ISR_CPU_ADDR*4)  = (u32)m_caddr_isr_entry;
+		*(u32*)(mvbr+ISR_DMA_ADDR*4)  = (u32)m_daddr_isr_entry;
+		*(u32*)(svbr+ISR_GEN_INST*4)  = (u32)s_ginst_isr_entry;
+		*(u32*)(svbr+ISR_SLOT_INST*4) = (u32)s_sinst_isr_entry;
+		*(u32*)(svbr+ISR_CPU_ADDR*4)  = (u32)s_caddr_isr_entry;
+		*(u32*)(svbr+ISR_DMA_ADDR*4)  = (u32)s_daddr_isr_entry;
+	}
 }
 
 int bios_cd_cmd(int type)

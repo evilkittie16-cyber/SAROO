@@ -88,6 +88,8 @@ void exc_handle(REGS *reg, int type)
 		printk("\n--------\n%s NMI!\n", (slave)?"Slave":"Master");
 		show_regs(reg);
 		debug_shell(reg);
+	}else{
+		crash_dump(reg, type|slave);	// [PHASE5] crash dump to /SAROO/saroo.log
 	}
 }
 

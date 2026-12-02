@@ -1,14 +1,21 @@
 /*******************************************************************
-* SAROO-DevTest 1.0: tests saroo_dev.h (SAROO phase 5) on hardware.
+* SAROO-DevTest 1.1: tests saroo_dev.h 2 (SAROO phase 5) on hardware.
 *
-* 1. finds the SAROO and its function table ('SR05' at 0x02000F40)
-* 2. appends a line to /SAROO/saroo.log
-* 3. writes a 512 KB pattern from low work RAM to /SAROO/DEVTEST.BIN, timed
-* 4. clears the buffer, reads the file back, timed, and checks every word
-* 5. writes 64 bytes at offset 1000 of the file and reads them back
-* 6. reads a file that isn't there (must fail, not hang)
-* 7. appends the results to the log
-* START runs it again (the speeds are averaged over the runs).
+*  1. SAROO and its function table ('SR05' at 0x02000F40)
+*  2. API level (1: saroo_logf, crash dumps, FRT left alone)
+*  3. append a line to /SAROO/saroo.log
+*  4. saroo_logf: a formatted line
+*  5. write a 512 KB pattern from low work RAM to /SAROO/DEVTEST.BIN, timed
+*  6. read it back, timed, and check every word
+*  7. write 64 bytes at offset 1000 and read them back
+*  8. read a missing file (must fail, not hang)
+*  9. saroo_time_us: 60 vblanks measured in microseconds (about 1000000)
+* 10. the SH-2 FRT: TCR set to a marker, a file read, TCR unchanged
+* 11. cart RAM size (32 MB with AA24, else 16)
+* 12. the results appended to the log
+* START runs it again. C crashes the program on purpose (a misaligned read):
+* the screen should turn red and /SAROO/saroo.log get a crash dump; then
+* reset the console.
 *
 * Public domain. Uses tools/saroo_dev/saroo_dev.h.
 *******************************************************************/
@@ -18,13 +25,21 @@
 #define BUF         ((unsigned int *)0x00200000u)  /* low work RAM, 1 MB, not used by this program */
 #define BUF_BYTES   (512u * 1024u)
 #define TEST_FILE   "/SAROO/DEVTEST.BIN"
+#define SH2_TCR     (*(volatile unsigned char *)0xFFFFFE16u)  /* FRT timer control */
+#define NTESTS      12
 
-enum { R_WAIT, R_PASS, R_FAIL, R_SKIP };
+enum { R_WAIT, R_PASS, R_FAIL };
 
-static int          res[7];
-static int          val[7];
-static unsigned int write_ms, read_ms, runs, total_w_kbs, total_r_kbs;
+static int          res[NTESTS];
+static int          val[NTESTS];
+static unsigned int write_ms, read_ms, runs, total_w_kbs, total_r_kbs, us_per_sec;
 static char         line[96];
+
+static const char *const names[NTESTS] =
+{
+    "SAROO + TABLE", "API LEVEL", "LOG APPEND", "LOGF", "WRITE 512KB", "READ + CHECK", "WRITE AT 1000",
+    "MISSING FILE", "TIMER 1S (US)", "FRT LEFT ALONE", "CART RAM (MB)", "LOG RESULTS"
+};
 
 static int text_len(const char *s)
 {
@@ -46,13 +61,19 @@ static unsigned int ms_since(unsigned int vbl)
     return (jo_core_get_vblank_count() - vbl) * 1000u / 60u;
 }
 
+static void set(int t, int pass, int v)
+{
+    res[t] = pass ? R_PASS : R_FAIL;
+    val[t] = v;
+}
+
 static void run_tests(void)
 {
     unsigned int    i, seed, vbl, bad;
     int             n;
     unsigned char   small[64];
 
-    for (i = 0; i < 7; i++)
+    for (i = 0; i < NTESTS; i++)
     {
         res[i] = R_WAIT;
         val[i] = 0;
@@ -60,32 +81,31 @@ static void run_tests(void)
     ++runs;
     seed = runs * 0x9E3779B9u;
 
-    /* 1 */
+    /* 1, 2 */
     if (!saroo_present())
     {
-        res[0] = R_FAIL;
-        val[0] = (SAROO_ID == 0x5253u) ? 1 : 0;
+        set(0, 0, SAROO_ID == 0x5253u);
         return;
     }
-    res[0] = R_PASS;
-    val[0] = (int)(SAROO_MAP & 7u);
+    set(0, 1, (int)(SAROO_MAP & 7u));
+    set(1, saroo_api_level() >= 1, saroo_api_level());
 
-    /* 2 */
-    jo_sprintf(line, "SAROO-DevTest run %u: start\n", runs);
+    /* 3, 4 */
+    jo_sprintf(line, "SAROO-DevTest 1.1 run %u: start\n", runs);
     n = saroo_log(line);
-    res[1] = (n == text_len(line)) ? R_PASS : R_FAIL;
-    val[1] = n;
+    set(2, n == text_len(line), n);
+    n = saroo_logf("  logf: %d %u %x %s %c %08x\n", -12, 34u, 0xBEEFu, "ok", 'Z', 0x1234u);
+    set(3, n > 0, n);                       /* "  logf: -12 34 beef ok Z 00001234\n" = 35 */
 
-    /* 3 */
+    /* 5 */
     for (i = 0; i < BUF_BYTES / 4; i++)
         BUF[i] = pattern(i, seed);
     vbl = jo_core_get_vblank_count();
     n = saroo_write_file(TEST_FILE, BUF, BUF_BYTES);
     write_ms = ms_since(vbl);
-    res[2] = (n == (int)BUF_BYTES) ? R_PASS : R_FAIL;
-    val[2] = n;
+    set(4, n == (int)BUF_BYTES, n);
 
-    /* 4 */
+    /* 6 */
     for (i = 0; i < BUF_BYTES / 4; i++)
         BUF[i] = 0;
     vbl = jo_core_get_vblank_count();
@@ -95,14 +115,13 @@ static void run_tests(void)
     for (i = 0; i < BUF_BYTES / 4; i++)
         if (BUF[i] != pattern(i, seed))
             ++bad;
-    res[3] = (n == (int)BUF_BYTES && bad == 0) ? R_PASS : R_FAIL;
-    val[3] = bad ? (int)bad : n;
+    set(5, n == (int)BUF_BYTES && bad == 0, bad ? (int)bad : n);
     if (write_ms)
         total_w_kbs += (BUF_BYTES / 1024u) * 1000u / write_ms;
     if (read_ms)
         total_r_kbs += (BUF_BYTES / 1024u) * 1000u / read_ms;
 
-    /* 5 */
+    /* 7 */
     for (i = 0; i < 64; i++)
         small[i] = (unsigned char)(i ^ seed);
     n = saroo_write_at(TEST_FILE, 1000, small, 64);
@@ -115,56 +134,73 @@ static void run_tests(void)
         for (i = 0; i < 64; i++)
             if (back[i] != small[i])
                 ++bad;
-        res[4] = (n == 64 && bad == 0) ? R_PASS : R_FAIL;
-        val[4] = bad ? (int)bad : n;
+        set(6, n == 64 && bad == 0, bad ? (int)bad : n);
     }
     else
+        set(6, 0, n);
+
+    /* 8 */
+    n = saroo_read_file("/SAROO/NO_SUCH_FILE.BIN", 0, 0, BUF);
+    set(7, n < 0, n);
+
+    /* 9: one second by the vblank count (NTSC 60 Hz) against the FPGA timer */
     {
-        res[4] = R_FAIL;
-        val[4] = n;
+        unsigned int t0, v0 = jo_core_get_vblank_count();
+
+        while (jo_core_get_vblank_count() == v0)
+            ;
+        v0 = jo_core_get_vblank_count();
+        t0 = saroo_time_us();
+        while (jo_core_get_vblank_count() - v0 < 60u)
+            ;
+        us_per_sec = saroo_time_us() - t0;
+        set(8, us_per_sec > 980000u && us_per_sec < 1020000u, (int)us_per_sec);
     }
 
-    /* 6 */
-    n = saroo_read_file("/SAROO/NO_SUCH_FILE.BIN", 0, 0, BUF);
-    res[5] = (n < 0) ? R_PASS : R_FAIL;
-    val[5] = n;
+    /* 10: the SAROO must not reprogram the SH-2 FRT during a file call */
+    {
+        unsigned char old = SH2_TCR, after;
 
-    /* 7 */
-    jo_sprintf(line, "  write %u ms, read %u ms (512 KB), check %s\n", write_ms, read_ms,
-               res[3] == R_PASS ? "ok" : "BAD");
-    n = saroo_log(line);
-    res[6] = (n == text_len(line)) ? R_PASS : R_FAIL;
-    val[6] = n;
+        SH2_TCR = (unsigned char)((old & 0xFCu) | 0x01u);   /* clock select bits: a marker */
+        n = saroo_read_file(TEST_FILE, 0, 64, small);
+        after = SH2_TCR;
+        SH2_TCR = old;
+        set(9, n == 64 && (after & 3u) == 1u, after & 3u);
+    }
+
+    /* 11 */
+    n = saroo_cart_ram_mb();
+    set(10, n == 16 || n == 32, n);
+
+    /* 12 */
+    n = saroo_logf("  write %u ms, read %u ms (512 KB), check %s, timer %u us/s, cart %d MB\n", write_ms, read_ms,
+                   res[5] == R_PASS ? "ok" : "BAD", us_per_sec, val[10]);
+    set(11, n > 0, n);
 }
-
-static const char *const names[7] =
-{
-    "SAROO + TABLE", "LOG APPEND", "WRITE 512KB", "READ + CHECK", "WRITE AT 1000", "MISSING FILE", "LOG RESULTS"
-};
 
 static void draw(void)
 {
     int i;
 
-    jo_printf(1, 1, "SAROO-DEVTEST 1.0        RUN %u", runs);
-    for (i = 0; i < 7; i++)
+    jo_printf(1, 1, "SAROO-DEVTEST 1.1        RUN %u", runs);
+    for (i = 0; i < NTESTS; i++)
     {
-        jo_printf(1, 3 + i, "%d %-15s", i + 1, names[i]);
+        jo_printf(1, 3 + i, "%2d %-15s", i + 1, names[i]);
         if (res[i] == R_PASS)
-            jo_printf_with_color(19, 3 + i, JO_COLOR_INDEX_Green, "PASS %-10d", val[i]);
+            jo_printf_with_color(20, 3 + i, JO_COLOR_INDEX_Green, "PASS %-10d", val[i]);
         else if (res[i] == R_FAIL)
-            jo_printf_with_color(19, 3 + i, JO_COLOR_INDEX_Red, "FAIL %-10d", val[i]);
+            jo_printf_with_color(20, 3 + i, JO_COLOR_INDEX_Red, "FAIL %-10d", val[i]);
         else
-            jo_printf(19, 3 + i, "-                ");
+            jo_printf(20, 3 + i, "-                ");
     }
-    jo_printf(1, 11, "MAP %u  (2 = PHASE 4 LAYOUT)       ", val[0]);
-    jo_printf(1, 13, "WRITE %5u MS  %4u KB/S       ", write_ms, write_ms ? (BUF_BYTES / 1024u) * 1000u / write_ms : 0u);
-    jo_printf(1, 14, "READ  %5u MS  %4u KB/S       ", read_ms, read_ms ? (BUF_BYTES / 1024u) * 1000u / read_ms : 0u);
+    jo_printf(1, 16, "MAP %u  (2 = PHASE 4 LAYOUT)       ", val[0]);
+    jo_printf(1, 17, "WRITE %5u MS  %4u KB/S       ", write_ms, write_ms ? (BUF_BYTES / 1024u) * 1000u / write_ms : 0u);
+    jo_printf(1, 18, "READ  %5u MS  %4u KB/S       ", read_ms, read_ms ? (BUF_BYTES / 1024u) * 1000u / read_ms : 0u);
     if (runs)
-        jo_printf(1, 15, "AVERAGE W %4u  R %4u KB/S      ", total_w_kbs / runs, total_r_kbs / runs);
-    jo_printf(1, 17, "FILES: /SAROO/DEVTEST.BIN");
-    jo_printf(1, 18, "       /SAROO/SAROO.LOG");
-    jo_printf(1, 20, "START: RUN AGAIN");
+        jo_printf(1, 19, "AVERAGE W %4u  R %4u KB/S      ", total_w_kbs / runs, total_r_kbs / runs);
+    jo_printf(1, 21, "LOG: /SAROO/SAROO.LOG");
+    jo_printf(1, 23, "START: RUN AGAIN");
+    jo_printf_with_color(1, 24, JO_COLOR_INDEX_Yellow, "C: CRASH ON PURPOSE (TEST DUMP)");
 }
 
 static void step(void)
@@ -173,6 +209,13 @@ static void step(void)
     {
         run_tests();
         jo_clear_screen();
+    }
+    if (jo_is_pad1_key_down(JO_KEY_C))
+    {
+        volatile unsigned int *odd = (volatile unsigned int *)0x06040002u;  /* not 4-byte aligned */
+
+        saroo_log("SAROO-DevTest: crashing on purpose (misaligned read at 06040002)\n");
+        val[0] = (int)*odd;                 /* CPU address error -> SAROO crash dump */
     }
 }
 

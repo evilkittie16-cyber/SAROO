@@ -5,6 +5,7 @@
  * and the resident code never calls into the menu (which a game overwrites).
  */
 
+#include <stdarg.h>
 #include "main.h"
 #include "smpc.h"
 #include "vdp2.h"
@@ -82,86 +83,53 @@ void stm32_puts(char *str)
 
 /**********************************************************/
 
-#if 0
+/* [PHASE5] Timeouts use the FPGA's free-running 1 us counter (0x2589700C),
+   read and never written: the SH-2's free-running timer (FRT) belongs to the
+   game or homebrew. The old code reprogrammed the FRT (TCR, FRC, FTCSR) at
+   every reset_timer(), so a program calling read_file() through the SAROO
+   table lost its own FRT timing. get_timer() = microseconds since the last
+   reset_timer(), as before (1 tick = 1 us). */
 const int HZ = 1000000;
+static u32 timer_base;
+
+static u32 ss_timer_now(void)
+{
+	u32 h1, h2, l;
+	do{		/* the two halves are separate bus reads: retry on a carry */
+		h1 = REG16(0x2589700c);
+		l  = REG16(0x2589700e);
+		h2 = REG16(0x2589700c);
+	}while(h1!=h2);
+	return (h1<<16) | l;
+}
 
 void reset_timer(void)
 {
-	SS_TIMER = 0;
+	timer_base = ss_timer_now();
 }
 
 u32 get_timer(void)
 {
-	return SS_TIMER;
+	return ss_timer_now() - timer_base;
 }
-
-#else
-
-const int HZ = 208496; /* for NTSC: 320 lines mode */
-static int timer_base;
-
-void reset_timer(void)
-{
-	timer_base = 0;
-	TCR = 0x02;
-	FRCH = 0;
-	FRCL = 0;
-}
-
-u32 get_timer(void)
-{
-	int s1, s2, th, tl;
-	while(1){
-		s1 = FTCSR&0x02;
-		th = FRCH;
-		tl = FRCL;
-		s2 = FTCSR&0x02;
-		if(s1==s2)
-			break;
-	}
-
-	th = (th<<8) | tl;
-	if(s2&0x02){
-		timer_base += 65536;
-		FTCSR = 0;
-	}
-
-	return timer_base+th;
-}
-
-#endif
 
 
 void usleep(u32 us)
 {
-	u32 now, end;
+	u32 start = ss_timer_now();
 
 	if(us==0)
 		us = 1;
-	end = (us*HZ)/1000000;
-
-	reset_timer();
-	while(1){
-		now = get_timer();
-		if(now>=end)
-			break;
-	}
+	while(ss_timer_now()-start < us);
 }
 
 void msleep(u32 ms)
 {
-	u32 now, end;
+	u32 start = ss_timer_now();
 
 	if(ms==0)
 		ms = 1;
-	end = (ms*HZ)/1000;
-
-	reset_timer();
-	while(1){
-		now = get_timer();
-		if(now>=end)
-			break;
-	}
+	while(ss_timer_now()-start < ms*1000);
 }
 
 /**********************************************************/
@@ -542,6 +510,67 @@ int write_file(char *name, int offset, int size, void *buf)
 int saroo_log(const char *text)
 {
 	return write_file("/SAROO/saroo.log", -2, strlen(text), (void*)text);
+}
+
+/* [PHASE5] printf-style saroo_log (max 255 characters per call). */
+int saroo_logf(const char *fmt, ...)
+{
+	static char lbuf[256];
+	va_list ap;
+
+	va_start(ap, fmt);
+	vsnprintf(lbuf, sizeof(lbuf), (char*)fmt, ap);
+	va_end(ap);
+	return saroo_log(lbuf);
+}
+
+/* [PHASE5] Crash dump. The SH-2 exception vectors for illegal instruction,
+   illegal slot instruction and CPU / DMA address error point here once a game
+   or BIN has started (res_fill_table). Colour 0 turns red, the registers, the
+   stack and the code at PC go to /SAROO/saroo.log, and the CPU stops. A
+   crash during an open CD transfer can't be logged (the FIFO belongs to it). */
+static int crash_addr_ok(u32 a)
+{
+	u32 b = a & 0x0fffffff;
+	if(a & 3)
+		return 0;
+	return (b>=0x00200000 && b<0x00300000) || (b>=0x06000000 && b<0x06100000) ||
+	       (b>=0x02000000 && b<0x05000000);
+}
+
+static void crash_words(const char *what, u32 a)
+{
+	u32 *p;
+	if(!crash_addr_ok(a))
+		return;
+	p = (u32*)(a | 0x20000000);	/* cache-through */
+	saroo_logf("%s %08x: %08x %08x %08x %08x %08x %08x %08x %08x\n", what, a,
+		p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]);
+}
+
+void crash_dump(REGS *r, int type)
+{
+	static int busy;
+	const char *name;
+	int t = type & 0x7f;
+
+	if(busy)
+		while(1);
+	busy = 1;
+	REG16(0x25f00000) = 0x001f;	/* colour 0 red: a visible "it crashed" */
+
+	name = (t==ISR_GEN_INST)? "ILLEGAL INSTRUCTION" : (t==ISR_SLOT_INST)? "ILLEGAL SLOT INSTRUCTION" :
+	       (t==ISR_CPU_ADDR)? "CPU ADDRESS ERROR" : (t==ISR_DMA_ADDR)? "DMA ADDRESS ERROR" : "EXCEPTION";
+	saroo_logf("\n*** CRASH: %s (%s CPU) ***\n", name, (type & 0x80)? "SLAVE" : "MASTER");
+	saroo_logf("PC =%08x PR =%08x SR =%08x GBR=%08x VBR=%08x\n", r->pc, r->pr, r->sr, r->gbr, r->vbr);
+	saroo_logf("R0 =%08x R1 =%08x R2 =%08x R3 =%08x\n", r->r0, r->r1, r->r2, r->r3);
+	saroo_logf("R4 =%08x R5 =%08x R6 =%08x R7 =%08x\n", r->r4, r->r5, r->r6, r->r7);
+	saroo_logf("R8 =%08x R9 =%08x R10=%08x R11=%08x\n", r->r8, r->r9, r->r10, r->r11);
+	saroo_logf("R12=%08x R13=%08x R14=%08x R15=%08x MACH=%08x MACL=%08x\n", r->r12, r->r13, r->r14, r->r15, r->mach, r->macl);
+	crash_words("STACK", r->r15);
+	crash_words("CODE ", (r->pc & ~3) - 8);
+	saroo_log("*** stopped ***\n");
+	while(1);
 }
 
 /**********************************************************/

@@ -221,9 +221,11 @@ extern int bios_type;
 
 extern const int HZ;
 
-#define MS2TICK(ms)  ( (ms) * HZ / 1000)
-#define TICK2MS(tk)  ( (tk) * 1000 / HZ)
-#define TICK2US(tk)  ( (tk) * 1000*1000 / HZ)
+/* [PHASE5] 1 tick = 1 us (FPGA timer, res_util.c); written so they can't
+   overflow 32 bits for long waits (MS2TICK(5000) = 5000000) */
+#define MS2TICK(ms)  ( (ms) * (HZ / 1000) )
+#define TICK2MS(tk)  ( (tk) / (HZ / 1000) )
+#define TICK2US(tk)  ( (tk) / (HZ / 1000000) )
 
 void reset_timer(void);
 u32 get_timer(void);
@@ -380,6 +382,9 @@ typedef struct {
 	u32     pc;
 	u32     sr;
 }REGS;
+
+int saroo_logf(const char *fmt, ...);	// [PHASE5] res_util.c
+void crash_dump(REGS *r, int type);	// [PHASE5] res_util.c
 
 
 u32 crc32(u8 *buf, int len, u32 crc);
