@@ -1,5 +1,5 @@
 /*******************************************************************
-* Saturn OS kernel 0.2 (phase 4): the desktop.
+* Saturn OS kernel 0.3 (phase 4): the desktop, with a pointer.
 *
 * Loaded by the boot loader from KERNEL.BIN on /SAROO/DISK.VHD (the SAROO
 * starts it at power-on and reset, phase 3). The desktop holds three icons:
@@ -10,7 +10,10 @@
 *               with the drawer open on the same game (STATE.CFG)
 *   SAROO       resets into the SAROO's own menu
 *
-*   D-pad  move    A  open / boot    B  close    L/R  category or page
+*   The pad's d-pad (or a Shuttle Mouse in port 1) moves the pointer.
+*   A / left button: click to select, click again to open or boot.
+*   B, C / right button: close the window (or back to the parent folder).
+*   [X] in a window's title line closes it, <PREV NEXT> turn pages, L/R too.
 *
 * Cover icons are made once from the SAROO's covers and cached in ICONS.DAT.
 * Public domain. FatFs R0.15 (C) ChaN, BSD-style licence (ff.c).
@@ -19,7 +22,7 @@
 #include "saroo_dev.h"
 #include "ff.h"
 
-#define VERSION     "0.2"
+#define VERSION     "0.3"
 
 /* screen: 352 x 224, text 44 x 28 */
 #define SCR_W       352
@@ -75,6 +78,11 @@ static int          frame_id, slot_id[PAGE], slot_shown[PAGE];
 static char         gname[MAX_GAMES][NAME_LEN];
 static int          level, categories, category, ngames, gcur, gpage = -1;
 static char         status[44];
+
+/* pointer */
+static jo_color     ptr_px[16 * 16];
+static int          ptr_id, ptr_x = 176, ptr_y = 112, held, mouse, last_mx, last_my;
+static int          click_item = -1, click_age = 99;
 
 /* ------------------------------------------------------------------ */
 
@@ -162,6 +170,24 @@ static void make_icons(void)
         jo_img img = { FR_W, FR_H, frame_px };
 
         frame_id = jo_sprite_add(&img);
+    }
+
+    {                                               /* the pointer: white arrow, black edge */
+        static const char *const arrow[16] =
+        {
+            "X...............", "XX..............", "XWX.............", "XWWX............",
+            "XWWWX...........", "XWWWWX..........", "XWWWWWX.........", "XWWWWWWX........",
+            "XWWWWWWWX.......", "XWWWWWXXXX......", "XWWXWWX.........", "XWX.XWWX........",
+            "XX..XWWX........", "X....XWWX.......", ".....XWWX.......", "......XX........"
+        };
+        int x, y;
+        jo_img img = { 16, 16, ptr_px };
+
+        for (y = 0; y < 16; y++)
+            for (x = 0; x < 16; x++)
+                ptr_px[y * 16 + x] = arrow[y][x] == 'X' ? JO_COLOR_RGB(8, 8, 8) :
+                                     arrow[y][x] == 'W' ? JO_COLOR_RGB(255, 255, 255) : clear;
+        ptr_id = jo_sprite_add(&img);
     }
 
     rect(slot_px, TH_W, 0, 0, TH_W, TH_H, JO_COLOR_RGB(60, 60, 70));
@@ -399,7 +425,7 @@ static void draw_desktop(void)
         int y = 24 + i * 56;
 
         jo_sprite_draw3D(icon_id[i], CX(16, ICON), CY(y, ICON), 500);
-        if (mode == DESK && i == desk_sel)
+        if (i == desk_sel)
             jo_sprite_draw3D(frame_id, CX(4, FR_W), CY(y - 4, FR_H), 510);
         jo_printf_with_color(1, (y + 40) / 8, (mode == DESK && i == desk_sel) ? JO_COLOR_INDEX_Yellow : JO_COLOR_INDEX_White,
                              "%-9s", icon_name[i]);
@@ -423,7 +449,9 @@ static void draw_disk(void)
         else
             jo_printf(12, 5 + i, "%-31s", "");
     }
-    jo_printf(12, 24, "A:OPEN FOLDER  B:BACK/CLOSE");
+    jo_printf(40, 1, "[X]");
+    jo_printf(30, 24, "<PREV  NEXT>");
+    jo_printf(12, 26, "CLICK TWICE: OPEN FOLDER  B: BACK");
 }
 
 static void draw_games(void)
@@ -452,13 +480,18 @@ static void draw_games(void)
                              "%-6s", cut(gname[g], 6));
     }
     jo_printf(8, 23, "%-36s", ngames ? cut(gname[gcur], 36) : "NO GAMES FOUND");
-    jo_printf(8, 24, "PAGE %d/%d  %-24s", gcur / PAGE + 1, (ngames + PAGE - 1) / PAGE, status);
-    jo_printf(8, 26, categories > 1 ? "A:BOOT  B:CLOSE  L/R:CATEGORY" : "A:BOOT  B:CLOSE  L/R:PAGE    ");
+    jo_printf(40, 1, "[X]");
+    jo_printf(8, 24, "PAGE %d/%d            ", gcur / PAGE + 1, (ngames + PAGE - 1) / PAGE);
+    jo_printf(30, 24, "<PREV  NEXT>");
+    jo_printf(8, 25, "%-36s", status);
+    jo_printf(8, 26, categories > 1 ? "CLICK TWICE: BOOT  L/R: CATEGORY" : "CLICK TWICE: BOOT  B: CLOSE     ");
 }
 
 static void draw(void)
 {
     jo_printf(0, 0, "SATURN OS %s  %-11s BOOT %-5d", VERSION, mounted ? label : "NO DISK", boots);
+    if (mode == DESK)
+        jo_printf(8, 27, "CLICK AN ICON TWICE TO OPEN IT  ");
     draw_desktop();
     if (mode == DISK)
         draw_disk();
@@ -466,10 +499,100 @@ static void draw(void)
         draw_games();
     else if (status[0])
         jo_printf(8, 26, "%-36s", status);
+    jo_sprite_draw3D(ptr_id, CX(ptr_x, 16), CY(ptr_y, 16), 400);   /* last: on top */
 }
 
 /* ------------------------------------------------------------------ */
-/* input */
+/* input: a pointer moved by the d-pad or a Shuttle Mouse. A / left button
+   clicks (a second click on the same thing within half a second opens it),
+   B, C / right button go back. The mouse's left button is the pad's A bit,
+   its right button the C bit, so one check serves both. */
+
+enum { HIT_NONE = -1, HIT_CLOSE = 1000, HIT_PREV, HIT_NEXT, HIT_DESK = 2000, HIT_GAME = 3000, HIT_FILE = 6000 };
+
+static int inside(int x, int y, int w, int h)
+{
+    return ptr_x >= x && ptr_x < x + w && ptr_y >= y && ptr_y < y + h;
+}
+
+static int hit(void)
+{
+    int i;
+
+    for (i = 0; i < N_ICONS; i++)
+        if (inside(4, 20 + i * 56, 56, 56))
+            return HIT_DESK + i;
+    if (mode != DESK)
+    {
+        if (inside(320, 8, 24, 8))                  /* [X] */
+            return HIT_CLOSE;
+        if (inside(240, 192, 40, 8))                /* <PREV */
+            return HIT_PREV;
+        if (inside(296, 192, 40, 8))                /* NEXT> */
+            return HIT_NEXT;
+    }
+    if (mode == GAMES)
+        for (i = 0; i < PAGE; i++)
+        {
+            int g = slot_shown[i], x = 64 + (i % 5) * 56, y = 24 + (i / 5) * 80;
+
+            if (g >= 0 && inside(x - 4, y - 4, 56, 80))
+                return HIT_GAME + g;
+        }
+    if (mode == DISK)
+        for (i = 0; i < 18; i++)
+            if (ftop + i < nfiles && inside(96, (5 + i) * 8, 248, 8))
+                return HIT_FILE + ftop + i;
+    return HIT_NONE;
+}
+
+static void move_pointer(void)
+{
+    jo_gamepad_type type = jo_get_input_type(0);
+    int sp;
+
+    if (type == JoShuttleMouse || type == JoRegularMouse)
+    {
+        int mx = jo_get_mouse_pos_x(0), my = jo_get_mouse_pos_y(0);
+
+        if (!mouse)
+        {
+            last_mx = mx;
+            last_my = my;
+            mouse = 1;
+        }
+        ptr_x += mx - last_mx;
+        ptr_y += my - last_my;
+        last_mx = mx;
+        last_my = my;
+    }
+    else
+    {
+        mouse = 0;
+        if (jo_is_pad1_key_pressed(JO_KEY_LEFT) || jo_is_pad1_key_pressed(JO_KEY_RIGHT) ||
+            jo_is_pad1_key_pressed(JO_KEY_UP) || jo_is_pad1_key_pressed(JO_KEY_DOWN))
+            ++held;
+        else
+            held = 0;
+        sp = held < 6 ? 1 : held < 20 ? 3 : 6;      /* faster the longer it is held */
+        if (jo_is_pad1_key_pressed(JO_KEY_LEFT))
+            ptr_x -= sp;
+        if (jo_is_pad1_key_pressed(JO_KEY_RIGHT))
+            ptr_x += sp;
+        if (jo_is_pad1_key_pressed(JO_KEY_UP))
+            ptr_y -= sp;
+        if (jo_is_pad1_key_pressed(JO_KEY_DOWN))
+            ptr_y += sp;
+    }
+    if (ptr_x < 0)
+        ptr_x = 0;
+    if (ptr_x > SCR_W - 2)
+        ptr_x = SCR_W - 2;
+    if (ptr_y < 0)
+        ptr_y = 0;
+    if (ptr_y > SCR_H - 2)
+        ptr_y = SCR_H - 2;
+}
 
 static void open_games(int cat, int game)
 {
@@ -495,89 +618,133 @@ static void close_window(void)
     jo_clear_screen();
 }
 
+static void open_icon(int i)
+{
+    if (mode == GAMES && i != I_GAMES)
+        save_state(0);
+    if (i == I_DISK)
+    {
+        if (!mounted)
+        {
+            set_status("NO DISK.VHD");
+            return;
+        }
+        read_dir();
+        mode = DISK;
+        jo_clear_screen();
+    }
+    else if (i == I_GAMES)
+    {
+        if (mode != GAMES)
+            open_games(0, 0);
+    }
+    else
+    {
+        save_state(0);
+        saroo_logf("Saturn OS %s: to the SAROO menu\n", VERSION);
+        saroo_reboot_to_menu();
+        set_status("NEEDS THE AUTO-BOOT FIRMWARE");
+    }
+}
+
+static void page(int dir)
+{
+    if (mode == GAMES)
+    {
+        gcur += dir * PAGE;
+        if (gcur >= ngames)
+            gcur = ngames ? ngames - 1 : 0;
+        if (gcur < 0)
+            gcur = 0;
+    }
+    else if (mode == DISK)
+    {
+        ftop += dir * 18;
+        if (ftop > nfiles - 18)
+            ftop = nfiles > 18 ? nfiles - 18 : 0;
+        if (ftop < 0)
+            ftop = 0;
+        fcur = ftop;
+        jo_clear_screen();
+    }
+}
+
+static void back(void)
+{
+    if (mode == DISK && path[0] && !(path[0] == '/' && path[1] == 0) && f_chdir("..") == FR_OK)
+    {
+        read_dir();
+        jo_clear_screen();
+    }
+    else if (mode != DESK)
+        close_window();
+}
+
+static void boot_game(void)
+{
+    save_state(1);
+    saroo_logf("Saturn OS %s: booting %s\n", VERSION, gname[gcur]);
+    jo_printf(8, 25, "BOOTING...                          ");
+    saroo_boot_game(category, gcur);
+    set_status("BOOT FAILED");
+}
+
 static void step(void)
 {
-    if (mode == DESK)
+    int h, twice;
+
+    move_pointer();
+    if (click_age < 99)
+        ++click_age;
+    if (jo_is_input_key_down(0, JO_KEY_B) || jo_is_input_key_down(0, JO_KEY_C))
     {
-        if (jo_is_pad1_key_down(JO_KEY_DOWN) && desk_sel + 1 < N_ICONS)
-            ++desk_sel;
-        if (jo_is_pad1_key_down(JO_KEY_UP) && desk_sel > 0)
-            --desk_sel;
-        if (jo_is_pad1_key_down(JO_KEY_A))
-        {
-            if (desk_sel == I_DISK && mounted)
-            {
-                read_dir();
-                mode = DISK;
-                jo_clear_screen();
-            }
-            else if (desk_sel == I_DISK)
-                set_status("NO DISK.VHD");
-            else if (desk_sel == I_GAMES)
-                open_games(0, 0);
-            else if (desk_sel == I_SAROO)
-            {
-                save_state(0);
-                saroo_logf("Saturn OS %s: to the SAROO menu\n", VERSION);
-                saroo_reboot_to_menu();
-                set_status("NEEDS THE AUTO-BOOT FIRMWARE");
-            }
-        }
+        back();
         return;
     }
-    if (mode == DISK)
-    {
-        if (jo_is_pad1_key_down(JO_KEY_DOWN) && fcur + 1 < nfiles && ++fcur >= ftop + 18)
-            ++ftop;
-        if (jo_is_pad1_key_down(JO_KEY_UP) && fcur > 0 && --fcur < ftop)
-            --ftop;
-        if (jo_is_pad1_key_down(JO_KEY_A) && nfiles > 0 && files[fcur].dir && f_chdir(files[fcur].name) == FR_OK)
-        {
-            read_dir();
-            jo_clear_screen();
-        }
-        if (jo_is_pad1_key_down(JO_KEY_B))
-        {
-            if (path[0] && !(path[0] == '/' && path[1] == 0) && f_chdir("..") == FR_OK)
-            {
-                read_dir();
-                jo_clear_screen();
-            }
-            else
-                close_window();
-        }
-        return;
-    }
-    /* GAMES */
-    if (jo_is_pad1_key_down(JO_KEY_RIGHT) && gcur + 1 < ngames)
-        ++gcur;
-    if (jo_is_pad1_key_down(JO_KEY_LEFT) && gcur > 0)
-        --gcur;
-    if (jo_is_pad1_key_down(JO_KEY_DOWN))
-        gcur = (gcur + 5 < ngames) ? gcur + 5 : (ngames ? ngames - 1 : 0);
-    if (jo_is_pad1_key_down(JO_KEY_UP))
-        gcur = (gcur >= 5) ? gcur - 5 : 0;
-    if (categories > 1 && (jo_is_pad1_key_down(JO_KEY_R) || jo_is_pad1_key_down(JO_KEY_L)))
+    if (mode == GAMES && categories > 1 && (jo_is_pad1_key_down(JO_KEY_R) || jo_is_pad1_key_down(JO_KEY_L)))
     {
         open_games((category + (jo_is_pad1_key_down(JO_KEY_R) ? 1 : categories - 1)) % categories, 0);
         return;
     }
-    if (categories <= 1 && jo_is_pad1_key_down(JO_KEY_R))
-        gcur = (gcur + PAGE < ngames) ? gcur + PAGE : (ngames ? ngames - 1 : 0);
-    if (categories <= 1 && jo_is_pad1_key_down(JO_KEY_L))
-        gcur = (gcur >= PAGE) ? gcur - PAGE : 0;
-    if (jo_is_pad1_key_down(JO_KEY_A) && ngames > 0)
-    {
-        save_state(1);
-        saroo_logf("Saturn OS %s: booting %s\n", VERSION, gname[gcur]);
-        jo_printf(8, 24, "BOOTING...                          ");
-        saroo_boot_game(category, gcur);
-        set_status("BOOT FAILED");
-    }
-    if (jo_is_pad1_key_down(JO_KEY_B))
-        close_window();
-}
+    if (jo_is_pad1_key_down(JO_KEY_R))
+        page(1);
+    if (jo_is_pad1_key_down(JO_KEY_L))
+        page(-1);
+    if (!jo_is_input_key_down(0, JO_KEY_A))
+        return;
 
+    h = hit();
+    twice = (h != HIT_NONE && h == click_item && click_age < 30);
+    click_item = twice ? -1 : h;                    /* a third click starts again */
+    click_age = 0;
+    if (h == HIT_CLOSE)
+        close_window();
+    else if (h == HIT_PREV)
+        page(-1);
+    else if (h == HIT_NEXT)
+        page(1);
+    else if (h >= HIT_DESK && h < HIT_DESK + N_ICONS)
+    {
+        desk_sel = h - HIT_DESK;
+        if (twice)
+            open_icon(desk_sel);
+    }
+    else if (h >= HIT_GAME && h < HIT_GAME + MAX_GAMES)
+    {
+        gcur = h - HIT_GAME;
+        if (twice)
+            boot_game();
+    }
+    else if (h >= HIT_FILE && h < HIT_FILE + 200)
+    {
+        fcur = h - HIT_FILE;
+        if (twice && files[fcur].dir && f_chdir(files[fcur].name) == FR_OK)
+        {
+            read_dir();
+            jo_clear_screen();
+        }
+    }
+}
 /* ------------------------------------------------------------------ */
 
 static void count_boot(void)
