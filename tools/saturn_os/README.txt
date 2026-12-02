@@ -15,3 +15,8 @@ cd/0.bin is KERNEL.BIN:
   python mkdisk.py create DISK.VHD
   python mkdisk.py put DISK.VHD KERNEL.BIN <kernel>\cd\0.bin
 Copy DISK.VHD to /SAROO/ and BOOT@200000.BIN to /SAROO/BIN/ on the SD card.
+
+Auto-boot (phase 3, ssfirm with API level 2 + auto-boot): /SAROO/autoboot.txt
+holding the line BOOT@200000.BIN makes power-on and every reset start the OS.
+Hold START at power-on or reset for the SAROO menu; delete the file to turn
+auto-boot off.

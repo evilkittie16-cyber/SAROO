@@ -535,14 +535,14 @@ static void page_update(int up)
 }
 
 
-int run_binary(int index, int run)
+/* [OS] starts /SAROO/BIN/<name> (name@ADDR: load address in hex, else
+   0x06004000); returns only on an error */
+static int run_bin_name(char *name, int run)
 {
-	int *disc_path = (int *)(IMGINFO_ADDR+0x04);
-	char *path_str = (char*)(IMGINFO_ADDR);
 	char bin_name[128];
 	int load_addr = 0x06004000;
 
-	sprintf(bin_name, "/SAROO/BIN/%s", path_str + LE32(&disc_path[index]));
+	sprintf(bin_name, "/SAROO/BIN/%s", name);
 	char *p = strchr(bin_name, '@');
 	if(p){
 		load_addr = strtoul(p+1, NULL, 16, NULL);
@@ -566,6 +566,52 @@ int run_binary(int index, int run)
 		printk("Load to %08x ...\n", load_addr);
 	}
 
+	return 0;
+}
+
+int run_binary(int index, int run)
+{
+	int *disc_path = (int *)(IMGINFO_ADDR+0x04);
+	char *path_str = (char*)(IMGINFO_ADDR);
+
+	return run_bin_name(path_str + LE32(&disc_path[index]), run);
+}
+
+
+/* [OS] Auto-boot: /SAROO/autoboot.txt names a file in /SAROO/BIN (its first
+   line, e.g. BOOT@200000.BIN) to start at power-on and at every reset instead
+   of the menu. Holding START shows the menu; no file, or an empty one, turns
+   it off. */
+static int autoboot_name(char *name, int size)
+{
+	int i, n = read_file("/SAROO/autoboot.txt", 0, size-1, name);
+	if(n<=0)
+		return 0;
+	name[n] = 0;
+	for(i=0; name[i]; i++){
+		if(name[i]=='\r' || name[i]=='\n'){
+			name[i] = 0;
+			break;
+		}
+	}
+	while(i>0 && name[i-1]==' ')
+		name[--i] = 0;
+	return name[0]!=0;
+}
+
+/* START held on either pad (up to 0.4 s to get a reading) */
+static int start_held(void)
+{
+	int pad;
+	u32 t0;
+
+	reset_timer();
+	t0 = get_timer();
+	while(get_timer()-t0 < MS2TICK(400)){
+		pad = pad_read();
+		if(pad>=0)
+			return (pad & PAD_START)!=0;
+	}
 	return 0;
 }
 
@@ -1058,6 +1104,17 @@ int _main(void)
 			retv = bios_cd_cmd(0);
 		printk("boot request failed: %d\n", retv);
 		blk_cmd(SSCMD_LISTDISC, 0, 5000, NULL);	/* back to the menu's list */
+	}else{
+		char name[64];
+		if(autoboot_name(name, sizeof(name))){
+			if(start_held()){
+				printk("auto-boot %s: START held, menu\n", name);
+			}else{
+				printk("auto-boot: %s\n", name);
+				int retv = run_bin_name(name, 1);
+				printk("auto-boot %s failed: %d\n", name, retv);
+			}
+		}
 	}
 
 	if((debug_flag&0x0003)==0x0003){
