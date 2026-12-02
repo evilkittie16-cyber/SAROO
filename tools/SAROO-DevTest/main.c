@@ -223,16 +223,6 @@ static void step(void)
         unsigned int odd = 0x06040002u + (runs & 0u);   /* not 4-byte aligned, known only at run time */
         unsigned int v;
 
-        {
-            unsigned int vbr;
-            volatile unsigned int *vec;
-
-            __asm__ volatile ("stc vbr, %0" : "=r" (vbr));
-            vec = (volatile unsigned int *)vbr;
-            /* the SAROO's handlers live in its resident code at 0x04xxxxxx */
-            saroo_logf("SAROO-DevTest 1.4: VBR %08x, vectors 4 %08x 6 %08x 9 %08x 10 %08x\n",
-                       vbr, vec[4], vec[6], vec[9], vec[10]);
-        }
         saroo_log("SAROO-DevTest 1.4: crashing on purpose (mov.l from 06040002)\n");
         /* 1.2: a real 32-bit load; 1.1's C read was split into two 16-bit
            reads by the compiler, so nothing crashed */

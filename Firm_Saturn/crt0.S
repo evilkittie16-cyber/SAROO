@@ -260,7 +260,7 @@ common_exc_handle:
 	mov.l   r13, @-r15
 	mov.l   r14, @-r15
 	mov		r15, r1
-	add		#0x48, r1
+	add		#0x44, r1	! [PHASE5] r15 before the exception: 15 pushes + PC, SR
 	mov.l   r1,  @-r15
 	sts.l	macl,@-r15
 	sts.l	mach,@-r15
