@@ -96,7 +96,10 @@ int dbg_last_stop(char *buf, int size)
     if (s[2 + 24 + 16 + 72])
         p += jo_sprintf(p, "GAME'S COPY OF THEM AT %08X: USED FOR THE ONES THAT DON'T READ BACK, RESTORED ON RUN\r\n", s[2 + 24 + 16 + 72]);
     else if (!s[2 + 24 + 15])
-        p += jo_sprintf(p, "NO COPY OF THEM FOUND IN WORK RAM: ONLY TVMD AND RAMCTL RESTORED ON RUN\r\n");
+        p += jo_sprintf(p, "NO COPY OF THEM FOUND IN WORK RAM\r\n");
+    /* then: the registers the game was seen writing (these beat the copy), and its writes */
+    p += jo_sprintf(p, "RECORDED FROM THE GAME'S WRITES: %u REGISTERS, %u WRITES\r\n",
+                    s[2 + 24 + 16 + 72 + 1], s[2 + 24 + 16 + 72 + 2]);
     {
         const volatile unsigned short *v = (const volatile unsigned short *)(SNAP_BASE + (2 + 24 + 16) * 4);
         int r, k;

@@ -54,7 +54,7 @@
 #include "snd.h"
 #include "dbg.h"
 
-#define VERSION     "0.25"
+#define VERSION     "0.26"
 
 /* screen: 320 or 352 x 224 or 240 (Settings), text cells of 8 x 8: up to 44 x 30 */
 #define COLS_MAX    44

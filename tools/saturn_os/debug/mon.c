@@ -58,6 +58,7 @@ typedef struct
     u32  vreadable;                                 /* the VDP2 registers read back (1), or not (0) */
     u16  vregs[0x90];                               /* the VDP2 registers as read at the stop (or from the game's copy) */
     u32  vcopy;                                     /* where the game's copy was found (0: none) */
+    u32  nrec, nrec_writes;                         /* VDP2 registers seen written by the game, and the writes */
 } snap_t;
 
 #define SNAP        ((volatile snap_t *)0x223BF000u)
@@ -399,6 +400,89 @@ static void find_copy(void)
                 vregs[k] = R16(vcopy + (u32)k * 2);
 }
 
+/* The game's own writes to the VDP2 registers, recorded as it makes them:
+   the user break controller's channel B traps every CPU write to the
+   registers (while no watch is set), and the store instruction just before
+   the trap gives the address and value. Writes by SCU DMA, or by the slave
+   CPU, aren't seen. */
+static u16  rec[N_VREGS];
+static u32  rec_have[(N_VREGS + 31) / 32];
+static int  nrec;                                   /* registers recorded */
+static u32  nrec_writes;                            /* traps taken */
+
+static void rec_put(u32 a, u16 v)
+{
+    u32 o = (a & 0x1FFu) / 2;
+
+    if ((a & 0x1FFFFE00u) != 0x05F80000u || o >= N_VREGS)
+        return;
+    if (!(rec_have[o >> 5] & (1u << (o & 31))))
+    {
+        rec_have[o >> 5] |= 1u << (o & 31);
+        nrec++;
+    }
+    rec[o] = v;
+}
+
+static int rec_store(const frame_t *f, u32 pc)      /* 1: a word or long store to the VDP2 registers at pc */
+{
+    u16 op;
+    u32 n, m, a, v;
+    int lng;
+
+    if (!readable(pc) || (pc & 1))
+        return 0;
+    op = CODE(pc);
+    n = (op >> 8) & 15;
+    m = (op >> 4) & 15;
+    v = f->r[m];
+    switch (op >> 12)
+    {
+    case 0x2:                                       /* mov.w/l Rm,@Rn and @-Rn (Rn already decremented) */
+        if ((op & 15) != 1 && (op & 15) != 2 && (op & 15) != 5 && (op & 15) != 6)
+            return 0;
+        a = f->r[n];
+        lng = (op & 15) == 2 || (op & 15) == 6;
+        break;
+    case 0x0:                                       /* mov.w/l Rm,@(R0,Rn) */
+        if ((op & 15) != 5 && (op & 15) != 6)
+            return 0;
+        a = f->r[0] + f->r[n];
+        lng = (op & 15) == 6;
+        break;
+    case 0x1:                                       /* mov.l Rm,@(disp,Rn) */
+        a = f->r[n] + (op & 15u) * 4;
+        lng = 1;
+        break;
+    case 0x8:                                       /* mov.w R0,@(disp,Rn) */
+        if (n != 1)
+            return 0;
+        a = f->r[m] + (op & 15u) * 2;
+        v = f->r[0];
+        lng = 0;
+        break;
+    case 0xC:                                       /* mov.w/l R0,@(disp,GBR) */
+        if (n != 1 && n != 2)
+            return 0;
+        lng = n == 2;
+        a = f->gbr + (op & 255u) * (lng ? 4u : 2u);
+        v = f->r[0];
+        break;
+    default:
+        return 0;
+    }
+    if ((a & 0x1FFFFE00u) != 0x05F80000u)
+        return 0;
+    if (lng)
+    {
+        rec_put(a, (u16)(v >> 16));
+        rec_put(a + 2, (u16)v);
+    }
+    else
+        rec_put(a, (u16)v);
+    return 1;
+}
+
 static void screen_on(void)
 {
     u32 i;
@@ -409,6 +493,9 @@ static void screen_on(void)
             vregs[i] = VREG(i * 2);
         if (vreadable <= 0)
             find_copy();
+        for (i = 1; i < N_VREGS; i++)               /* what the game wrote beats the copy (not TVMD, RAMCTL, the status: read) */
+            if (i != 7 && (i < 2 || i > 5) && (rec_have[i >> 5] & (1u << (i & 31))))
+                vregs[i] = rec[i];
         for (i = 0; i < SAVE_LEN / 2; i++)
             save_vram[i] = R16(VRAM + SAVE_OFF + i * 2);
         for (i = 0; i < CRAM_LEN / 2; i++)
@@ -442,7 +529,7 @@ static void screen_off(void)
         R16(VRAM + SAVE_OFF + i * 2) = save_vram[i];
     for (i = 0; i < CRAM_LEN / 2; i++)
         R16(0x25F00000u + CRAM_OFF + i * 2) = save_cram[i];
-    if (vreadable > 0 || vcopy)                     /* the game's own values back, only where the screen wrote; the mode last */
+    if (vreadable > 0 || vcopy || nrec)             /* the game's own values back, only where the screen wrote; the mode last */
     {
         for (i = 0; i < (u32)N_SREGS; i++)
             VREG(sregs[i][0]) = vregs[sregs[i][0] / 2];
@@ -722,8 +809,12 @@ static void ubc_apply(void)
         BAMRB = 7;
         BBRB = 0x0068;
     }
-    else
-        BBRB = 0;
+    else                                            /* or: any CPU write to the VDP2 registers, recorded */
+    {
+        BARB = 0x25F80000u;
+        BAMRB = 0x200001FFu;                        /* 0x05F8/0x25F8, the first 0x200 bytes */
+        BBRB = 0x0068;
+    }
     BRCR = brcr;
 }
 
@@ -865,6 +956,17 @@ static void draw(const frame_t *f)
     {
         if (vreadable > 0)
             p = s_cpy(b, "VDP2 REGISTERS: READ BACK");
+        else if (nrec)                              /* how many the game was seen writing, then the copy */
+        {
+            p = s_cpy(b, "VDP2: ");
+            p = s_dec(p, nrec);
+            p = s_cpy(p, " RECORDED");
+            if (vcopy)
+            {
+                p = s_cpy(p, ", COPY ");
+                p = s_hex(p, vcopy, 8);
+            }
+        }
         else if (vcopy)
         {
             p = s_cpy(b, "VDP2 REGISTERS: GAME COPY AT ");
@@ -1196,6 +1298,8 @@ static void snapshot(const frame_t *f)
     for (i = 0; i < 0x90; i++)
         s->vregs[i] = vregs[i];
     s->vcopy = vcopy;
+    s->nrec = (u32)nrec;
+    s->nrec_writes = nrec_writes;
     s->magic = SNAP_MAGIC;
 }
 
@@ -1228,6 +1332,7 @@ void mon_install(u32 vbr)
             bps_insert();
         }
     }
+    ubc_apply();                                    /* the VDP2 register writes recorded from the start */
 }
 
 /* from crt.S, with the game's state in f */
@@ -1238,6 +1343,18 @@ void mon_main(frame_t *f)
 
     mon_busy = 1;
     ubc_off();
+    if (f->type == 12 && (brcr & 0x0080) && !watch_on)  /* the game wrote a VDP2 register: noted, and on */
+    {
+        if (!rec_store(f, f->pc - 2))
+            rec_store(f, f->pc - 4);
+        nrec_writes++;
+        if (!(ubc_step && (brcr & 0x8000)))
+        {
+            ubc_apply();
+            mon_busy = 0;
+            return;
+        }
+    }
     if (f->type == 4 && CODE(f->pc) != BP_OP && f->pc >= 2 && patchable(f->pc - 2) && CODE(f->pc - 2) == BP_OP)
         f->pc -= 2;                                 /* (if the CPU saved the address after it) */
     was_tmp = tmps_remove(f->pc);

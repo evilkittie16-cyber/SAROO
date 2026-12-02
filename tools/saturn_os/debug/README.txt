@@ -27,10 +27,12 @@ game's start" on, it also stops at the game's first instruction. A crash
 The game's sound is muted while it is stopped. The debugger's screen uses
 12 KB of VDP2 RAM and 128 bytes of colour RAM, saved and put back when the
 game runs on. Most VDP2 registers can't be read (only TVMD and RAMCTL), so
-at a stop the debugger looks in work RAM for the game's own copy of them
-(SGL games keep one), matched by those two values; if it finds one it puts
-all the registers back from it when the game runs on (VDP2 view, and
-DEBUG.LOG, say where it was found).
+the debugger records the game's own writes to them from its start (the user
+break controller's channel B traps each CPU write; not SCU DMA). At a stop
+it also looks in work RAM for a copy of them (SGL games keep one). Its own
+screen changes 34 registers, and only those are put back when the game runs
+on: from the recorded writes, else the copy. The VDP2 view and DEBUG.LOG say
+how many were recorded. While a watch is set, recording pauses.
 
 Breakpoints are an invalid instruction written over the game's code while it
 runs. A step puts them on the next instruction(s); code in the BIOS ROM is
