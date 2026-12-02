@@ -27,18 +27,18 @@ game's start" on, it also stops at the game's first instruction. A crash
 The game's sound is muted while it is stopped. The debugger's screen uses
 12 KB of VDP2 RAM and 128 bytes of colour RAM, saved and put back when the
 game runs on. Most VDP2 registers can't be read (only TVMD and RAMCTL), so
-the debugger records the game's own writes to them from its start (the user
-break controller's channel B traps each CPU write; not SCU DMA). At a stop
-it also looks in work RAM for a copy of them (SGL games keep one). Its own
-screen changes 34 registers, and only those are put back when the game runs
-on: from the recorded writes, else the copy. The VDP2 view and DEBUG.LOG say
-how many were recorded. While a watch is set, recording pauses. The user
-break is a level-15 interrupt, the level games' VBLANK handlers run at
-(where they copy their VDP2 registers), so the debugger runs the game's
-VBLANK-IN handler at level 14 instead (nothing else uses 15); otherwise the
-traps would wait until the handler ended. A trap at a place seen before is
-handled by a short path on the game's stack (the store found there is kept),
-so recording slows the game as little as it can.
+when the reset button is pressed the game runs on for 3 more frames while
+the debugger records its writes to them (the user break controller's
+channel B traps each CPU write; not SCU DMA), then stops at the start of
+its VBLANK handler. A store the trap can't explain gets a breakpoint, so
+the next frame shows its registers exactly (the debugger does the store).
+Recording all the time slowed games enough to spoil their picture. At a
+stop it also looks in work RAM for a copy of them (SGL games keep one).
+Its own screen changes 34 registers, and only those are put back when the
+game runs on: from the recorded writes, else the copy. The VDP2 view and
+DEBUG.LOG say how many were recorded. The game's VBLANK-IN handler runs at
+interrupt level 14 (the user break is level 15) so its writes can be
+trapped as they happen. Quitting stops the game's CD audio and sound CPU.
 
 Breakpoints are an invalid instruction written over the game's code while it
 runs. A step puts them on the next instruction(s); code in the BIOS ROM is

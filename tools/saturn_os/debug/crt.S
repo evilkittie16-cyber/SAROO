@@ -38,6 +38,7 @@ _mon_header:
 	entry	_caddr_entry, 9		! CPU address error
 	entry	_daddr_entry, 10	! DMA address error
 	entry	_nmi_entry, 11		! NMI: the reset button
+	entry	_rec_stop_entry, 13	! the frames recorded after the reset button are over (from vbi_entry)
 	! user break (watchpoint, a step in ROM, a VDP2 register write): first
 	! mon_rec_fast (mon.c) on the game's stack, for a write at a PC seen
 	! before; it returns 0 for anything else, and the full entry follows.
@@ -204,6 +205,22 @@ ignore:
 ! returns from the interrupt. mon_vbi_hook (mon.c) keeps the vector here.
 	.global	_vbi_entry
 _vbi_entry:
+	mov.l	r0, @-r15		! after the reset button, a few frames recorded:
+	mov.l	rec_frames_p, r0	! counted here, then the stop (mon.c: type 13)
+	mov.l	r1, @-r15
+	mov.l	@r0, r1
+	tst	r1, r1
+	bt	1f
+	dt	r1
+	bf/s	1f
+	mov.l	r1, @r0
+	mov.l	@r15+, r1		! (the interrupt's PC, SR left as they are)
+	mov.l	@r15+, r0
+	bra	_rec_stop_entry
+	nop
+1:
+	mov.l	@r15+, r1
+	mov.l	@r15+, r0
 	add	#-8, r15		! room for the frame: PC, SR
 	mov.l	r0, @-r15
 	mov.l	r1, @-r15		! r1, r0, PC, SR, then the interrupt's PC, SR
@@ -222,6 +239,7 @@ _vbi_entry:
 	.align	2
 game_vbi_p:	.long	_mon_game_vbi
 rec_fast_p:	.long	_mon_rec_fast
+rec_frames_p:	.long	_mon_rec_frames
 busy_p:		.long	_mon_busy
 frame_p:	.long	_mon_frame
 stack_p:	.long	_mon_stack + 8192

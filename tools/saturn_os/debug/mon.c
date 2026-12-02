@@ -171,6 +171,7 @@ static int patchable(u32 a)                         /* RAM a breakpoint can go i
 /* code goes in through the cached address: the CPU's cache is write-through and
    takes the new word if it holds the line */
 #define CODE(a)     R16((a) & 0x0FFFFFFEu)
+#define BP_OP       0xFFFFu                         /* not an SH-2 instruction: general illegal instruction */
 
 /* ---- SMPC: commands and the pad ---- */
 
@@ -414,6 +415,7 @@ static u32  rec_have[(N_VREGS + 31) / 32];
 static int  nrec;                                   /* registers recorded */
 static u32  nrec_writes;                            /* traps taken */
 static int  watch_on, ubc_step;                     /* (the user break controller's other uses) */
+static int  rec_on;                                 /* recording (a few frames after the reset button) */
 int mon_rec_fast(const u32 *r, u32 pc);
 
 static void rec_put(u32 a, u16 v)
@@ -551,16 +553,14 @@ typedef struct
 /* the store at s, then the instructions from..to and from2..to2 (not
    including the ends): 1 if it is a word or long store whose registers
    weren't changed since (other than the base moved by a known amount) */
-static int rec_decode(u32 s, u32 from, u32 to, u32 from2, u32 to2, memo_t *d)
+static int rec_decode(u32 s, u16 op, u32 from, u32 to, u32 from2, u32 to2, memo_t *d)
 {
-    u16 op;
     u32 n, m, x, base;
     int lng, vreg, xreg;
     s32 delta = 0;
 
     if (!readable(s) || !readable(s + 1) || (s & 1))
         return 0;
-    op = CODE(s);
     n = (op >> 8) & 15;
     m = (op >> 4) & 15;
     vreg = (int)m;
@@ -678,7 +678,7 @@ static int rec_try(const frame_t *f, u32 s, u32 from, u32 to, u32 from2, u32 to2
 {
     memo_t d;
 
-    if (!rec_decode(s, from, to, from2, to2, &d) || !rec_apply(&d, f->r, f->gbr))
+    if (!readable(s) || (s & 1) || !rec_decode(s, CODE(s), from, to, from2, to2, &d) || !rec_apply(&d, f->r, f->gbr))
         return 0;
     memo_put(f->pc, &d);
     return 1;
@@ -736,6 +736,174 @@ static int rec_trap(const frame_t *f)               /* the store behind this tra
     return rec_search(f);
 }
 
+/* Recording runs only for a few frames after the reset button is pressed,
+   then the game stops (trapping every write all the time slowed games enough
+   to spoil their picture). For the stores the replay can't work out (the
+   address register reloaded before the trap lands), the store instructions
+   around the trap get a breakpoint: when one is reached the registers are
+   exact; the store is done by the debugger and the game goes on after it. */
+#define REC_FRAMES  3
+#define MAX_SBP     32
+#define SBP_TRIES   8                               /* hits without a VDP2 write: taken out */
+u32         mon_rec_frames;                         /* counted down by vbi_entry (crt.S): 0 = stop */
+static u32  sbp[MAX_SBP];
+static u16  sbp_old[MAX_SBP];
+static u8   sbp_hits[MAX_SBP], sbp_vdp[MAX_SBP];
+static int  nsbp;
+
+static int delayed_branch(u16 o)
+{
+    return (o >> 12) == 0xA || (o >> 12) == 0xB || (o & 0xFF00) == 0x8D00 || (o & 0xFF00) == 0x8F00 ||
+           (o & 0xF0FF) == 0x0003 || (o & 0xF0FF) == 0x0023 || (o & 0xF0FF) == 0x400B ||
+           (o & 0xF0FF) == 0x402B || o == 0x000B || o == 0x002B;
+}
+
+static int store_size(u16 o)                        /* word or long stores the debugger can do: 2 or 4, else 0 */
+{
+    switch (o >> 12)
+    {
+    case 0x2:
+        return (o & 15) == 1 || (o & 15) == 5 ? 2 : (o & 15) == 2 || (o & 15) == 6 ? 4 : 0;
+    case 0x0:
+        return (o & 15) == 5 ? 2 : (o & 15) == 6 ? 4 : 0;
+    case 0x1:
+        return 4;
+    case 0x8:
+        return (o & 0x0F00) == 0x0100 ? 2 : 0;
+    case 0xC:
+        return (o & 0x0F00) == 0x0100 ? 2 : (o & 0x0F00) == 0x0200 ? 4 : 0;
+    default:
+        return 0;
+    }
+}
+
+static int sbp_find(u32 a)
+{
+    int i;
+
+    for (i = 0; i < nsbp; i++)
+        if (sbp[i] == a)
+            return i;
+    return -1;
+}
+
+static void sbp_drop(int i)                         /* the game's instruction put back */
+{
+    CODE(sbp[i]) = sbp_old[i];
+    nsbp--;
+    sbp[i] = sbp[nsbp];
+    sbp_old[i] = sbp_old[nsbp];
+    sbp_hits[i] = sbp_hits[nsbp];
+    sbp_vdp[i] = sbp_vdp[nsbp];
+}
+
+static void sbps_remove(void)
+{
+    while (nsbp)
+        sbp_drop(nsbp - 1);
+}
+
+static int ends_path(u16 o)                         /* bra, braf, jmp, rts, rte: what follows (after the slot) may be data */
+{
+    return (o >> 12) == 0xA || (o & 0xF0FF) == 0x0023 || (o & 0xF0FF) == 0x402B || o == 0x000B || o == 0x002B;
+}
+
+static void sbp_put(u32 s)
+{
+    u16 o;
+
+    if (nsbp >= MAX_SBP || !patchable(s) || !patchable(s - 2) || sbp_find(s) >= 0)
+        return;
+    o = CODE(s);
+    if (!store_size(o) || delayed_branch(CODE(s - 2)))
+        return;                                     /* (not in a delay slot: the debugger couldn't go on after it) */
+    sbp[nsbp] = s;
+    sbp_old[nsbp] = o;
+    sbp_hits[nsbp] = 0;
+    sbp_vdp[nsbp] = 0;
+    nsbp++;
+    CODE(s) = BP_OP;
+}
+
+/* on the stores around a trap the replay couldn't explain: only on the
+   straight path into and out of it, never past a jump (literal data) */
+static void sbp_plant(u32 t)
+{
+    u32 s;
+    int k;
+
+    for (k = 1; k <= REC_BACK && readable(t - (u32)k * 2 - 2); k++)
+    {
+        s = t - (u32)k * 2;
+        if (ends_path(CODE(s)) || ends_path(CODE(s - 2)))
+            break;
+        sbp_put(s);
+    }
+    for (s = t; s < t + REC_AHEAD * 2 + 8 && readable(s); s += 2)
+    {
+        if (ends_path(CODE(s)))
+            break;
+        sbp_put(s);
+    }
+}
+
+/* the game reached a store breakpoint: the store recorded (if it's to the
+   VDP2 registers) and done, and the game on after it */
+static void sbp_hit(frame_t *f, int i)
+{
+    u16 op = sbp_old[i];
+    int size = store_size(op), predec = (op >> 12) == 0x2 && ((op & 15) == 5 || (op & 15) == 6);
+    memo_t d;
+    u32 a, v;
+
+    if (!rec_decode(f->pc, op, f->pc, f->pc, f->pc, f->pc, &d))
+    {
+        sbp_drop(i);                                /* (can't happen) the game runs it itself */
+        return;
+    }
+    a = (d.base < 16 ? f->r[(int)d.base] : f->gbr) + d.x + (d.xreg >= 0 ? f->r[0] : 0u) - (predec ? (u32)size : 0u);
+    v = f->r[(int)d.vreg];
+    if ((a & (u32)(size - 1)) || ((a & 0x0F000000u) == 0x04000000u && (a >> 28) <= 2))
+    {
+        sbp_drop(i);                                /* an address error, or the SAROO's CS1: the game runs it itself */
+        return;
+    }
+    if ((a & 0x1FFFFE00u) == 0x05F80000u && (a & 0x1FFu) < N_VREGS * 2u)
+    {
+        rec_put(a, size == 4 ? (u16)(v >> 16) : (u16)v);
+        if (size == 4)
+            rec_put(a + 2, (u16)v);
+        sbp_vdp[i] = 1;
+        nrec_writes++;
+    }
+    if (size == 4)
+        R32(a) = v;
+    else
+        R16(a) = (u16)v;
+    if (predec)
+        f->r[(int)d.base] -= (u32)size;
+    f->pc += 2;
+    if (!sbp_vdp[i] && ++sbp_hits[i] >= SBP_TRIES)
+        sbp_drop(i);
+}
+
+static void rec_start(void)
+{
+    int i;
+
+    for (i = 0; i < REC_MEMO; i++)                  /* (searched again: the store breakpoints went at the last stop) */
+        memo[i].pc = 0;
+    rec_on = 1;
+    mon_rec_frames = REC_FRAMES;
+}
+
+static void rec_end(void)
+{
+    rec_on = 0;
+    mon_rec_frames = 0;
+    sbps_remove();
+}
+
 /* From ubr_entry (crt.S), before anything else: a trap for a VDP2 register
    write at a PC seen before is handled here, on the game's stack, without
    the debugger's full entry. r: the game's r0-r15, then GBR. 0: take the
@@ -745,7 +913,7 @@ int mon_rec_fast(const u32 *r, u32 pc)
     memo_t *d;
     u16 brcr = R16(0xFFFFFF78u);                    /* BRCR */
 
-    if (mon_busy || watch_on || ubc_step || !(brcr & 0x0080) || (pc & 1) || (nrec_writes & 63) == 63)
+    if (mon_busy || !rec_on || watch_on || ubc_step || !(brcr & 0x0080) || (pc & 1) || (nrec_writes & 63) == 63)
         return 0;
     if (!(pc >= 0x06000000u && pc < 0x06100000u) && !(pc >= 0x00200000u && pc < 0x00300000u) &&
         !(pc >= 0x26000000u && pc < 0x26100000u) && !(pc >= 0x20200000u && pc < 0x20300000u))
@@ -815,6 +983,8 @@ static void screen_off(void)
         VREG(0x0E) = vregs[7];
         VREG(0x00) = vregs[0];                      /* (TVMD reads back: also after Z) */
     }
+    if (!(save_mvol & 0x000Fu))                     /* (read back as 0: games run at full volume) */
+        save_mvol |= 0x000Fu;
     R16(0x25B00400u) = save_mvol;
     screen_up = 0;
     forced = 0;
@@ -1043,7 +1213,6 @@ static int next_pcs(const frame_t *f, u32 pc, u32 *out)
 /* ---- breakpoints, steps, the watchpoint ---- */
 
 #define MAX_BP      8
-#define BP_OP       0xFFFFu                         /* not an SH-2 instruction: general illegal instruction */
 
 static u32  bp[MAX_BP], start_bp;
 static u16  bp_old[MAX_BP];
@@ -1083,12 +1252,14 @@ static void ubc_apply(void)
         BAMRB = 7;
         BBRB = 0x0068;
     }
-    else                                            /* or: any CPU write to the VDP2 registers, recorded */
+    else if (rec_on)                                /* or: any CPU write to the VDP2 registers, recorded */
     {
         BARB = 0x25F80000u;
         BAMRB = 0x200001FFu;                        /* 0x05F8/0x25F8, the first 0x200 bytes */
         BBRB = 0x0068;
     }
+    else
+        BBRB = 0;
     BRCR = brcr;
 }
 
@@ -1391,7 +1562,17 @@ static void quit_to_desktop(void)
     int s;
 
     bps_remove();
+    rec_end();
     ubc_off();
+    /* the game's CD audio stopped: the drive (the SAROO's) goes on playing
+       through a SYSRES, and was heard again once the OS set up the sound */
+    R16(0x25890008u) = (u16)~0x0001u;               /* HIRQ: CMOK cleared */
+    R16(0x25890018u) = 0x1100;                      /* seek to 0: stop */
+    R16(0x2589001Cu) = 0;
+    R16(0x25890020u) = 0;
+    R16(0x25890024u) = 0;
+    for (s = 0; s < 0x200000 && !(R16(0x25890008u) & 0x0001); s++)
+        ;
     smpc_cmd(0x07);                                 /* SNDOFF: the game's sound CPU stopped (SYSRES leaves it running) */
     for (s = 0; s < 32; s++)                        /* every SCSP slot keyed off */
         R16(0x25B00000u + (u32)s * 0x20) = (u16)(R16(0x25B00000u + (u32)s * 0x20) & ~0x1800u);
@@ -1616,7 +1797,7 @@ void mon_install(u32 vbr)
             bps_insert();
         }
     }
-    ubc_apply();                                    /* the VDP2 register writes recorded from the start */
+    ubc_apply();
 }
 
 /* The game's VBLANK-IN handler (vector 0x40) run through vbi_entry (crt.S)
@@ -1641,8 +1822,6 @@ static void vbi_hook(u32 vbr)
 
         if ((e >> 16) == 0x00F0)
             R32(0x06000A80u) = (e & 0xFFFFu) | 0x00E00000u;
-        mon_game_vbi = v;
-        return;
     }
     if (v == (u32)vbi_entry || !v || (v & 1) || !readable(v))
         return;
@@ -1659,10 +1838,42 @@ void mon_main(frame_t *f)
     mon_busy = 1;
     ubc_off();
     vbi_hook(f->vbr);
-    if (f->type == 12 && (brcr & 0x0080) && !watch_on)  /* the game wrote a VDP2 register: noted, and on */
+    if (f->type == 4 && rec_on)                     /* a store breakpoint: recorded, done, and on */
+    {
+        int i = sbp_find(f->pc);
+
+        if (i >= 0)
+        {
+            sbp_hit(f, i);
+            ubc_apply();
+            mon_busy = 0;
+            return;
+        }
+    }
+    if (f->type == 11 && !rec_on && mon_game_vbi && (f->vbr & 3) == 0 && readable(f->vbr + 0x100) &&
+        R32(f->vbr + 0x100) == (u32)vbi_entry)
+    {
+        rec_start();                                /* the reset button: the VDP2 writes recorded for a few frames, then the stop */
+        ubc_apply();
+        mon_busy = 0;
+        return;
+    }
+    if (f->type == 13)                              /* those frames are over (vbi_entry, at the next VBLANK-IN) */
+    {
+        u32 sp = f->r[15] - 8;                      /* stopped at the start of the game's VBLANK handler, as vbi_entry would have gone on */
+
+        R32(sp) = f->pc;
+        R32(sp + 4) = f->sr;
+        f->r[15] = sp;
+        f->pc = mon_game_vbi;
+        f->sr = (f->sr & 0x0Fu) | 0xE0u;
+    }
+    if (f->type == 12 && (brcr & 0x0080) && !watch_on && rec_on)    /* the game wrote a VDP2 register: noted, and on */
     {
         int found = rec_trap(f), i;
 
+        if (!found)
+            sbp_plant(f->pc);                       /* the store breakpoints find it from now on */
         for (i = 0; i < nrec_pc && rec_pc[i] != (f->pc | (u32)found); i++)
             ;
         if (i == nrec_pc && nrec_pc < 8)
@@ -1691,7 +1902,8 @@ void mon_main(frame_t *f)
         mon_busy = 0;
         return;
     }
-    if (f->type == 11)
+    rec_end();                                      /* stopping: no more recording, the store breakpoints out */
+    if (f->type == 11 || f->type == 13)
         why = "RESET BUTTON";
     else if (f->type == 4 && was_tmp)
         why = "STEP";
