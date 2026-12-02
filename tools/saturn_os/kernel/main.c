@@ -29,6 +29,10 @@
 *   B, C / right button: close the front window (or back to the parent
 *   folder). L/R: turn pages (or change category).
 *
+* Gadgets (buttons, cycle gadgets, checkboxes, sliders, scroll bars) are drawn
+* in 3D in the window layer; sliders and scroll bars follow the pointer while
+* A is held.
+*
 * Windows are drawn in VDP2's NBG1 bitmap, text on NBG0 above it, icons and
 * the pointer are VDP1 sprites. Window positions snap to the 8-pixel text
 * grid. Cover icons are cached in ICONS.DAT.
@@ -43,7 +47,7 @@
 #include "midi.h"
 #include "mod.h"
 
-#define VERSION     "0.14"
+#define VERSION     "0.15"
 
 /* screen: 320 or 352 x 224 or 240 (Settings), text cells of 8 x 8: up to 44 x 30 */
 #define COLS_MAX    44
@@ -101,6 +105,11 @@ extern char         _etext[], _edata[];                 /* the linker's __etext,
 enum { I_DISK, I_GAMES, I_CD, I_SET, I_SAROO, N_ICONS };
 enum { W_DISK, W_GAMES, W_CD, W_SET, W_TEXT, W_PLAY, W_PIC, N_WIN };
 
+/* what a click is on (hit()); gadgets carry these too */
+enum { HIT_NONE = -1, HIT_DESK = 100, HIT_TITLE = 200, HIT_CLOSE = 300, HIT_PREV = 400, HIT_NEXT = 500,
+       HIT_BODY = 600, HIT_MOUNT = 700, HIT_CDBTN = 800, HIT_SET = 900, HIT_DBTN = 950, HIT_PBTN = 970,
+       HIT_BACKDROP = 990, HIT_GAME = 1000, HIT_FILE = 2000, HIT_TRACK = 3000, HIT_ISO = 4000, HIT_GAD = 6000 };
+
 typedef struct
 {
     int         open;
@@ -123,9 +132,9 @@ static char         label[24], status[44];
 static window       win[N_WIN] =
 {
     { 0, 9, 3, 34, 22, "HARD DISK" },
-    { 0, 7, 2, 37, 25, "GAMES" },
+    { 0, 7, 1, 37, 26, "GAMES" },
     { 0, 8, 4, 35, 22, "CD DRIVE" },
-    { 0, 9, 4, 34, 18, "SETTINGS" },
+    { 0, 9, 3, 34, 20, "SETTINGS" },
     { 0, 3, 2, 40, 25, "TEXT" },
     { 0, 8, 9, 32, 9, "PLAYER" },
     { 0, 2, 1, 40, 26, "PICTURE" },
@@ -404,8 +413,263 @@ static void text_forget(void)                       /* after jo_clear_screen(): 
 
 static void fill(int x, int y, int w, int h, jo_color c)
 {
+    if (x < 0)                                      /* clipped to the screen (the layer wraps around) */
+    {
+        w += x;
+        x = 0;
+    }
+    if (y < 0)
+    {
+        h += y;
+        y = 0;
+    }
+    if (x + w > SCR_W)
+        w = SCR_W - x;
+    if (y + h > SCR_H)
+        h = SCR_H - y;
     if (w > 0 && h > 0)
         __jo_vdp2_nbg1_bitmap_fill(x, y, w, h, c);
+}
+
+/* ------------------------------------------------------------------ */
+/* gadgets: buttons, cycle gadgets, checkboxes, sliders and scroll bars in
+   the Workbench look. A window's draw function declares its gadgets every
+   frame (gad_*), each with the HIT code its click gives, so the actions stay
+   in step(). Their 3D frames are drawn in the window layer just after their
+   window's frame, so windows in front cover them; the layer is redrawn
+   whenever a gadget moves or changes (pressed, checked, value). hit() finds
+   them under the pointer; sliders and scroll bars follow it while A is held. */
+
+#define C_PRESSED   JO_COLOR_RGB(150, 150, 166)
+#define C_TRACK     JO_COLOR_RGB(160, 160, 170)
+#define MAX_GADS    48
+#define KNOB_W      16                              /* slider knob */
+
+enum { G_BUTTON, G_CYCLE, G_CHECK, G_SLIDER, G_SCROLL };
+
+typedef struct
+{
+    int     win, kind, hit, state;                  /* state: pressed / selected / checked; scroll bar: the part held */
+    int     x, y, w, h, hw;                         /* frame in pixels; hw: width that takes clicks */
+    int     *val, cur, max, total, vis;             /* slider: *val in 0..max; scroll bar: *val = top line of total, vis shown */
+} gadget;
+
+static gadget       gads[MAX_GADS], gads_drawn[MAX_GADS];
+static int          ngads, ngads_drawn, held_hit = -1;
+static int          act_kind = -1, act_part, act_grab, act_age;     /* the slider or scroll bar being held */
+static int          *act_val;
+
+static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+static gadget *gad_add(int owner, int kind, int hit, int x, int y, int w, int h)
+{
+    gadget *g;
+
+    if (ngads >= MAX_GADS)
+        return 0;
+    g = &gads[ngads++];
+    jo_memset(g, 0, sizeof(*g));
+    g->win = owner;
+    g->kind = kind;
+    g->hit = hit;
+    g->x = x;
+    g->y = y;
+    g->w = g->hw = w;
+    g->h = h;
+    return g;
+}
+
+/* a button over cells c .. c+len+1 of row r; selected: drawn pressed in (a choice that is on) */
+static void gad_button(int owner, int c, int r, const char *text, int hit, int selected)
+{
+    int n = jo_strlen(text);
+    gadget *g = gad_add(owner, G_BUTTON, hit, c * 8 + 1, r * 8 - 2, (n + 2) * 8 - 2, 12);
+
+    if (g)
+        g->state = selected || held_hit == hit;
+    put(owner, c + 1, r, text, T_BLACK);
+}
+
+/* a cycle gadget, w cells: < value >; the left half gives hit (back), the right half hit + 1 (on) */
+static void gad_cycle(int owner, int c, int r, int w, const char *value, int hit)
+{
+    int n = jo_strlen(value);
+    gadget *g = gad_add(owner, G_CYCLE, hit, c * 8 + 1, r * 8 - 2, w * 8 - 2, 12);
+
+    if (g)
+        g->state = held_hit == hit || held_hit == hit + 1;
+    put(owner, c + 1, r, "<", T_BLACK);
+    put(owner, c + w - 2, r, ">", T_BLACK);
+    put(owner, c + 2 + (w - 4 - n) / 2, r, cut(value, w - 4), T_BLACK);
+}
+
+/* a checkbox with its label to the right (the label takes clicks too) */
+static void gad_check(int owner, int c, int r, const char *text, int checked, int hit)
+{
+    gadget *g = gad_add(owner, G_CHECK, hit, c * 8 + 1, r * 8 - 2, 14, 12);
+
+    if (g)
+    {
+        g->state = checked;
+        g->hw = (3 + jo_strlen(text)) * 8;
+    }
+    put(owner, c + 3, r, text, T_BLACK);
+}
+
+/* a slider, w cells, for *val in 0..max */
+static void gad_slider(int owner, int c, int r, int w, int *val, int max)
+{
+    gadget *g = gad_add(owner, G_SLIDER, -1, c * 8 + 1, r * 8 - 2, w * 8 - 2, 12);
+
+    if (g)
+    {
+        g->val = val;
+        g->cur = *val;
+        g->max = max;
+        g->state = act_val == val;
+    }
+}
+
+/* a vertical scroll bar in column c, rows r .. r+h-1, for a list of total
+   lines showing vis from *top (clamped here) */
+static void gad_scroll(int owner, int c, int r, int h, int *top, int total, int vis)
+{
+    gadget *g;
+
+    *top = clampi(*top, 0, total > vis ? total - vis : 0);
+    g = gad_add(owner, G_SCROLL, -1, c * 8, r * 8, 8, h * 8);
+    if (g)
+    {
+        g->val = top;
+        g->cur = *top;
+        g->total = total;
+        g->vis = vis;
+        g->state = act_val == top ? act_part : 0;
+    }
+}
+
+static int gad_same(const gadget *a, const gadget *b)
+{
+    return a->win == b->win && a->kind == b->kind && a->hit == b->hit && a->state == b->state && a->x == b->x &&
+           a->y == b->y && a->w == b->w && a->h == b->h && a->cur == b->cur && a->max == b->max &&
+           a->total == b->total && a->vis == b->vis;
+}
+
+/* raised (in = 0) or pressed-in (in = 1) 3D frame */
+static void bevel(int x, int y, int w, int h, int in, jo_color face)
+{
+    fill(x, y, w, h, face);
+    fill(x, y, w, 1, in ? C_EDGE : C_LIGHT);
+    fill(x, y, 1, h, in ? C_EDGE : C_LIGHT);
+    fill(x, y + h - 1, w, 1, in ? C_LIGHT : C_EDGE);
+    fill(x + w - 1, y, 1, h, in ? C_LIGHT : C_EDGE);
+}
+
+/* the scroll bar's knob: from the top line shown */
+static void scroll_knob(const gadget *g, int top, int *ky, int *kh)
+{
+    int ty = g->y + 9, th = g->h - 18;
+
+    if (g->total <= g->vis || th <= 0)
+    {
+        *ky = ty;
+        *kh = th;
+        return;
+    }
+    *kh = clampi(th * g->vis / g->total, 6, th);
+    *ky = ty + (th - *kh) * top / (g->total - g->vis);
+}
+
+static void gad_draw(const gadget *g)
+{
+    int k, ky, kh;
+
+    switch (g->kind)
+    {
+    case G_BUTTON:
+        bevel(g->x, g->y, g->w, g->h, g->state, g->state ? C_PRESSED : C_BODY);
+        break;
+    case G_CYCLE:
+        bevel(g->x, g->y, g->w, g->h, g->state, g->state ? C_PRESSED : C_BODY);
+        fill(g->x + 15, g->y + 2, 1, g->h - 4, C_EDGE);             /* lines beside the arrows */
+        fill(g->x + 16, g->y + 2, 1, g->h - 4, C_LIGHT);
+        fill(g->x + g->w - 17, g->y + 2, 1, g->h - 4, C_EDGE);
+        fill(g->x + g->w - 16, g->y + 2, 1, g->h - 4, C_LIGHT);
+        break;
+    case G_CHECK:
+        bevel(g->x, g->y, g->w, g->h, 0, C_BODY);
+        if (g->state)                                               /* the tick */
+        {
+            fill(g->x + 3, g->y + 5, 2, 2, C_EDGE);
+            fill(g->x + 5, g->y + 7, 2, 2, C_EDGE);
+            fill(g->x + 7, g->y + 5, 2, 2, C_EDGE);
+            fill(g->x + 9, g->y + 3, 2, 2, C_EDGE);
+        }
+        break;
+    case G_SLIDER:
+        bevel(g->x, g->y, g->w, g->h, 1, C_TRACK);
+        k = g->max > 0 ? g->x + 1 + g->cur * (g->w - 2 - KNOB_W) / g->max : g->x + 1;
+        bevel(k, g->y + 1, KNOB_W, g->h - 2, 0, g->state ? C_PRESSED : C_BODY);
+        break;
+    case G_SCROLL:
+        bevel(g->x, g->y, 8, 8, g->state == 1, g->state == 1 ? C_PRESSED : C_BODY);                     /* up */
+        fill(g->x + 3, g->y + 2, 2, 1, C_EDGE);
+        fill(g->x + 2, g->y + 3, 4, 1, C_EDGE);
+        fill(g->x + 1, g->y + 4, 6, 1, C_EDGE);
+        bevel(g->x, g->y + g->h - 8, 8, 8, g->state == 2, g->state == 2 ? C_PRESSED : C_BODY);          /* down */
+        fill(g->x + 1, g->y + g->h - 6, 6, 1, C_EDGE);
+        fill(g->x + 2, g->y + g->h - 5, 4, 1, C_EDGE);
+        fill(g->x + 3, g->y + g->h - 4, 2, 1, C_EDGE);
+        bevel(g->x, g->y + 8, 8, g->h - 16, 1, C_TRACK);                                                 /* track */
+        scroll_knob(g, g->cur, &ky, &kh);
+        if (kh > 0)
+            bevel(g->x + 1, ky, 6, kh, 0, g->state == 3 ? C_PRESSED : C_BODY);
+        break;
+    }
+}
+
+/* a slider or scroll bar held with A: its value from the pointer (start: the press itself) */
+static void gad_track(const gadget *g, int start)
+{
+    if (g->kind == G_SLIDER)
+    {
+        int span = g->w - 2 - KNOB_W;
+
+        if (g->max > 0 && span > 0)
+            *g->val = clampi(((ptr_x - g->x - 1 - KNOB_W / 2) * g->max + span / 2) / span, 0, g->max);
+        return;
+    }
+    {
+        int ky, kh, th = g->h - 18, maxtop = g->total > g->vis ? g->total - g->vis : 0;
+
+        scroll_knob(g, *g->val, &ky, &kh);
+        if (start)
+        {
+            act_age = 0;
+            if (ptr_y < g->y + 8)
+                act_part = 1;                       /* up arrow */
+            else if (ptr_y >= g->y + g->h - 8)
+                act_part = 2;                       /* down arrow */
+            else if (ptr_y >= ky && ptr_y < ky + kh)
+            {
+                act_part = 3;                       /* the knob: dragged */
+                act_grab = ptr_y - ky;
+            }
+            else
+                act_part = ptr_y < ky ? 4 : 5;      /* the track above / below it: a page */
+        }
+        if (act_part == 3)
+        {
+            if (maxtop > 0 && th > kh)
+                *g->val = clampi(((ptr_y - act_grab - g->y - 9) * maxtop + (th - kh) / 2) / (th - kh), 0, maxtop);
+        }
+        else if (start || (act_age > 15 && act_age % 3 == 0))     /* held: repeats */
+        {
+            int d = act_part == 1 ? -1 : act_part == 2 ? 1 : act_part == 4 ? -g->vis : g->vis;
+
+            *g->val = clampi(*g->val + d, 0, maxtop);
+        }
+    }
 }
 
 static void draw_frames(void)
@@ -445,6 +709,13 @@ static void draw_frames(void)
 
             if (ph2 > 0)
                 __jo_vdp2_nbg1_bitmap_blit(&img, 0, 0, pic_w, ph2, px, py);
+        }
+        {
+            int k;
+
+            for (k = 0; k < ngads_drawn; k++)                               /* its gadgets */
+                if (gads_drawn[k].win == order[i])
+                    gad_draw(&gads_drawn[k]);
         }
     }
 }
@@ -914,9 +1185,11 @@ static void draw_disk(void)
         else
             putf(W_DISK, c, r + 3 + i, e == fcur ? T_BLUE : T_BLACK, "%s %-20s %8u", e == fcur ? ">" : " ", cut(files[e].name, 20), files[e].size);
     }
-    put(W_DISK, c, r + p->ch - 3, "[OPEN] [DELETE] [NEW DIR]", T_BLUE);
-    putf(W_DISK, c, r + p->ch - 2, T_BLACK, "%d ITEMS", nfiles);
-    put(W_DISK, p->c + p->cw - 13, r + p->ch - 2, "<PREV  NEXT>", T_BLUE);
+    gad_scroll(W_DISK, p->c + p->cw - 2, r + 3, DISK_ROWS, &ftop, nfiles, DISK_ROWS);
+    putf(W_DISK, c, r + p->ch - 4, T_BLACK, "%d ITEMS", nfiles);
+    gad_button(W_DISK, c, r + p->ch - 2, "OPEN", HIT_DBTN, 0);
+    gad_button(W_DISK, c + 7, r + p->ch - 2, "DELETE", HIT_DBTN + 1, del_armed >= 0 && del_age <= 120);
+    gad_button(W_DISK, c + 16, r + p->ch - 2, "NEW DIR", HIT_DBTN + 2, 0);
 }
 
 static void draw_games(void)
@@ -941,10 +1214,11 @@ static void draw_games(void)
             sprite_for(W_GAMES, frame_id, x - 4, y - 4, FR_W, FR_H, 510);
         put(W_GAMES, x / 8, (y + 64) / 8 + 1, cut(gname[g], 6), g == gcur ? T_BLUE : T_BLACK);
     }
-    put(W_GAMES, c, r + p->ch - 3, ngames ? cut(gname[gcur], p->cw - 2) : "NO GAMES FOUND", T_BLACK);
+    put(W_GAMES, c, r + p->ch - 4, ngames ? cut(gname[gcur], p->cw - 2) : "NO GAMES FOUND", T_BLACK);
     putf(W_GAMES, c, r + p->ch - 2, T_BLACK, "PAGE %d/%d", gcur / PAGE + 1, (ngames + PAGE - 1) / PAGE);
-    put(W_GAMES, c + 11, r + p->ch - 2, "[MOUNT]", T_BLUE);
-    put(W_GAMES, p->c + p->cw - 13, r + p->ch - 2, "<PREV  NEXT>", T_BLUE);
+    gad_button(W_GAMES, c + 12, r + p->ch - 2, "<", HIT_PREV + W_GAMES, 0);
+    gad_button(W_GAMES, c + 16, r + p->ch - 2, ">", HIT_NEXT + W_GAMES, 0);
+    gad_button(W_GAMES, c + 21, r + p->ch - 2, "MOUNT", HIT_MOUNT, 0);
 }
 
 /* ---- the CD drive window ---- */
@@ -1156,12 +1430,13 @@ static void draw_cd(void)
     else
         putf(W_CD, c, r + 2, T_BLACK, "%s", st);
     if (iso_files)
-        put(W_CD, c + 26, r + 2, "[TRACKS]", T_BLUE);
+        gad_button(W_CD, c + 24, r + 2, "TRACKS", HIT_CDBTN + 7, 0);
     else if (cd_have_toc && CD_IS_DATA(cd_toc_buf[cd_first - 1]))
-        put(W_CD, c + 26, r + 2, "[FILES]", T_BLUE);
+        gad_button(W_CD, c + 25, r + 2, "FILES", HIT_CDBTN + 7, 0);
     if (iso_files)
     {
-        put(W_CD, c, r + 3, cut(iso_path, p->cw - 2), T_BLUE);
+        put(W_CD, c, r + 3, cut(iso_path, 23), T_BLUE);
+        gad_scroll(W_CD, p->c + p->cw - 2, r + 4, CD_ROWS, &iso_top, niso, CD_ROWS);
         for (i = 0; i < CD_ROWS; i++)
         {
             int e = iso_top + i;
@@ -1175,6 +1450,8 @@ static void draw_cd(void)
         }
     }
     else if (cd_have_toc)
+    {
+        gad_scroll(W_CD, p->c + p->cw - 2, r + 4, CD_ROWS, &cd_top, cd_last - cd_first + 1, CD_ROWS);
         for (i = 0; i < CD_ROWS; i++)
         {
             int t = cd_first + cd_top + i;
@@ -1185,14 +1462,18 @@ static void draw_cd(void)
             putf(W_CD, c, r + 4 + i, t - 1 == cd_sel ? T_BLUE : T_BLACK, "%s %02d  %s  %s",
                  t - 1 == cd_sel ? ">" : " ", t, CD_IS_DATA(cd_toc_buf[t - 1]) ? "DATA " : "AUDIO", t2);
         }
+    }
     else
         put(W_CD, c, r + 4, "NO TRACK LIST", T_BLACK);
-    put(W_CD, c, r + p->ch - 5, "[PLAY] [PAUSE] [STOP] [<<] [>>]", T_BLUE);
-    put(W_CD, c, r + p->ch - 3, "[SAROO DRIVE]  [CONSOLE DRIVE]", cd_real ? T_BLACK : T_BLUE);
+    gad_button(W_CD, c, r + p->ch - 6, "PLAY", HIT_CDBTN, cd_st == CD_PLAY);
+    gad_button(W_CD, c + 7, r + p->ch - 6, "PAUSE", HIT_CDBTN + 1, cd_st == CD_PAUSE);
+    gad_button(W_CD, c + 15, r + p->ch - 6, "STOP", HIT_CDBTN + 2, 0);
+    gad_button(W_CD, c + 22, r + p->ch - 6, "<<", HIT_CDBTN + 3, 0);
+    gad_button(W_CD, c + 27, r + p->ch - 6, ">>", HIT_CDBTN + 4, 0);
+    gad_button(W_CD, c, r + p->ch - 4, "SAROO DRIVE", HIT_CDBTN + 5, !cd_real);
+    gad_button(W_CD, c + 14, r + p->ch - 4, "CONSOLE DRIVE", HIT_CDBTN + 6, cd_real);
     if (cd_real)
         put(W_CD, c, r + p->ch - 2, "HARD DISK OFF WHILE CONSOLE DRIVE", T_BLACK);
-    else
-        put(W_CD, p->c + p->cw - 13, r + p->ch - 2, "<PREV  NEXT>", T_BLUE);
 }
 
 static void draw_set(void)
@@ -1202,19 +1483,14 @@ static void draw_set(void)
 
     put(W_SET, p->c + 2, r, p->title, title_color(W_SET));
     put(W_SET, c, r + 2, "DESKTOP COLOUR", T_BLACK);
-    put(W_SET, c + 15, r + 2, "[<]", T_BLUE);
-    put(W_SET, c + 19, r + 2, col_names[set_colour], T_BLACK);
-    put(W_SET, c + 28, r + 2, "[>]", T_BLUE);
+    gad_cycle(W_SET, c + 15, r + 2, 16, col_names[set_colour], HIT_SET);
     put(W_SET, c, r + 4, "POINTER SPEED", T_BLACK);
-    put(W_SET, c + 15, r + 4, "[<]", T_BLUE);
-    put(W_SET, c + 19, r + 4, ptr_names[set_ptr], T_BLACK);
-    put(W_SET, c + 28, r + 4, "[>]", T_BLUE);
+    gad_slider(W_SET, c + 15, r + 4, 10, &set_ptr, 2);
+    put(W_SET, c + 26, r + 4, ptr_names[set_ptr], T_BLACK);
     put(W_SET, c, r + 6, "SCREEN", T_BLACK);
-    put(W_SET, c + 15, r + 6, "[<]", T_BLUE);
-    put(W_SET, c + 19, r + 6, screen_names[set_screen], T_BLACK);
-    put(W_SET, c + 28, r + 6, "[>]", T_BLUE);
+    gad_cycle(W_SET, c + 15, r + 6, 16, screen_names[set_screen], HIT_SET + 4);
     if (set_screen != cur_screen)
-        put(W_SET, c, r + 7, "[SAVE] SWITCHES THE SCREEN", T_BLACK);
+        put(W_SET, c, r + 7, "SAVE SWITCHES THE SCREEN", T_BLACK);
     put(W_SET, c, r + 9, "BACKDROP", T_BLACK);
     if (set_backdrop[0])
     {
@@ -1223,24 +1499,19 @@ static void draw_set(void)
         for (s = b; *s; s++)                        /* the file name, without its folders */
             if (*s == '/')
                 b = s + 1;
-        put(W_SET, c + 10, r + 9, cut(b, 16), T_BLACK);
-        put(W_SET, c + 27, r + 9, "[OFF]", T_BLUE);
+        put(W_SET, c + 10, r + 9, cut(b, 15), T_BLACK);
+        gad_button(W_SET, c + 26, r + 9, "OFF", HIT_SET + 10, 0);
     }
     else
         put(W_SET, c + 10, r + 9, "NONE", T_BLACK);
-    put(W_SET, c, r + 10, "BACKDROP STYLE", T_BLACK);
-    put(W_SET, c + 15, r + 10, "[<]", T_BLUE);
-    put(W_SET, c + 19, r + 10, style_names[set_style], T_BLACK);
-    put(W_SET, c + 28, r + 10, "[>]", T_BLUE);
-    put(W_SET, c, r + 11, "SET IT FROM THE PICTURE VIEWER", T_BLACK);
-    put(W_SET, c, r + 13, "GAME START", T_BLACK);
-    put(W_SET, c + 15, r + 13, "[<]", T_BLUE);
-    put(W_SET, c + 19, r + 13, set_fast ? "FAST" : "RESET", T_BLACK);
-    put(W_SET, c + 28, r + 13, "[>]", T_BLUE);
-    put(W_SET, c, r + 14, set_fast ? "FAST: NO RESET, TRY IT PER GAME" : "RESET: THE SAFE WAY", T_BLACK);
+    put(W_SET, c, r + 11, "BACKDROP STYLE", T_BLACK);
+    gad_cycle(W_SET, c + 15, r + 11, 16, style_names[set_style], HIT_SET + 6);
+    put(W_SET, c, r + 12, "SET IT FROM THE PICTURE VIEWER", T_BLACK);
+    gad_check(W_SET, c, r + 14, "FAST GAME START", set_fast, HIT_SET + 8);
+    put(W_SET, c, r + 15, set_fast ? "NO RESET: TRY IT PER GAME" : "OFF: THE CONSOLE RESETS (SAFE)", T_BLACK);
     if (set_fast && level < 4)
-        put(W_SET, c, r + 15, "FAST NEEDS SAROO API LEVEL 4", T_BLACK);
-    put(W_SET, c, r + 16, "[SAVE]", T_BLUE);
+        put(W_SET, c, r + 16, "FAST NEEDS SAROO API LEVEL 4", T_BLACK);
+    gad_button(W_SET, c, r + 18, "SAVE", HIT_SET + 11, 0);
 }
 
 /* ---- file manager ---- */
@@ -1302,7 +1573,7 @@ static void open_text(const char *name)
             text_buf[i] = '.';
     copy_str(text_title, name, sizeof(text_title));
     win[W_TEXT].title = text_title;
-    text_layout(win[W_TEXT].cw - 2);
+    text_layout(win[W_TEXT].cw - 3);                /* a column for the scroll bar */
     text_top = 0;
     raise_win(W_TEXT);
     if (n == TEXT_MAX)
@@ -1490,13 +1761,13 @@ static void draw_text(void)
         char line[48];
         int k = 0;
 
-        while (s < e && k < p->cw - 2 && text_buf[s] != '\n')
+        while (s < e && k < p->cw - 3 && text_buf[s] != '\n')
             line[k++] = text_buf[s++];
         line[k] = 0;
         put(W_TEXT, c, r + 2 + i, line, T_BLACK);
     }
+    gad_scroll(W_TEXT, p->c + p->cw - 2, r + 2, rows, &text_top, text_nlines, rows);
     putf(W_TEXT, c, r + p->ch - 2, T_BLACK, "LINE %d/%d", text_top + 1, text_nlines);
-    put(W_TEXT, p->c + p->cw - 13, r + p->ch - 2, "<PREV  NEXT>", T_BLUE);
 }
 
 static void draw_play(void)
@@ -1528,7 +1799,13 @@ static void draw_play(void)
         putf(W_PLAY, c, r + 4, T_BLACK, "%s  %02u:%02u / %02u:%02u", wav_is_playing() ? "PLAYING" : "STOPPED",
              pos / 60, pos % 60, len / 60, len % 60);
     }
-    put(W_PLAY, c, r + 6, "[PLAY] [PAUSE] [STOP]", T_BLUE);
+    {
+        int playing = mod_is_open() ? mod_is_playing() : midi_is_open() ? midi_is_playing() : wav_is_playing();
+
+        gad_button(W_PLAY, c, r + 7, "PLAY", HIT_PBTN, playing);
+        gad_button(W_PLAY, c + 7, r + 7, "PAUSE", HIT_PBTN + 1, 0);
+        gad_button(W_PLAY, c + 15, r + 7, "STOP", HIT_PBTN + 2, 0);
+    }
 }
 
 static void draw_pic(void)
@@ -1538,19 +1815,16 @@ static void draw_pic(void)
     put(W_PIC, p->c + 2, p->r, cut(p->title, p->cw - 4), title_color(W_PIC));
     put(W_PIC, p->c + 1, p->r + p->ch - 2, pic_info, T_BLACK);
     if (pic_w > 0 && pic_file[0])
-        put(W_PIC, p->c + p->cw - 12, p->r + p->ch - 2, "[BACKDROP]", T_BLUE);
+        gad_button(W_PIC, p->c + p->cw - 12, p->r + p->ch - 2, "BACKDROP", HIT_BACKDROP, 0);
 }
 
 static void draw(void)
 {
-    int i;
+    int i, same;
 
     if (dirty)
-    {
         build_cover();
-        draw_frames();
-        dirty = 0;
-    }
+    ngads = 0;                                      /* the windows declare their gadgets again */
     text_begin();
     draw_desktop();
     for (i = 0; i < nopen; i++)
@@ -1568,6 +1842,17 @@ static void draw(void)
             draw_pic();
         else
             draw_cd();
+    same = ngads == ngads_drawn;
+    for (i = 0; same && i < ngads; i++)
+        same = gad_same(&gads[i], &gads_drawn[i]);
+    if (dirty || !same)                             /* the window layer: frames, then each window's gadgets */
+    {
+        for (i = 0; i < ngads; i++)
+            gads_drawn[i] = gads[i];
+        ngads_drawn = ngads;
+        draw_frames();
+        dirty = 0;
+    }
     text_end();
     jo_sprite_draw3D(ptr_id, CX(ptr_x, 16), CY(ptr_y, 16), 400);   /* last: on top */
 }
@@ -1852,9 +2137,6 @@ static void cd_button(int b)
 /* ------------------------------------------------------------------ */
 /* input */
 
-enum { HIT_NONE = -1, HIT_DESK = 100, HIT_TITLE = 200, HIT_CLOSE = 300, HIT_PREV = 400, HIT_NEXT = 500,
-       HIT_BODY = 600, HIT_MOUNT = 700, HIT_CDBTN = 800, HIT_SET = 900, HIT_DBTN = 950, HIT_PBTN = 970, HIT_BACKDROP = 990, HIT_GAME = 1000, HIT_FILE = 2000, HIT_TRACK = 3000, HIT_ISO = 4000 };
-
 static int inside(int x, int y, int w, int h)
 {
     return ptr_x >= x && ptr_x < x + w && ptr_y >= y && ptr_y < y + h;
@@ -1880,18 +2162,22 @@ static int hit(void)
         return HIT_CLOSE + w;
     if (inside(x, y, p->cw * 8, 9))
         return HIT_TITLE + w;
-    if (inside((p->c + p->cw - 13) * 8, (p->r + p->ch - 2) * 8, 40, 8))
-        return HIT_PREV + w;
-    if (inside((p->c + p->cw - 6) * 8, (p->r + p->ch - 2) * 8, 40, 8))
-        return HIT_NEXT + w;
+    for (i = ngads - 1; i >= 0; i--)                /* its gadgets */
+    {
+        gadget *g = &gads[i];
+
+        if (g->win != w || !inside(g->x, g->y, g->hw, g->h))
+            continue;
+        if (g->kind == G_CYCLE)
+            return g->hit + (ptr_x >= g->x + g->w / 2);
+        if (g->kind == G_SLIDER || g->kind == G_SCROLL)
+            return HIT_GAD + i;
+        return g->hit;
+    }
     if (w == W_CD)
     {
-        static const unsigned char bx[8] = { 0, 7, 15, 22, 27, 0, 15, 26 }, bw[8] = { 6, 7, 6, 4, 4, 13, 15, 8 };
         int c = p->c + 1;
 
-        for (i = 0; i < 8; i++)
-            if (inside((c + bx[i]) * 8, (i == 7 ? p->r + 2 : p->r + p->ch - (i < 5 ? 5 : 3)) * 8, bw[i] * 8, 8))
-                return HIT_CDBTN + i;
         if (iso_files)
         {
             for (i = 0; i < CD_ROWS; i++)
@@ -1903,25 +2189,6 @@ static int hit(void)
             if (cd_have_toc && cd_first + cd_top + i <= cd_last && inside(c * 8, (p->r + 4 + i) * 8, (p->cw - 2) * 8, 8))
                 return HIT_TRACK + cd_first + cd_top + i;
     }
-    if (w == W_SET)
-    {
-        static const unsigned char set_rows[5] = { 2, 4, 6, 10, 13 };  /* colour, pointer, screen, style, game start */
-        int c = p->c + 1;
-
-        for (i = 0; i < 5; i++)
-        {
-            if (inside((c + 15) * 8, (p->r + set_rows[i]) * 8, 24, 8))
-                return HIT_SET + i * 2;
-            if (inside((c + 28) * 8, (p->r + set_rows[i]) * 8, 24, 8))
-                return HIT_SET + i * 2 + 1;
-        }
-        if (set_backdrop[0] && inside((c + 27) * 8, (p->r + 9) * 8, 40, 8))
-            return HIT_SET + 10;
-        if (inside(c * 8, (p->r + 16) * 8, 48, 8))
-            return HIT_SET + 11;
-    }
-    if (w == W_GAMES && inside((p->c + 12) * 8, (p->r + p->ch - 2) * 8, 56, 8))
-        return HIT_MOUNT;
     if (w == W_GAMES)
         for (i = 0; i < PAGE; i++)
         {
@@ -1931,24 +2198,6 @@ static int hit(void)
             if (slot_shown[i] >= 0 && inside(sx - 4, sy - 4, 56, 80))
                 return HIT_GAME + slot_shown[i];
         }
-    if (w == W_PIC && pic_w > 0 && pic_file[0] && inside((p->c + p->cw - 12) * 8, (p->r + p->ch - 2) * 8, 80, 8))
-        return HIT_BACKDROP;
-    if (w == W_PLAY)
-    {
-        static const unsigned char px[3] = { 0, 7, 15 }, pw[3] = { 6, 7, 6 };
-
-        for (i = 0; i < 3; i++)
-            if (inside((p->c + 1 + px[i]) * 8, (p->r + 6) * 8, pw[i] * 8, 8))
-                return HIT_PBTN + i;
-    }
-    if (w == W_DISK)
-    {
-        static const unsigned char dx[3] = { 0, 7, 16 }, dw[3] = { 6, 8, 9 };
-
-        for (i = 0; i < 3; i++)
-            if (inside((p->c + 1 + dx[i]) * 8, (p->r + p->ch - 3) * 8, dw[i] * 8, 8))
-                return HIT_DBTN + i;
-    }
     if (w == W_DISK)
         for (i = 0; i < DISK_ROWS; i++)
             if (ftop + i < nfiles && inside((p->c + 1) * 8, (p->r + 3 + i) * 8, (p->cw - 2) * 8, 8))
@@ -2048,9 +2297,30 @@ static void step(void)
         cd_poll = 0;
         cd_refresh();
     }
+    if (!jo_is_input_key_pressed(0, JO_KEY_A))
+    {
+        held_hit = HIT_NONE;                        /* a button is up again */
+        act_kind = -1;
+        act_val = 0;
+    }
     if (drag >= 0)
     {
         drag_step();
+        return;
+    }
+    if (act_kind >= 0)                              /* a slider or scroll bar held: it follows the pointer */
+    {
+        int i;
+
+        for (i = 0; i < ngads && !(gads[i].kind == act_kind && gads[i].val == act_val); i++)
+            ;
+        if (i < ngads)
+        {
+            ++act_age;
+            gad_track(&gads[i], 0);
+        }
+        else
+            act_kind = -1;
         return;
     }
     if (jo_is_input_key_down(0, JO_KEY_B) || jo_is_input_key_down(0, JO_KEY_C))
@@ -2075,6 +2345,7 @@ static void step(void)
     twice = (h != HIT_NONE && h == click_item && click_age < 30);
     click_item = twice ? -1 : h;
     click_age = 0;
+    held_hit = h;                                   /* drawn pressed while A is held */
 
     hw = owner_at(ptr_x, ptr_y);                    /* a click on a window behind brings it to the front */
     if (hw >= 0 && hw != front())
@@ -2093,6 +2364,12 @@ static void step(void)
         drag = h - HIT_TITLE;                       /* held: drag */
         drag_dx = ptr_x - win[drag].c * 8;
         drag_dy = ptr_y - win[drag].r * 8;
+    }
+    else if (h >= HIT_GAD && h < HIT_GAD + MAX_GADS)
+    {
+        act_kind = gads[h - HIT_GAD].kind;          /* a slider or scroll bar: held from now on */
+        act_val = gads[h - HIT_GAD].val;
+        gad_track(&gads[h - HIT_GAD], 1);
     }
     else if (h >= HIT_PREV && h < HIT_PREV + N_WIN)
         page(h - HIT_PREV, -1);
