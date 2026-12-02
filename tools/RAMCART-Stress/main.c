@@ -115,6 +115,17 @@ static unsigned int     xr_size;
 #define MAP_REG         (*(volatile unsigned short *)0x25807024u)
 #define CS1_BASE        0x24000000u
 #define CS1_SIZE        KB(8192)
+/* 1.10a: step markers for test 13. jo_printf writes straight into VDP2 VRAM, so the last marker stays on screen even
+   if the bus hangs right after it. */
+static void             cs1_mark(const char *s)
+{
+    jo_printf_with_color(1, 16, JO_COLOR_INDEX_Yellow, "%-38s", s);
+}
+
+/* 1.10b: the cart ID is the low byte of the word at 0x24FFFFFE (cart_id holds that byte). 1.10/1.10a compared the
+   whole word, saw a false error, and the error check re-read 0x24FFFFFE as a longword: an SH-2 address error (not
+   4-byte aligned), which froze the Saturn. A mismatch is recorded without the re-read (width 0). */
+static void             cs1_check_id(void);
 #define XRAM_SIZE       KB(8192)
 #define SAROO_ID        (*(volatile unsigned short *)0x25807000u)   /* "SR" on a SAROO */
 #define XRAM_RND_FRAMES 60u
@@ -258,6 +269,14 @@ static void             record_error_x(const unsigned int addr, const unsigned i
 static void             record_error(const unsigned int addr, const unsigned int expected, const unsigned int got)
 {
     record_error_x(addr, expected, expected, got, 4);
+}
+
+static void             cs1_check_id(void)
+{
+    const unsigned int  id = CART_ID_WORD & 0xFFu;
+
+    if (id != (cart_id & 0xFFu))
+        record_error_x(0x24FFFFFEu, cart_id & 0xFFu, cart_id & 0xFFu, id, 0);
 }
 
 /* Address of the byte `offset` of the cartridge RAM (the banks one after the other) */
@@ -1372,7 +1391,9 @@ static void             step(void)
                     test_status[T_CS1] = S_NOSAROO;
                 return;
             }
+            cs1_mark("T13 A: WRITING MAP REG = 2");
             MAP_REG = 2;
+            cs1_mark("T13 B: READING MAP REG BACK");
             if ((MAP_REG & 7u) != 2u)
             {
                 MAP_REG = 0;
@@ -1381,8 +1402,14 @@ static void             step(void)
                     test_status[T_CS1] = S_NOCS1;
                 return;
             }
-            if (CART_ID_WORD != (unsigned short)cart_id)     /* the ID must not move into the window */
-                record_error(0x24FFFFFEu, cart_id, CART_ID_WORD);
+            cs1_mark("T13 C: READING CART ID 24FFFFFE");
+            cs1_check_id();                     /* the ID must not move into the window */
+            cs1_mark("T13 D: FIRST WRITE TO 24000000");
+            *(volatile unsigned int *)CS1_BASE = 0x12345678u;
+            cs1_mark("T13 E: FIRST READ FROM 24000000");
+            if (*(volatile unsigned int *)CS1_BASE != 0x12345678u)
+                record_error(CS1_BASE, 0x12345678u, *(volatile unsigned int *)CS1_BASE);
+            cs1_mark("T13 F: STARTING THE 8MB TEST");
             pos = 0;
             xr_base = CS1_BASE;
             xr_size = CS1_SIZE;
@@ -1392,8 +1419,7 @@ static void             step(void)
         }
         if (run_xram_frame())
         {
-            if (CART_ID_WORD != (unsigned short)cart_id)
-                record_error(0x24FFFFFEu, cart_id, CART_ID_WORD);
+            cs1_check_id();
             MAP_REG = 0;
             finish_test();
         }
@@ -1483,7 +1509,7 @@ static void             draw(void)
     unsigned int        percent;
 
     jo_set_printf_color_index(JO_COLOR_INDEX_White);
-    jo_printf(1, 1, "RAM CART STRESS 1.10       RUN %u", run_count);
+    jo_printf(1, 1, "RAM CART STRESS 1.10B      RUN %u", run_count);
     switch (cart_kind)
     {
     case KIND_4MB:
