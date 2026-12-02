@@ -1504,6 +1504,21 @@ static void vbi_hook(u32 vbr)
     if (!readable(vbr + 0x100) || (vbr & 3))
         return;
     v = R32(vbr + 0x100);
+    /* Installed through the BIOS (SYS_SETSINT): the vector is the BIOS's
+       dispatcher in RAM, which sets SR from a table at 0x06000980 (vector x 4:
+       SR in the top half, SCU mask bits ORed in below) before it calls the
+       game. VBLANK-IN is 00F0FFFF there: level 15, every SCU interrupt
+       masked. 00E0FFFF is level 14 with still every SCU interrupt masked. */
+    if (v == 0x06000840u && CODE(0x06000840u) == 0x2F06 && CODE(0x06000844u) == 0xE040 &&
+        CODE(0x060008F4u) == 0x2F16 && R32(0x06000960u) == 0x06000980u)
+    {
+        u32 e = R32(0x06000A80u);
+
+        if ((e >> 16) == 0x00F0)
+            R32(0x06000A80u) = (e & 0xFFFFu) | 0x00E00000u;
+        mon_game_vbi = v;
+        return;
+    }
     if (v == (u32)vbi_entry || !v || (v & 1) || !readable(v))
         return;
     mon_game_vbi = v;
