@@ -7,7 +7,7 @@
 *
 *   Hard disk   the files on DISK.VHD (FAT16, FatFs): [OPEN] shows text files,
 *               [DELETE] (click twice), [NEW DIR]; WAV and MID files open the player, BMP and TGA the
-*               picture viewer
+*               picture viewer ([BACKDROP] makes the picture the desktop backdrop)
 *   Games       a drawer window: a cover icon for every CD image on the SD
 *               card; open one to boot the game; reset during the game comes
 *               back here with the drawer open on that game (STATE.CFG)
@@ -15,7 +15,8 @@
 *               mounted from the Games drawer with [MOUNT]) or in the
 *               console's own drive; track list, play, pause, stop;
 *               [FILES] shows a data disc's folders and files (ISO9660)
-*   Settings    desktop colour, pointer speed, screen (320 or 352 x 224 or
+*   Settings    desktop colour, pointer speed, backdrop and its style (fit,
+*               fill, stretch, centre, tile), screen (320 or 352 x 224 or
 *               240), game start (reset or fast); [SAVE] writes SETTINGS.CFG
 *               (a new screen mode restarts the OS in place, in about a
 *               second: the pixel clock change resets the video chips)
@@ -42,7 +43,7 @@
 #include "midi.h"
 #include "mod.h"
 
-#define VERSION     "0.13"
+#define VERSION     "0.14"
 
 /* screen: 320 or 352 x 224 or 240 (Settings), text cells of 8 x 8: up to 44 x 30 */
 #define COLS_MAX    44
@@ -124,7 +125,7 @@ static window       win[N_WIN] =
     { 0, 9, 3, 34, 22, "HARD DISK" },
     { 0, 7, 2, 37, 25, "GAMES" },
     { 0, 8, 4, 35, 22, "CD DRIVE" },
-    { 0, 9, 5, 34, 14, "SETTINGS" },
+    { 0, 9, 4, 34, 18, "SETTINGS" },
     { 0, 3, 2, 40, 25, "TEXT" },
     { 0, 8, 9, 32, 9, "PLAYER" },
     { 0, 2, 1, 40, 26, "PICTURE" },
@@ -190,8 +191,15 @@ static int          niso, iso_files, iso_sel, iso_top, iso_depth;
 static unsigned int iso_dir_lba[ISO_DEPTH], iso_dir_size[ISO_DEPTH];
 static char         iso_path[64];
 
-/* settings (SETTINGS.CFG: COLOUR=n, POINTER=n, FASTSTART=n, SCREEN=n) */
-static int          set_colour, set_ptr = 1, set_fast, set_screen = 1, cur_screen = 1, restarted;
+/* settings (SETTINGS.CFG: COLOUR=n, POINTER=n, FASTSTART=n, SCREEN=n, STYLE=n, BACKDROP=path) */
+static int          set_colour, set_ptr = 1, set_fast, set_screen = 1, cur_screen = 1, restarted, set_style = PIC_FIT;
+static char         set_backdrop[96], pic_file[96];
+static const char  *const style_names[PIC_STYLES] = { "FIT", "FILL", "STRETCH", "CENTRE", "TILE" };
+
+/* the desktop backdrop: built in low work RAM in rows of 512 pixels, as the
+   window layer (NBG1, VDP2 bank A0), and copied there by DMA at each redraw */
+#define BACKDROP    ((jo_color *)0x00250000u)       /* 512 x 240 x 2 = 240 KB, up to 0x0028C000 */
+#define NBG1_VRAM   ((void *)0x25E00000u)
 static const jo_color desk_cols[5] =
 {
     JO_COLOR_RGB(0, 84, 170), JO_COLOR_RGB(0, 110, 110), JO_COLOR_RGB(88, 88, 100),
@@ -234,8 +242,18 @@ static const char *cut(const char *s, int n)
     return buf;
 }
 
+static int          backdrop_ok;
+
 static void set_status(const char *s)
 {
+    int k;
+
+    for (k = 0; s[k] && s[k] == status[k]; k++)
+        ;
+    if (s[k] == status[k])
+        return;
+    if (backdrop_ok)                                /* its backing strip on the backdrop */
+        dirty = 1;
     copy_str(status, s, sizeof(status));
 }
 
@@ -394,7 +412,16 @@ static void draw_frames(void)
 {
     int i;
 
-    fill(0, 0, SCR_W, SCR_H, desk_cols[set_colour]);
+    fill(0, 0, backdrop_ok ? 1 : SCR_W, backdrop_ok ? 1 : SCR_H, desk_cols[set_colour]);  /* (also readies jo's layer) */
+    if (backdrop_ok)
+    {
+        jo_dma_copy(BACKDROP, NBG1_VRAM, 1024u * (unsigned int)SCR_H);
+        fill(0, 0, SCR_W, 8, desk_cols[set_colour]);                       /* the title line */
+        for (i = 0; i < N_ICONS; i++)                                       /* the icon names */
+            fill(8, (ICON_Y(i) + 34) / 8 * 8, (int)jo_strlen(icon_name[i]) * 8, 8, desk_cols[set_colour]);
+        if (status[0])
+            fill(0, (ROWS - 1) * 8, (int)jo_strlen(status) * 8, 8, desk_cols[set_colour]);
+    }
     for (i = 0; i < nopen; i++)
     {
         window *w = &win[order[i]];
@@ -627,10 +654,36 @@ static int setting(const char *buf, const char *key, int def, int max)
     return def;
 }
 
+/* a text setting: the rest of the KEY= line */
+static void setting_str(const char *buf, const char *key, char *out, int size)
+{
+    const char *s = buf;
+    int k, n;
+
+    out[0] = 0;
+    while (*s)
+    {
+        for (k = 0; key[k] && s[k] == key[k]; k++)
+            ;
+        if (!key[k] && s[k] == '=')
+        {
+            s += k + 1;
+            for (n = 0; n < size - 1 && s[n] && s[n] != '\r' && s[n] != '\n'; n++)
+                out[n] = s[n];
+            out[n] = 0;
+            return;
+        }
+        while (*s && *s != '\n')
+            ++s;
+        if (*s)
+            ++s;
+    }
+}
+
 static void load_settings(void)
 {
     FIL  f;
-    char buf[160];
+    char buf[320];
     UINT n = 0;
 
     if (!mounted || f_open(&f, "/SETTINGS.CFG", FA_READ) != FR_OK)
@@ -642,17 +695,33 @@ static void load_settings(void)
     set_ptr = setting(buf, "POINTER", 1, 2);
     set_fast = setting(buf, "FASTSTART", 0, 1);
     set_screen = setting(buf, "SCREEN", 1, 3);
+    set_style = setting(buf, "STYLE", PIC_FIT, PIC_STYLES - 1);
+    setting_str(buf, "BACKDROP", set_backdrop, sizeof(set_backdrop));
+}
+
+/* the backdrop picture in the current screen mode, style and colour (none: the plain colour) */
+static void load_backdrop(void)
+{
+    backdrop_ok = 0;
+    if (set_backdrop[0] && mounted)
+    {
+        set_status("LOADING THE BACKDROP...");
+        backdrop_ok = pic_backdrop(set_backdrop, BACKDROP, 512, SCR_W, SCR_H, set_style, desk_cols[set_colour]) == 0;
+        set_status(backdrop_ok ? "" : "CAN'T LOAD THE BACKDROP");
+    }
+    dirty = 1;
 }
 
 static int save_settings(void)
 {
     FIL  f;
-    char buf[96];
+    char buf[256];
     UINT n;
 
     if (!mounted || cd_real)
         return -1;
-    jo_sprintf(buf, "COLOUR=%d\r\nPOINTER=%d\r\nFASTSTART=%d\r\nSCREEN=%d\r\n", set_colour, set_ptr, set_fast, set_screen);
+    jo_sprintf(buf, "COLOUR=%d\r\nPOINTER=%d\r\nFASTSTART=%d\r\nSCREEN=%d\r\nSTYLE=%d\r\nBACKDROP=%s\r\n",
+               set_colour, set_ptr, set_fast, set_screen, set_style, set_backdrop);
     if (f_open(&f, "/SETTINGS.CFG", FA_WRITE | FA_CREATE_ALWAYS) != FR_OK)
         return -1;
     f_write(&f, buf, jo_strlen(buf), &n);
@@ -1146,14 +1215,32 @@ static void draw_set(void)
     put(W_SET, c + 28, r + 6, "[>]", T_BLUE);
     if (set_screen != cur_screen)
         put(W_SET, c, r + 7, "[SAVE] SWITCHES THE SCREEN", T_BLACK);
-    put(W_SET, c, r + 9, "GAME START", T_BLACK);
-    put(W_SET, c + 15, r + 9, "[<]", T_BLUE);
-    put(W_SET, c + 19, r + 9, set_fast ? "FAST" : "RESET", T_BLACK);
-    put(W_SET, c + 28, r + 9, "[>]", T_BLUE);
-    put(W_SET, c, r + 10, set_fast ? "FAST: NO RESET, TRY IT PER GAME" : "RESET: THE SAFE WAY", T_BLACK);
+    put(W_SET, c, r + 9, "BACKDROP", T_BLACK);
+    if (set_backdrop[0])
+    {
+        const char *b = set_backdrop, *s;
+
+        for (s = b; *s; s++)                        /* the file name, without its folders */
+            if (*s == '/')
+                b = s + 1;
+        put(W_SET, c + 10, r + 9, cut(b, 16), T_BLACK);
+        put(W_SET, c + 27, r + 9, "[OFF]", T_BLUE);
+    }
+    else
+        put(W_SET, c + 10, r + 9, "NONE", T_BLACK);
+    put(W_SET, c, r + 10, "BACKDROP STYLE", T_BLACK);
+    put(W_SET, c + 15, r + 10, "[<]", T_BLUE);
+    put(W_SET, c + 19, r + 10, style_names[set_style], T_BLACK);
+    put(W_SET, c + 28, r + 10, "[>]", T_BLUE);
+    put(W_SET, c, r + 11, "SET IT FROM THE PICTURE VIEWER", T_BLACK);
+    put(W_SET, c, r + 13, "GAME START", T_BLACK);
+    put(W_SET, c + 15, r + 13, "[<]", T_BLUE);
+    put(W_SET, c + 19, r + 13, set_fast ? "FAST" : "RESET", T_BLACK);
+    put(W_SET, c + 28, r + 13, "[>]", T_BLUE);
+    put(W_SET, c, r + 14, set_fast ? "FAST: NO RESET, TRY IT PER GAME" : "RESET: THE SAFE WAY", T_BLACK);
     if (set_fast && level < 4)
-        put(W_SET, c, r + 11, "FAST NEEDS SAROO API LEVEL 4", T_BLACK);
-    put(W_SET, c, r + 12, "[SAVE]", T_BLUE);
+        put(W_SET, c, r + 15, "FAST NEEDS SAROO API LEVEL 4", T_BLACK);
+    put(W_SET, c, r + 16, "[SAVE]", T_BLUE);
 }
 
 /* ---- file manager ---- */
@@ -1305,9 +1392,17 @@ static void open_pic(const char *name)
     if (r != 0)
     {
         pic_w = 0;
-        set_status(r == -2 ? "UNSUPPORTED PICTURE KIND" : r == -4 ? "PICTURE TOO BIG (7 MB MAX)" : "CAN'T READ THE PICTURE");
+        set_status(r == -2 ? "UNSUPPORTED PICTURE KIND" : r == -4 ? "PICTURE TOO BIG (5 MB MAX)" : "CAN'T READ THE PICTURE");
         return;
     }
+    if (f_getcwd(pic_file, sizeof(pic_file)) != FR_OK)  /* the full path, for [BACKDROP] */
+        pic_file[0] = 0;
+    if (pic_file[0] && pic_file[jo_strlen(pic_file) - 1] != '/' && (int)jo_strlen(pic_file) < (int)sizeof(pic_file) - 1)
+        copy_str(pic_file + jo_strlen(pic_file), "/", 2);
+    if (jo_strlen(pic_file) + jo_strlen(name) < (int)sizeof(pic_file))
+        copy_str(pic_file + jo_strlen(pic_file), name, (int)sizeof(pic_file) - jo_strlen(pic_file));
+    else
+        pic_file[0] = 0;
     copy_str(pic_title, name, sizeof(pic_title));
     win[W_PIC].title = pic_title;
     set_status("");
@@ -1442,6 +1537,8 @@ static void draw_pic(void)
 
     put(W_PIC, p->c + 2, p->r, cut(p->title, p->cw - 4), title_color(W_PIC));
     put(W_PIC, p->c + 1, p->r + p->ch - 2, pic_info, T_BLACK);
+    if (pic_w > 0 && pic_file[0])
+        put(W_PIC, p->c + p->cw - 12, p->r + p->ch - 2, "[BACKDROP]", T_BLUE);
 }
 
 static void draw(void)
@@ -1756,7 +1853,7 @@ static void cd_button(int b)
 /* input */
 
 enum { HIT_NONE = -1, HIT_DESK = 100, HIT_TITLE = 200, HIT_CLOSE = 300, HIT_PREV = 400, HIT_NEXT = 500,
-       HIT_BODY = 600, HIT_MOUNT = 700, HIT_CDBTN = 800, HIT_SET = 900, HIT_DBTN = 950, HIT_PBTN = 970, HIT_GAME = 1000, HIT_FILE = 2000, HIT_TRACK = 3000, HIT_ISO = 4000 };
+       HIT_BODY = 600, HIT_MOUNT = 700, HIT_CDBTN = 800, HIT_SET = 900, HIT_DBTN = 950, HIT_PBTN = 970, HIT_BACKDROP = 990, HIT_GAME = 1000, HIT_FILE = 2000, HIT_TRACK = 3000, HIT_ISO = 4000 };
 
 static int inside(int x, int y, int w, int h)
 {
@@ -1808,18 +1905,20 @@ static int hit(void)
     }
     if (w == W_SET)
     {
-        static const unsigned char set_rows[4] = { 2, 4, 6, 9 };   /* colour, pointer, screen, game start */
+        static const unsigned char set_rows[5] = { 2, 4, 6, 10, 13 };  /* colour, pointer, screen, style, game start */
         int c = p->c + 1;
 
-        for (i = 0; i < 4; i++)
+        for (i = 0; i < 5; i++)
         {
             if (inside((c + 15) * 8, (p->r + set_rows[i]) * 8, 24, 8))
                 return HIT_SET + i * 2;
             if (inside((c + 28) * 8, (p->r + set_rows[i]) * 8, 24, 8))
                 return HIT_SET + i * 2 + 1;
         }
-        if (inside(c * 8, (p->r + 12) * 8, 48, 8))
-            return HIT_SET + 8;
+        if (set_backdrop[0] && inside((c + 27) * 8, (p->r + 9) * 8, 40, 8))
+            return HIT_SET + 10;
+        if (inside(c * 8, (p->r + 16) * 8, 48, 8))
+            return HIT_SET + 11;
     }
     if (w == W_GAMES && inside((p->c + 12) * 8, (p->r + p->ch - 2) * 8, 56, 8))
         return HIT_MOUNT;
@@ -1832,6 +1931,8 @@ static int hit(void)
             if (slot_shown[i] >= 0 && inside(sx - 4, sy - 4, 56, 80))
                 return HIT_GAME + slot_shown[i];
         }
+    if (w == W_PIC && pic_w > 0 && pic_file[0] && inside((p->c + p->cw - 12) * 8, (p->r + p->ch - 2) * 8, 80, 8))
+        return HIT_BACKDROP;
     if (w == W_PLAY)
     {
         static const unsigned char px[3] = { 0, 7, 15 }, pw[3] = { 6, 7, 6 };
@@ -2003,13 +2104,15 @@ static void step(void)
         if (twice)
             boot_game();
     }
-    else if (h >= HIT_SET && h < HIT_SET + 9)
+    else if (h >= HIT_SET && h < HIT_SET + 12)
     {
         int b = h - HIT_SET;
 
         if (b == 0 || b == 1)
         {
             set_colour = (set_colour + (b ? 1 : 4)) % 5;
+            if (backdrop_ok)
+                load_backdrop();                    /* its borders in the new colour */
             dirty = 1;
         }
         else if (b == 2 || b == 3)
@@ -2017,7 +2120,17 @@ static void step(void)
         else if (b == 4 || b == 5)
             set_screen = (set_screen + (b == 5 ? 1 : 3)) % 4;
         else if (b == 6 || b == 7)
+        {
+            set_style = (set_style + (b == 7 ? 1 : PIC_STYLES - 1)) % PIC_STYLES;
+            load_backdrop();
+        }
+        else if (b == 8 || b == 9)
             set_fast ^= 1;
+        else if (b == 10)
+        {
+            set_backdrop[0] = 0;
+            load_backdrop();
+        }
         else if (save_settings() != 0)
             set_status("SETTINGS NOT SAVED");
         else if (set_screen != cur_screen)
@@ -2040,6 +2153,13 @@ static void step(void)
         cd_sel = h - HIT_TRACK - 1;
         if (twice)
             cd_play_track(h - HIT_TRACK);
+    }
+    else if (h == HIT_BACKDROP)
+    {
+        copy_str(set_backdrop, pic_file, sizeof(set_backdrop));
+        load_backdrop();
+        if (backdrop_ok)
+            set_status(save_settings() == 0 ? "BACKDROP SET" : "BACKDROP SET, NOT SAVED");
     }
     else if (h >= HIT_PBTN && h < HIT_PBTN + 3)
     {
@@ -2134,6 +2254,7 @@ void jo_main(void)
             free_mb = (unsigned int)(nclst * pfs->csize / 2048u);
         count_boot(!restarted);
         dirty = 1;
+        load_backdrop();
     }
     saroo_logf("Saturn OS %s: %s (API level %d), disk %s, boot %d, screen %s\n", VERSION, restarted ? "restarted" : "started",
                level, mounted ? label : "missing", boots, screen_names[cur_screen]);

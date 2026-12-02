@@ -7,9 +7,15 @@
  */
 #include "pic.h"
 
-#define FILE_BUF    ((unsigned char *)0x22800000u)  /* cart RAM (CS0): up to 6 MB of file (the tracker's file follows) */
-#define FILE_MAX    (6u * 1024u * 1024u)
+#ifdef PIC_PC_TEST                                  /* PC test harness: cart RAM as an array */
+extern unsigned char pc_cart[];
+#define FILE_BUF    (pc_cart)
+#define TGA_BUF     (pc_cart + 8u * 1024u * 1024u)
+#else
+#define FILE_BUF    ((unsigned char *)0x22800000u)  /* cart RAM (CS0): up to 5 MB of file (the MIDI and tracker files follow) */
 #define TGA_BUF     ((unsigned char *)0x22400000u)  /* an RLE TGA, unpacked (up to 4 MB) */
+#endif
+#define FILE_MAX    (5u * 1024u * 1024u)
 #define TGA_MAX     (4u * 1024u * 1024u)
 
 static unsigned int rd16(const unsigned char *p) { return p[0] | (p[1] << 8); }
@@ -119,13 +125,13 @@ static int parse_tga(const unsigned char *b, unsigned int size, src_img *s, char
     return 0;
 }
 
-int pic_load(const char *name, jo_color *out, int max_w, int max_h, int *out_w, int *out_h, char *info)
+/* reads the file into cart RAM and finds its pixels */
+static int load_src(const char *name, src_img *s, char *info)
 {
     FIL f;
     UINT n = 0;
     unsigned int size;
-    src_img s;
-    int r, dw, dh, x, y, is_bmp;
+    int r;
 
     if (f_open(&f, name, FA_READ) != FR_OK)
         return -1;
@@ -139,12 +145,86 @@ int pic_load(const char *name, jo_color *out, int max_w, int max_h, int *out_w, 
     f_close(&f);
     if (n != size)
         return -1;
-    is_bmp = FILE_BUF[0] == 'B' && FILE_BUF[1] == 'M';
-    r = is_bmp ? parse_bmp(FILE_BUF, size, &s, info) : parse_tga(FILE_BUF, size, &s, info);
+    r = (FILE_BUF[0] == 'B' && FILE_BUF[1] == 'M') ? parse_bmp(FILE_BUF, size, s, info) : parse_tga(FILE_BUF, size, s, info);
     if (r)
         return r;
-    if (s.w <= 0 || s.h <= 0)
-        return -2;
+    return s->w > 0 && s->h > 0 ? 0 : -2;
+}
+
+int pic_backdrop(const char *name, jo_color *out, int pitch, int scr_w, int scr_h, int style, jo_color bg)
+{
+    src_img s;
+    char info[40];
+    int r, x, y, dx0, dy0, dw, dh;
+
+    r = load_src(name, &s, info);
+    if (r)
+        return r;
+    switch (style)
+    {
+    case PIC_FILL:                  /* cover the screen, keeping the proportions: the overflow is cut */
+    case PIC_FIT:                   /* inside the screen, keeping the proportions */
+        dw = scr_w;
+        dh = s.h * scr_w / s.w;
+        if ((style == PIC_FIT) == (dh > scr_h))
+        {
+            dh = scr_h;
+            dw = s.w * scr_h / s.h;
+        }
+        break;
+    case PIC_STRETCH:
+        dw = scr_w;
+        dh = scr_h;
+        break;
+    default:                        /* PIC_CENTRE, PIC_TILE: 1:1 */
+        dw = s.w;
+        dh = s.h;
+        break;
+    }
+    if (dw < 1)
+        dw = 1;
+    if (dh < 1)
+        dh = 1;
+    dx0 = style == PIC_TILE ? 0 : (scr_w - dw) / 2;
+    dy0 = style == PIC_TILE ? 0 : (scr_h - dh) / 2;
+    for (y = 0; y < scr_h; y++)
+    {
+        jo_color *row = out + y * pitch;
+        int ry = y - dy0, sy;
+
+        if (style == PIC_TILE)
+            sy = y % s.h;
+        else if (ry < 0 || ry >= dh)
+        {
+            for (x = 0; x < scr_w; x++)
+                row[x] = bg;
+            continue;
+        }
+        else
+            sy = ry * s.h / dh;
+        for (x = 0; x < scr_w; x++)
+        {
+            int rx = x - dx0;
+
+            if (style == PIC_TILE)
+                row[x] = pixel(&s, x % s.w, sy);
+            else if (rx < 0 || rx >= dw)
+                row[x] = bg;
+            else
+                row[x] = pixel(&s, rx * s.w / dw, sy);
+        }
+    }
+    return 0;
+}
+
+int pic_load(const char *name, jo_color *out, int max_w, int max_h, int *out_w, int *out_h, char *info)
+{
+    src_img s;
+    int r, dw, dh, x, y;
+
+    r = load_src(name, &s, info);
+    if (r)
+        return r;
     dw = max_w;                     /* fit, keeping the proportions */
     dh = s.h * max_w / s.w;
     if (dh > max_h)

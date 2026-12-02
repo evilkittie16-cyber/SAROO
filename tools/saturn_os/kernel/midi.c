@@ -21,7 +21,7 @@
 #define SMPC_COM    (*(volatile unsigned char *)0x2010001Fu)
 #define SMPC_SF     (*(volatile unsigned char *)0x20100063u)
 
-#define FILE_BUF    ((unsigned char *)0x22800000u)  /* cart RAM: the whole file (as the picture loader) */
+#define FILE_BUF    ((unsigned char *)0x22D00000u)  /* cart RAM (CS0): the whole file, past the picture loader's 5 MB */
 #define FILE_MAX    (1024u * 1024u)
 
 #define FIRST_SLOT  2
