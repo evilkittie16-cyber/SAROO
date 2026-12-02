@@ -1,5 +1,5 @@
 /*******************************************************************
-* SAROO-DevTest 1.4: tests saroo_dev.h 2 (SAROO phase 5) on hardware.
+* SAROO-DevTest 1.5: tests saroo_dev.h 3 (SAROO phase 5.1) on hardware.
 *
 *  1. SAROO and its function table ('SR05' at 0x02000F40)
 *  2. API level (1: saroo_logf, crash dumps, FRT left alone)
@@ -14,6 +14,10 @@
 * 10. the SH-2 FRT: TCR set to a marker, a file read, TCR unchanged
 * 11. cart RAM size (32 MB with AA24, else 16)
 * 12. the results appended to the log
+* 13. emulated hard disk: open /SAROO/DEVDISK.IMG (created, 1 MB, if missing)
+* 14. write 64 sectors at a different place each run, read back, check
+* 15. 32 single-sector writes (timed), read back in one call, check
+* 16. writes and reads past the end of the image are refused
 * START runs it again. C crashes the program on purpose (a misaligned read):
 * the screen should turn red and /SAROO/saroo.log get a crash dump; then
 * reset the console.
@@ -28,19 +32,24 @@
 #define TEST_FILE   "/SAROO/DEVTEST.BIN"
 #define SH2_TCR     (*(volatile unsigned char *)0xFFFFFE16u)  /* FRT timer control */
 #define VDP2_TVSTAT (*(volatile unsigned short *)0x25F80004u) /* bit 0: 1 = PAL (50 Hz) */
-#define NTESTS      12
+#define NTESTS      16
+#define DISK_FILE   "/SAROO/DEVDISK.IMG"
+#define DISK_SECT   2048u                                  /* 1 MB */
 
 enum { R_WAIT, R_PASS, R_FAIL };
 
 static int          res[NTESTS];
 static int          val[NTESTS];
 static unsigned int write_ms, read_ms, runs, total_w_kbs, total_r_kbs, us_per_sec;
+static unsigned int disk_open_us, disk64_w_us, disk64_r_us, disk1_us;
+static saroo_disk   hd;
 static char         line[96];
 
 static const char *const names[NTESTS] =
 {
     "SAROO + TABLE", "API LEVEL", "LOG APPEND", "LOGF", "WRITE 512KB", "READ + CHECK", "WRITE AT 1000",
-    "MISSING FILE", "TIMER 60 FRAMES", "FRT LEFT ALONE", "CART RAM (MB)", "LOG RESULTS"
+    "MISSING FILE", "TIMER 60 FRAMES", "FRT LEFT ALONE", "CART RAM (MB)", "LOG RESULTS",
+    "DISK OPEN", "DISK 64 SECTORS", "DISK 32 x 1 SECT", "DISK BOUNDS"
 };
 
 static int text_len(const char *s)
@@ -93,7 +102,7 @@ static void run_tests(void)
     set(1, saroo_api_level() >= 1, saroo_api_level());
 
     /* 3, 4 */
-    jo_sprintf(line, "SAROO-DevTest 1.4 run %u: start\n", runs);
+    jo_sprintf(line, "SAROO-DevTest 1.5 run %u: start\n", runs);
     n = saroo_log(line);
     set(2, n == text_len(line), n);
     n = saroo_logf("  logf: %d %u %x %s %c %08x\n", -12, 34u, 0xBEEFu, "ok", 'Z', 0x1234u);
@@ -178,10 +187,89 @@ static void run_tests(void)
     n = saroo_cart_ram_mb();
     set(10, n == 16 || n == 32, n);
 
+    /* 13: the emulated hard disk (an image file; created here, zeroed) */
+    {
+        unsigned int t0 = saroo_time_us();
+
+        n = saroo_disk_open(&hd, DISK_FILE);
+        if (n != (int)DISK_SECT)
+        {
+            for (i = 0; i < BUF_BYTES / 4; i++)
+                BUF[i] = 0;
+            n = saroo_disk_create(&hd, DISK_FILE, DISK_SECT, BUF, BUF_BYTES);
+        }
+        disk_open_us = saroo_time_us() - t0;
+        set(12, n == (int)DISK_SECT, n);
+    }
+
+    /* 14: 64 sectors (32 KB) somewhere new each run */
+    if (res[12] == R_PASS)
+    {
+        unsigned int lba = (runs * 397u) % (DISK_SECT - 64u), t0, w = 64u * 128u;
+
+        for (i = 0; i < w; i++)
+            BUF[i] = pattern(i + lba, seed ^ 0x55AA55AAu);
+        t0 = saroo_time_us();
+        n = saroo_disk_write(&hd, lba, 64, BUF);
+        disk64_w_us = saroo_time_us() - t0;
+        if (n == 64)
+        {
+            for (i = 0; i < w; i++)
+                BUF[i] = 0;
+            t0 = saroo_time_us();
+            n = saroo_disk_read(&hd, lba, 64, BUF);
+            disk64_r_us = saroo_time_us() - t0;
+            bad = 0;
+            for (i = 0; i < w; i++)
+                if (BUF[i] != pattern(i + lba, seed ^ 0x55AA55AAu))
+                    ++bad;
+            set(13, n == 64 && bad == 0, bad ? (int)bad : (int)lba);
+        }
+        else
+            set(13, 0, n);
+    }
+
+    /* 15: one sector per call, as an OS's small writes would be */
+    if (res[12] == R_PASS)
+    {
+        unsigned int lba = DISK_SECT - 32u - (runs % 64u) * 8u, t0, s, ok = 1;
+
+        t0 = saroo_time_us();
+        for (s = 0; s < 32u && ok; s++)
+        {
+            for (i = 0; i < 128u; i++)
+                BUF[i] = pattern(s * 128u + i, seed + 7u);
+            ok = saroo_disk_write(&hd, lba + s, 1, BUF) == 1;
+        }
+        disk1_us = saroo_time_us() - t0;
+        bad = 0;
+        if (ok && saroo_disk_read(&hd, lba, 32, BUF) == 32)
+        {
+            for (i = 0; i < 32u * 128u; i++)
+                if (BUF[i] != pattern(i, seed + 7u))
+                    ++bad;
+        }
+        else
+            ok = 0;
+        set(14, ok && bad == 0, (ok && bad == 0) ? (int)(disk1_us / 1000u) : (int)bad);
+    }
+
+    /* 16: outside the image must fail (and not grow the file) */
+    if (res[12] == R_PASS)
+    {
+        int a = saroo_disk_write(&hd, DISK_SECT - 1u, 2, BUF);
+        int b = saroo_disk_read(&hd, DISK_SECT, 1, BUF);
+        int c = saroo_disk_open(&hd, DISK_FILE);
+
+        set(15, a < 0 && b < 0 && c == (int)DISK_SECT, c);
+    }
     /* 12 */
     n = saroo_logf("  write %u ms, read %u ms (512 KB), check %s, timer %u us/60 frames (%s), cart %d MB\n", write_ms, read_ms,
                    res[5] == R_PASS ? "ok" : "BAD", us_per_sec, (VDP2_TVSTAT & 1u) ? "50 Hz" : "60 Hz", val[10]);
     set(11, n > 0, n);
+    saroo_logf("  disk: open %u us, 64 sectors write %u us read %u us, 32 x 1 sector writes %u us, %s\n",
+               disk_open_us, disk64_w_us, disk64_r_us, disk1_us,
+               (res[12] == R_PASS && res[13] == R_PASS && res[14] == R_PASS && res[15] == R_PASS) ? "ok" : "BAD");
 }
 
 static void draw(void)
@@ -189,7 +277,7 @@ static void draw(void)
     int i;
 
     jo_set_printf_color_index(JO_COLOR_INDEX_White);
-    jo_printf(1, 1, "SAROO-DEVTEST 1.4  %s    RUN %u", (VDP2_TVSTAT & 1u) ? "50HZ" : "60HZ", runs);
+    jo_printf(1, 1, "SAROO-DEVTEST 1.5  %s    RUN %u", (VDP2_TVSTAT & 1u) ? "50HZ" : "60HZ", runs);
     for (i = 0; i < NTESTS; i++)
     {
         jo_printf_with_color(1, 3 + i, JO_COLOR_INDEX_White, "%2d %-15s", i + 1, names[i]);
@@ -201,15 +289,16 @@ static void draw(void)
             jo_printf_with_color(20, 3 + i, JO_COLOR_INDEX_White, "-                ");
     }
     jo_set_printf_color_index(JO_COLOR_INDEX_White);
-    jo_printf(1, 16, "MAP %u  (2 = PHASE 4 LAYOUT)       ", val[0]);
-    jo_printf(1, 17, "WRITE %5u MS  %4u KB/S       ", write_ms, write_ms ? (BUF_BYTES / 1024u) * 1000u / write_ms : 0u);
-    jo_printf(1, 18, "READ  %5u MS  %4u KB/S       ", read_ms, read_ms ? (BUF_BYTES / 1024u) * 1000u / read_ms : 0u);
+    jo_printf(1, 20, "MAP %u  (2 = PHASE 4 LAYOUT)       ", val[0]);
+    jo_printf(1, 21, "FILE W %4u R %4u MS  %4u/%4u KB/S ", write_ms, read_ms, write_ms ? (BUF_BYTES / 1024u) * 1000u / write_ms : 0u,
+              read_ms ? (BUF_BYTES / 1024u) * 1000u / read_ms : 0u);
     if (runs)
-        jo_printf(1, 19, "AVERAGE W %4u  R %4u KB/S      ", total_w_kbs / runs, total_r_kbs / runs);
-    jo_printf(1, 21, "LOG: /SAROO/SAROO.LOG");
-    jo_printf(1, 23, "START: RUN AGAIN");
-    jo_printf_with_color(1, 24, JO_COLOR_INDEX_Yellow, "C: CRASH ON PURPOSE (TEST DUMP)");
-}
+        jo_printf(1, 22, "AVERAGE W %4u  R %4u KB/S      ", total_w_kbs / runs, total_r_kbs / runs);
+    jo_printf(1, 23, "DISK 32KB W %5u  R %5u US      ", disk64_w_us, disk64_r_us);
+    jo_printf(1, 24, "DISK 1 SECTOR WRITE %5u US     ", disk1_us / 32u);
+    jo_printf(1, 25, "LOG: /SAROO/SAROO.LOG");
+    jo_printf(1, 26, "START: RUN AGAIN");
+    jo_printf_with_color(1, 27, JO_COLOR_INDEX_Yellow, "C: CRASH ON PURPOSE (TEST DUMP)");}
 
 static void step(void)
 {
@@ -223,7 +312,7 @@ static void step(void)
         unsigned int odd = 0x06040002u + (runs & 0u);   /* not 4-byte aligned, known only at run time */
         unsigned int v;
 
-        saroo_log("SAROO-DevTest 1.4: crashing on purpose (mov.l from 06040002)\n");
+        saroo_log("SAROO-DevTest 1.5: crashing on purpose (mov.l from 06040002)\n");
         /* 1.2: a real 32-bit load; 1.1's C read was split into two 16-bit
            reads by the compiler, so nothing crashed */
         __asm__ volatile ("mov.l @%1, %0" : "=r" (v) : "r" (odd) : "memory");

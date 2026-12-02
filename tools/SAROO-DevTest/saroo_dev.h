@@ -1,7 +1,8 @@
 /*
- * saroo_dev.h 2 - SD card files, a log file, crash dumps, a microsecond timer
- * and the cart RAM size for Saturn homebrew running on a SAROO
- * (saturn-owned-sdram phase 5 firmware or newer).
+ * saroo_dev.h 3 - SD card files, an emulated hard disk, a log file, crash
+ * dumps, a microsecond timer and the cart RAM size for Saturn homebrew
+ * running on a SAROO (saturn-owned-sdram phase 5 firmware or newer; the disk
+ * needs no newer firmware than the file calls).
  *
  * One header, no library: it calls the SAROO's resident code through the
  * function table at 0x02000F04 (the SAROO fills it when a game or a BIN
@@ -13,6 +14,7 @@
  *   saroo_logf("level %d loaded in %u us\n", lvl, saroo_time_us() - t0);
  *   int n = saroo_read_file("/SAROO/DATA/MAP01.BIN", 0, 0, (void *)0x22400000);
  *   saroo_write_file("/SAROO/DATA/SAVE.BIN", buf, 2048);
+ *   saroo_disk_read(&hd, lba, 8, buf);       (see Emulated hard disk below)
  *
  * Crash dumps (API level 1): if the program crashes with an illegal
  * instruction or an address error, colour 0 turns red and the registers,
@@ -200,6 +202,120 @@ static inline int saroo_cart_ram_mb(void)
         return 16;
     }
     return 32;
+}
+
+/* ---------------------------------------------------------------------------
+ * Emulated hard disk (header 3): an image file on the SD card used as a disk
+ * of 512-byte sectors, for an OS or anything that wants a block device.
+ *
+ *   saroo_disk hd;
+ *   if (saroo_disk_open(&hd, "/SAROO/DISK.IMG") > 0)
+ *       saroo_disk_read(&hd, 0, 1, sector_buf);      sector 0
+ *
+ * Make the image on a PC (any size up to 2 GB, a multiple of 512 bytes), e.g.
+ * in PowerShell:  fsutil file createnew O:\SAROO\DISK.IMG 67108864   (64 MB)
+ * or from the Saturn with saroo_disk_create(). The image can hold any
+ * filesystem; formatted as FAT on the PC it can be opened there too.
+ *
+ * Every write reaches the SD card before the call returns (the SAROO closes
+ * the file after each call): no flush needed, and a power cut loses at most
+ * the call in progress. Each call costs a request to the SAROO, so move
+ * sectors in runs (e.g. 8-64 at a time) rather than one by one.
+ * Buffers: 4-byte aligned, in work RAM or CS0 (not CS1). The rules at the top
+ * apply (normal code, no CD read of your own in progress).
+ * ------------------------------------------------------------------------- */
+#define SAROO_SECTOR        512u
+#define SAROO_DISK_MAX      (1u << 22)                  /* sectors: 2 GB */
+
+typedef struct
+{
+    const char     *path;       /* the image file (kept as a pointer) */
+    unsigned int    sectors;    /* its size in sectors */
+} saroo_disk;
+
+/* 1 if sector n of the image exists (reads its last 4 bytes) */
+static inline int saroo_disk_has_(const char *path, unsigned int n)
+{
+    unsigned int w;
+
+    return saroo_read_file(path, (int)(n * SAROO_SECTOR + SAROO_SECTOR - 4u), 4, &w) == 4;
+}
+
+/* Opens an image: finds its size (about 25 small reads, once). Returns the
+   number of sectors, or < 0 (no SAROO, no file, smaller than one sector). */
+static inline int saroo_disk_open(saroo_disk *d, const char *path)
+{
+    unsigned int lo, hi;
+
+    d->path = path;
+    d->sectors = 0;
+    if (!saroo_present())
+        return -1;
+    if (!saroo_disk_has_(path, 0))
+        return -2;
+    lo = 1;                                 /* sectors 0 .. lo-1 exist */
+    while (lo < SAROO_DISK_MAX && saroo_disk_has_(path, lo * 2u - 1u))
+        lo *= 2u;
+    hi = (lo < SAROO_DISK_MAX) ? lo * 2u - 1u : SAROO_DISK_MAX;   /* sector hi-1.. may not */
+    while (hi - lo > 0u)                    /* largest count with all sectors present */
+    {
+        unsigned int mid = lo + (hi - lo + 1u) / 2u;
+
+        if (saroo_disk_has_(path, mid - 1u))
+            lo = mid;
+        else
+            hi = mid - 1u;
+    }
+    d->sectors = lo;
+    return (int)lo;
+}
+
+/* Reads count sectors from sector lba. Returns count, or < 0 (outside the
+   image, busy, SD error). */
+static inline int saroo_disk_read(const saroo_disk *d, unsigned int lba, unsigned int count, void *buf)
+{
+    int n;
+
+    if (count == 0u || lba >= d->sectors || count > d->sectors - lba)
+        return -1;
+    n = saroo_read_file(d->path, (int)(lba * SAROO_SECTOR), (int)(count * SAROO_SECTOR), buf);
+    return (n == (int)(count * SAROO_SECTOR)) ? (int)count : (n < 0 ? n : -3);
+}
+
+/* Writes count sectors at sector lba. Returns count, or < 0. Never grows the
+   image. */
+static inline int saroo_disk_write(const saroo_disk *d, unsigned int lba, unsigned int count, const void *buf)
+{
+    int n;
+
+    if (count == 0u || lba >= d->sectors || count > d->sectors - lba)
+        return -1;
+    n = saroo_write_at(d->path, (int)(lba * SAROO_SECTOR), buf, (int)(count * SAROO_SECTOR));
+    return (n == (int)(count * SAROO_SECTOR)) ? (int)count : (n < 0 ? n : -3);
+}
+
+/* Creates (or replaces) an image of sectors sectors from the Saturn, filled
+   from buf (buf_bytes, a multiple of 512: zero it for an empty disk), then
+   opens it. Takes about 1.3 s per MB. Returns the sectors, or < 0. */
+static inline int saroo_disk_create(saroo_disk *d, const char *path, unsigned int sectors,
+                                    const void *buf, unsigned int buf_bytes)
+{
+    unsigned int done = 0, per = buf_bytes / SAROO_SECTOR;
+    int n;
+
+    if (!saroo_present() || per == 0u || sectors == 0u || sectors > SAROO_DISK_MAX)
+        return -1;
+    while (done < sectors)
+    {
+        unsigned int k = (sectors - done < per) ? sectors - done : per;
+
+        n = (done == 0u) ? saroo_write_file(path, buf, (int)(k * SAROO_SECTOR))
+                         : saroo_append_file(path, buf, (int)(k * SAROO_SECTOR));
+        if (n != (int)(k * SAROO_SECTOR))
+            return n < 0 ? n : -3;
+        done += k;
+    }
+    return saroo_disk_open(d, path);
 }
 
 #endif
