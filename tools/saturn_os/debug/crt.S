@@ -219,6 +219,21 @@ _vbi_entry:
 	bra	_rec_stop_entry
 	nop
 1:
+	mov.l	bg_on_p, r0		! background recording: channel B off while
+	mov.l	@r0, r0			! the handler runs (its writes come again in
+	tst	r0, r0			! the frames after the reset button), on again
+	bt	2f			! at its rte, which goes to vbi_exit
+	mov.l	bbrb_p, r1
+	mov	#0, r0
+	mov.w	r0, @r1
+	mov.l	vbi_save_p, r1
+	mov.l	@(8, r15), r0		! the interrupted PC and SR, kept
+	mov.l	r0, @r1
+	mov.l	@(12, r15), r0
+	mov.l	r0, @(4, r1)
+	mov.l	vbi_exit_p, r0
+	mov.l	r0, @(8, r15)		! (SR as it was)
+2:
 	mov.l	@r15+, r1
 	mov.l	@r15+, r0
 	add	#-8, r15		! room for the frame: PC, SR
@@ -236,7 +251,35 @@ _vbi_entry:
 	rte
 	nop
 
+! the game's VBLANK handler returns here (background recording): channel B
+! on again, and back to where the interrupt came
+_vbi_exit:
+	add	#-8, r15
+	mov.l	r0, @-r15
+	mov.l	r1, @-r15
+	mov.l	vbi_save_p, r1
+	mov.l	@r1, r0
+	mov.l	r0, @(8, r15)
+	mov.l	@(4, r1), r0
+	mov.l	r0, @(12, r15)
+	mov.l	bg_on_p, r1
+	mov.l	@r1, r0
+	tst	r0, r0
+	bt	3f
+	mov.l	bbrb_p, r1
+	mov	#0x68, r0		! CPU, data, write
+	mov.w	r0, @r1
+3:
+	mov.l	@r15+, r1
+	mov.l	@r15+, r0
+	rte
+	nop
+
 	.align	2
+bg_on_p:	.long	_mon_bg_on
+vbi_save_p:	.long	_mon_vbi_save
+vbi_exit_p:	.long	_vbi_exit
+bbrb_p:		.long	0xFFFFFF68
 game_vbi_p:	.long	_mon_game_vbi
 rec_fast_p:	.long	_mon_rec_fast
 rec_frames_p:	.long	_mon_rec_frames

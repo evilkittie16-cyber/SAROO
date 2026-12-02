@@ -427,6 +427,10 @@ static u32  rec_win[(N_VREGS + 31) / 32];           /* recorded since the reset 
 static u32  src_of[N_VREGS];                        /* where in work RAM the game copies each one from (0: not seen) */
 static int  watch_on, ubc_step;                     /* (the user break controller's other uses) */
 static int  rec_on;                                 /* recording (a few frames after the reset button) */
+static int  rec_bg = 1;                             /* and in the background the rest of the time, outside VBLANK */
+static int  rec_record;                             /* a replayed store may be recorded (background, not a late trap) */
+u32         mon_bg_on;                              /* vbi_entry (crt.S): channel B off while the VBLANK handler runs */
+u32         mon_vbi_save[2];                        /* the interrupted PC, SR, for vbi_exit */
 int mon_rec_fast(const u32 *r, u32 pc);
 
 static void rec_put(u32 a, u16 v)
@@ -631,16 +635,40 @@ static int rec_decode(u32 s, u16 op, u32 from, u32 to, u32 from2, u32 to2, memo_
 }
 
 /* the decoded store with these register values (r0-r15, gbr): 1 if it
-   wrote a VDP2 register. Not recorded: a trap can come late (held while
-   the game masks interrupts, a copy loop many times round since), and the
-   replay can't see that, so a wrong register got a wrong value (os43:
-   0xE0-0xFE). Only the store breakpoints, which are exact, record. */
+   wrote a VDP2 register. Recorded only in the background (rec_record): in
+   the frames after the reset button the store breakpoints, which are
+   exact, record instead. A trap held while the game masked interrupts
+   lands where it unmasks them (an ldc to SR just before): not recorded
+   (trap_late), as the replay can't see how far the game went meanwhile. */
 static int rec_apply(const memo_t *d, const u32 *r, u32 gbr)
 {
-    u32 a;
+    u32 a, v;
 
     a = (d->base < 16 ? r[(int)d->base] : gbr) - (u32)d->delta + d->x + (d->xreg >= 0 ? r[0] : 0u);
-    return (a & 0x1FFFFE00u) == 0x05F80000u && (a & 0x1FFu) < N_VREGS * 2u;
+    if ((a & 0x1FFFFE00u) != 0x05F80000u || (a & 0x1FFu) >= N_VREGS * 2u)
+        return 0;
+    if (rec_record)
+    {
+        v = r[(int)d->vreg];
+        if (d->lng)
+        {
+            rec_put(a, (u16)(v >> 16));
+            rec_put(a + 2, (u16)v);
+        }
+        else
+            rec_put(a, (u16)v);
+    }
+    return 1;
+}
+
+static int trap_late(u32 t)                         /* the trap came as the game unmasked interrupts (ldc Rm,SR; ldc.l @Rm+,SR) */
+{
+    u16 o;
+
+    if (!readable(t - 2) || (t & 1))
+        return 1;
+    o = CODE(t - 2);
+    return (o & 0xF0FF) == 0x400E || (o & 0xF0FF) == 0x4007;
 }
 
 /* What was found for each trap PC (or that nothing was): games write their
@@ -979,14 +1007,21 @@ int mon_rec_fast(const u32 *r, u32 pc)
     memo_t *d;
     u16 brcr = R16(0xFFFFFF78u);                    /* BRCR */
 
-    if (mon_busy || !rec_on || watch_on || ubc_step || !(brcr & 0x0080) || (pc & 1) || (nrec_writes & 63) == 63)
+    if (mon_busy || !(rec_on || rec_bg) || watch_on || ubc_step || !(brcr & 0x0080) || (pc & 1) || (nrec_writes & 63) == 63)
         return 0;
     if (!(pc >= 0x06000000u && pc < 0x06100000u) && !(pc >= 0x00200000u && pc < 0x00300000u) &&
         !(pc >= 0x26000000u && pc < 0x26100000u) && !(pc >= 0x20200000u && pc < 0x20300000u))
         return 0;                                   /* (work RAM only: the memo check reads the code) */
     d = memo_find(pc);
-    if (!d || (d->s && !rec_apply(d, r, r[16])))
+    if (!d)
         return 0;
+    rec_record = !rec_on && !trap_late(pc);
+    if (d->s && !rec_apply(d, r, r[16]))
+    {
+        rec_record = 0;
+        return 0;
+    }
+    rec_record = 0;
     nrec_writes++;
     R16(0xFFFFFF78u) = (u16)(brcr & ~0x00C0u);                  /* channel B's match flags cleared: armed again */
     return 1;
@@ -1367,7 +1402,7 @@ static void ubc_apply(void)
         BAMRB = 7;
         BBRB = 0x0068;
     }
-    else if (rec_on)                                /* or: any CPU write to the VDP2 registers, recorded */
+    else if (rec_on || rec_bg)                      /* or: any CPU write to the VDP2 registers, recorded */
     {
         BARB = 0x25F80000u;
         BAMRB = 0x200001FFu;                        /* 0x05F8/0x25F8, the first 0x200 bytes */
@@ -1375,11 +1410,13 @@ static void ubc_apply(void)
     }
     else
         BBRB = 0;
+    mon_bg_on = !watch_on && !rec_on && rec_bg;     /* (vbi_entry turns it off for the VBLANK handler, vbi_exit on) */
     BRCR = brcr;
 }
 
 static void ubc_off(void)
 {
+    mon_bg_on = 0;
     BBRA = 0;
     BBRB = 0;
     BRCR = 0;
@@ -2006,11 +2043,15 @@ void mon_main(frame_t *f)
         f->pc = mon_game_vbi;
         f->sr = (f->sr & 0x0Fu) | 0xE0u;
     }
-    if (f->type == 12 && (brcr & 0x0080) && !watch_on && rec_on)    /* the game wrote a VDP2 register: noted, and on */
+    if (f->type == 12 && (brcr & 0x0080) && !watch_on && (rec_on || rec_bg))    /* the game wrote a VDP2 register: noted, and on */
     {
-        int found = rec_trap(f), i;
+        int found, i;
 
-        sbp_plant(f->pc);                           /* the store breakpoints take it from now on: exact, and where from */
+        rec_record = !rec_on && !trap_late(f->pc);  /* (background: the replay records) */
+        found = rec_trap(f);
+        rec_record = 0;
+        if (rec_on)
+            sbp_plant(f->pc);                       /* after the reset button the store breakpoints take it: exact, and where from */
         for (i = 0; i < nrec_pc && rec_pc[i] != (f->pc | (u32)found); i++)
             ;
         if (i == nrec_pc && nrec_pc < 8)
