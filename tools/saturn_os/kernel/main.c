@@ -31,7 +31,8 @@
 *
 * Gadgets (buttons, cycle gadgets, checkboxes, sliders, scroll bars) are drawn
 * in 3D in the window layer; sliders and scroll bars follow the pointer while
-* A is held.
+* A is held. Menus on the title line (PROJECT, WINDOW, DISK; START opens
+* them too) and requesters (delete, screen switch, SAROO menu, About).
 *
 * Windows are drawn in VDP2's NBG1 bitmap, text on NBG0 above it, icons and
 * the pointer are VDP1 sprites. Window positions snap to the 8-pixel text
@@ -47,7 +48,7 @@
 #include "midi.h"
 #include "mod.h"
 
-#define VERSION     "0.15"
+#define VERSION     "0.16"
 
 /* screen: 320 or 352 x 224 or 240 (Settings), text cells of 8 x 8: up to 44 x 30 */
 #define COLS_MAX    44
@@ -103,12 +104,13 @@ extern char         _etext[], _edata[];                 /* the linker's __etext,
 #define T_YELLOW    JO_COLOR_INDEX_Yellow
 
 enum { I_DISK, I_GAMES, I_CD, I_SET, I_SAROO, N_ICONS };
-enum { W_DISK, W_GAMES, W_CD, W_SET, W_TEXT, W_PLAY, W_PIC, N_WIN };
+enum { W_DISK, W_GAMES, W_CD, W_SET, W_TEXT, W_PLAY, W_PIC, W_REQ, W_MENU, N_WIN };   /* W_REQ: a requester, W_MENU: a menu */
 
 /* what a click is on (hit()); gadgets carry these too */
 enum { HIT_NONE = -1, HIT_DESK = 100, HIT_TITLE = 200, HIT_CLOSE = 300, HIT_PREV = 400, HIT_NEXT = 500,
        HIT_BODY = 600, HIT_MOUNT = 700, HIT_CDBTN = 800, HIT_SET = 900, HIT_DBTN = 950, HIT_PBTN = 970,
-       HIT_BACKDROP = 990, HIT_GAME = 1000, HIT_FILE = 2000, HIT_TRACK = 3000, HIT_ISO = 4000, HIT_GAD = 6000 };
+       HIT_BACKDROP = 990, HIT_GAME = 1000, HIT_FILE = 2000, HIT_TRACK = 3000, HIT_ISO = 4000, HIT_GAD = 6000,
+       HIT_REQ = 7000, HIT_MENU = 7100, HIT_MTITLE = 7500 };
 
 typedef struct
 {
@@ -138,6 +140,8 @@ static window       win[N_WIN] =
     { 0, 3, 2, 40, 25, "TEXT" },
     { 0, 8, 9, 32, 9, "PLAYER" },
     { 0, 2, 1, 40, 26, "PICTURE" },
+    { 0, 8, 9, 28, 8, "REQUEST" },                  /* sized and centred when it opens */
+    { 0, 0, 1, 16, 6, "" },                         /* the open menu: placed under its title */
 };
 static int          order[N_WIN], nopen, dirty = 1;
 static signed char  cover[ROWS_MAX][COLS_MAX];      /* front-most window of each cell, -1 desktop */
@@ -155,7 +159,7 @@ static const char  *const icon_name[N_ICONS] = { "HARD DISK", "GAMES", "CD DRIVE
 static entry        files[MAX_FILES];
 static int          nfiles, fcur, ftop;
 static char         path[64];
-static int          del_armed = -1, del_age;        /* [DELETE] waits for a second click */
+static int          del_target = -1;                /* the file a DELETE requester asks about */
 
 /* text viewer */
 #define TEXT_MAX    16384
@@ -445,7 +449,7 @@ static void fill(int x, int y, int w, int h, jo_color c)
 #define MAX_GADS    48
 #define KNOB_W      16                              /* slider knob */
 
-enum { G_BUTTON, G_CYCLE, G_CHECK, G_SLIDER, G_SCROLL };
+enum { G_BUTTON, G_CYCLE, G_CHECK, G_SLIDER, G_SCROLL, G_ITEM, G_MTITLE };     /* G_ITEM: a menu item, G_MTITLE: a menu title */
 
 typedef struct
 {
@@ -548,6 +552,27 @@ static void gad_scroll(int owner, int c, int r, int h, int *top, int total, int 
     }
 }
 
+/* a menu item, w cells wide: highlighted while the pointer is on it */
+static void gad_item(int owner, int c, int r, int w, const char *text, int hit)
+{
+    gadget *g = gad_add(owner, G_ITEM, hit, c * 8, r * 8, w * 8, 8);
+    int on = ptr_x >= c * 8 && ptr_x < (c + w) * 8 && ptr_y >= r * 8 && ptr_y < r * 8 + 8;
+
+    if (g)
+        g->state = on;
+    put(owner, c + 1, r, text, on ? T_WHITE : T_BLACK);
+}
+
+/* a menu title on the screen's title line: shown pressed while its menu is open */
+static void gad_mtitle(int c, const char *text, int hit, int open)
+{
+    gadget *g = gad_add(-1, G_MTITLE, hit, c * 8, 0, (jo_strlen(text) + 2) * 8, 8);
+
+    if (g)
+        g->state = open;
+    put(-1, c + 1, 0, text, open ? T_BLACK : T_WHITE);
+}
+
 static int gad_same(const gadget *a, const gadget *b)
 {
     return a->win == b->win && a->kind == b->kind && a->hit == b->hit && a->state == b->state && a->x == b->x &&
@@ -625,6 +650,14 @@ static void gad_draw(const gadget *g)
         if (kh > 0)
             bevel(g->x + 1, ky, 6, kh, 0, g->state == 3 ? C_PRESSED : C_BODY);
         break;
+    case G_ITEM:
+        if (g->state)
+            fill(g->x, g->y, g->w, g->h, C_TITLE);
+        break;
+    case G_MTITLE:
+        if (g->state)
+            fill(g->x, g->y, g->w, g->h, C_LIGHT);
+        break;
     }
 }
 
@@ -686,6 +719,9 @@ static void draw_frames(void)
         if (status[0])
             fill(0, (ROWS - 1) * 8, (int)jo_strlen(status) * 8, 8, desk_cols[set_colour]);
     }
+    for (i = 0; i < ngads_drawn; i++)                                       /* the menu titles */
+        if (gads_drawn[i].win < 0)
+            gad_draw(&gads_drawn[i]);
     for (i = 0; i < nopen; i++)
     {
         window *w = &win[order[i]];
@@ -696,11 +732,14 @@ static void draw_frames(void)
             ph = SCR_H - y;
         fill(x, y, pw, ph, C_EDGE);                                         /* edge */
         fill(x + 1, y + 1, pw - 2, ph - 2, C_BODY);                         /* body */
-        fill(x + 1, y + 1, pw - 2, 7, is_front ? C_TITLE : C_TITLE_BG);     /* title bar */
-        fill(x + 1, y + 8, pw - 2, 1, C_EDGE);
-        fill(x + 2, y + 1, 6, 6, C_LIGHT);                                  /* close gadget */
-        fill(x + 3, y + 2, 4, 4, C_EDGE);
-        fill(x + 4, y + 3, 2, 2, C_LIGHT);
+        if (order[i] != W_MENU)                                             /* a menu has no title bar */
+        {
+            fill(x + 1, y + 1, pw - 2, 7, is_front ? C_TITLE : C_TITLE_BG); /* title bar */
+            fill(x + 1, y + 8, pw - 2, 1, C_EDGE);
+            fill(x + 2, y + 1, 6, 6, C_LIGHT);                              /* close gadget */
+            fill(x + 3, y + 2, 4, 4, C_EDGE);
+            fill(x + 4, y + 3, 2, 2, C_LIGHT);
+        }
         if (order[i] == W_PIC && pic_w > 0)                                 /* the picture, centred */
         {
             jo_img img = { (unsigned short)pic_w, (unsigned short)pic_h, pic_px };
@@ -1141,6 +1180,119 @@ static void slot_pos(int i, int *x, int *y)
 }
 
 /* ------------------------------------------------------------------ */
+/* menus: titles on the screen's title line; a click on one opens its menu
+   (moving across the titles switches menus), a click on an item does it, a
+   click anywhere else (or B, C) closes the menu. START opens the first. */
+
+#define N_MENUS     3
+#define MENU_ITEMS  6
+static const char  *const menu_title[N_MENUS] = { "PROJECT", "WINDOW", "DISK" };
+static const unsigned char menu_col[N_MENUS] = { 0, 9, 17 };
+static const char  *const menu_items[N_MENUS][MENU_ITEMS] =
+{
+    { "ABOUT...", "SAROO MENU...", 0 },
+    { "HARD DISK", "GAMES", "CD DRIVE", "SETTINGS", "CLOSE ALL", 0 },
+    { "OPEN", "DELETE...", "NEW DIR", "PARENT", 0 },
+};
+static int          menu_open = -1;
+
+static void close_menu(void)
+{
+    if (menu_open >= 0)
+    {
+        menu_open = -1;
+        drop_win(W_MENU);
+    }
+}
+
+static void open_menu(int m)
+{
+    window *p = &win[W_MENU];
+    int n, w = 0, k;
+
+    for (n = 0; n < MENU_ITEMS && menu_items[m][n]; n++)
+        if ((k = jo_strlen(menu_items[m][n])) > w)
+            w = k;
+    menu_open = m;
+    p->cw = w + 4;
+    p->ch = n + 2;
+    p->c = menu_col[m] + p->cw > COLS ? COLS - p->cw : menu_col[m];
+    p->r = 1;
+    raise_win(W_MENU);
+}
+
+static void draw_menu(void)
+{
+    window *p = &win[W_MENU];
+    int i;
+
+    for (i = 0; i < MENU_ITEMS && menu_items[menu_open][i]; i++)
+        gad_item(W_MENU, p->c + 1, p->r + 1 + i, p->cw - 2, menu_items[menu_open][i], HIT_MENU + menu_open * 16 + i);
+}
+
+/* ------------------------------------------------------------------ */
+/* requesters: a small window in the middle of the screen with up to three
+   lines and one or two buttons; while it is open nothing else takes clicks
+   (B, C or its close box: the second button) */
+
+enum { REQ_NONE, REQ_DELETE, REQ_SAROO, REQ_SCREEN, REQ_ABOUT };
+static int          req_kind;
+static char         req_title[24], req_line[3][40], req_ok[12], req_cancel[12];
+
+static void req_open(int kind, const char *title, const char *l1, const char *l2, const char *l3,
+                     const char *ok, const char *cancel)
+{
+    window *p = &win[W_REQ];
+    const char *ls[3];
+    int i, w, n = 0;
+
+    close_menu();
+    ls[0] = l1;
+    ls[1] = l2;
+    ls[2] = l3;
+    req_kind = kind;
+    copy_str(req_title, title, sizeof(req_title));
+    copy_str(req_ok, ok, sizeof(req_ok));
+    copy_str(req_cancel, cancel ? cancel : "", sizeof(req_cancel));
+    w = jo_strlen(req_ok) + 2 + (cancel ? jo_strlen(req_cancel) + 4 : 0);
+    if (jo_strlen(req_title) + 4 > w)
+        w = jo_strlen(req_title) + 4;
+    for (i = 0; i < 3; i++)
+    {
+        copy_str(req_line[i], ls[i] ? ls[i] : "", sizeof(req_line[i]));
+        if (req_line[i][0])
+            n = i + 1;
+        if (jo_strlen(req_line[i]) > w)
+            w = jo_strlen(req_line[i]);
+    }
+    p->cw = clampi(w + 4, 24, COLS);
+    p->ch = n + 6;
+    p->c = (COLS - p->cw) / 2;
+    p->r = (ROWS - p->ch) / 2;
+    p->title = req_title;
+    raise_win(W_REQ);
+}
+
+static void req_close(void)
+{
+    req_kind = REQ_NONE;
+    drop_win(W_REQ);
+}
+
+static void draw_req(void)
+{
+    window *p = &win[W_REQ];
+    int i;
+
+    put(W_REQ, p->c + 2, p->r, p->title, front() == W_REQ ? T_WHITE : T_BLACK);
+    for (i = 0; i < 3; i++)
+        put(W_REQ, p->c + 2, p->r + 2 + i, cut(req_line[i], p->cw - 4), T_BLACK);
+    gad_button(W_REQ, p->c + 1, p->r + p->ch - 2, req_ok, HIT_REQ, 0);
+    if (req_cancel[0])
+        gad_button(W_REQ, p->c + p->cw - 3 - jo_strlen(req_cancel), p->r + p->ch - 2, req_cancel, HIT_REQ + 1, 0);
+}
+
+/* ------------------------------------------------------------------ */
 /* drawing */
 
 static void draw_desktop(void)
@@ -1156,7 +1308,9 @@ static void draw_desktop(void)
             sprite_for(-1, dframe_id, 8, y - 4, 48, 44, 510);
         put(-1, 1, (y + 34) / 8, icon_name[i], i == desk_sel ? T_YELLOW : T_WHITE);
     }
-    putf(-1, 0, 0, T_WHITE, "SATURN OS %s  %s  BOOT %d", VERSION, mounted ? label : "NO DISK", boots);
+    for (i = 0; i < N_MENUS; i++)                   /* the menu bar */
+        gad_mtitle(menu_col[i], menu_title[i], HIT_MTITLE + i, menu_open == i);
+    putf(-1, COLS - 14, 0, T_WHITE, "SATURN OS %s", VERSION);
     if (status[0])
         put(-1, 0, ROWS - 1, status, T_YELLOW);
 }
@@ -1188,7 +1342,7 @@ static void draw_disk(void)
     gad_scroll(W_DISK, p->c + p->cw - 2, r + 3, DISK_ROWS, &ftop, nfiles, DISK_ROWS);
     putf(W_DISK, c, r + p->ch - 4, T_BLACK, "%d ITEMS", nfiles);
     gad_button(W_DISK, c, r + p->ch - 2, "OPEN", HIT_DBTN, 0);
-    gad_button(W_DISK, c + 7, r + p->ch - 2, "DELETE", HIT_DBTN + 1, del_armed >= 0 && del_age <= 120);
+    gad_button(W_DISK, c + 7, r + p->ch - 2, "DELETE", HIT_DBTN + 1, 0);
     gad_button(W_DISK, c + 16, r + p->ch - 2, "NEW DIR", HIT_DBTN + 2, 0);
 }
 
@@ -1713,18 +1867,20 @@ static void file_delete(void)
         set_status("KERNEL.BIN IS PROTECTED");
         return;
     }
-    if (del_armed != fcur || del_age > 120)         /* first click: ask */
-    {
-        del_armed = fcur;
-        del_age = 0;
-        set_status("CLICK DELETE AGAIN TO CONFIRM");
+    del_target = fcur;                              /* asked first: a requester */
+    req_open(REQ_DELETE, "DELETE", files[fcur].dir ? "DELETE THIS FOLDER?" : "DELETE THIS FILE?",
+             cut(files[fcur].name, 32), "IT CAN'T BE UNDONE.", "DELETE", "CANCEL");
+}
+
+static void file_delete_now(void)
+{
+    if (del_target < 0 || del_target >= nfiles)
         return;
-    }
-    del_armed = -1;
-    if (f_unlink(files[fcur].name) == FR_OK)
+    if (f_unlink(files[del_target].name) == FR_OK)
         set_status("DELETED");
     else
-        set_status(files[fcur].dir ? "FOLDER NOT EMPTY" : "NOT DELETED");
+        set_status(files[del_target].dir ? "FOLDER NOT EMPTY" : "NOT DELETED");
+    del_target = -1;
     read_dir();
 }
 
@@ -1840,6 +1996,10 @@ static void draw(void)
             draw_play();
         else if (order[i] == W_PIC)
             draw_pic();
+        else if (order[i] == W_REQ)
+            draw_req();
+        else if (order[i] == W_MENU)
+            draw_menu();
         else
             draw_cd();
     same = ngads == ngads_drawn;
@@ -1928,12 +2088,15 @@ static void open_icon(int i)
             raise_win(W_GAMES);
     }
     else
-    {
-        save_state(0);
-        saroo_logf("Saturn OS %s: to the SAROO menu\n", VERSION);
-        saroo_reboot_to_menu();
-        set_status("NEEDS THE AUTO-BOOT FIRMWARE");
-    }
+        req_open(REQ_SAROO, "SAROO MENU", "LEAVE THE OS FOR", "THE SAROO MENU?", 0, "LEAVE", "CANCEL");
+}
+
+static void to_saroo(void)
+{
+    save_state(0);
+    saroo_logf("Saturn OS %s: to the SAROO menu\n", VERSION);
+    saroo_reboot_to_menu();
+    set_status("NEEDS THE AUTO-BOOT FIRMWARE");
 }
 
 static void page(int w, int dir)
@@ -1999,6 +2162,79 @@ static void back(void)
         read_dir();
     else if (w >= 0)
         close_win(w);
+}
+
+static void about(void)
+{
+    char l1[40], l2[40], l3[40];
+
+    jo_sprintf(l1, "DISK %s, %u MB FREE", mounted ? label : "MISSING", free_mb);
+    jo_sprintf(l2, "BOOT %d, SAROO API LEVEL %d", boots, level);
+    jo_sprintf(l3, "SCREEN %s", screen_names[cur_screen]);
+    req_open(REQ_ABOUT, "SATURN OS " VERSION, l1, l2, l3, "OK", 0);
+}
+
+static void restart_os(void);
+
+/* a requester's button: ok = the first */
+static void req_answer(int ok)
+{
+    int kind = req_kind;
+
+    req_close();
+    if (!ok)
+    {
+        if (kind == REQ_SCREEN)                     /* stay in this mode: the rest stays saved */
+        {
+            set_screen = cur_screen;
+            set_status(save_settings() == 0 ? "SETTINGS SAVED" : "SETTINGS NOT SAVED");
+        }
+        return;
+    }
+    if (kind == REQ_DELETE)
+        file_delete_now();
+    else if (kind == REQ_SAROO)
+        to_saroo();
+    else if (kind == REQ_SCREEN)
+        restart_os();
+}
+
+static void menu_action(int m, int i)
+{
+    if (m == 0)
+    {
+        if (i == 0)
+            about();
+        else
+            open_icon(I_SAROO);
+    }
+    else if (m == 1)
+    {
+        if (i < 4)                                  /* the icons' windows, in the same order */
+            open_icon(i);
+        else
+            while (nopen > 0)
+                close_win(order[nopen - 1]);
+    }
+    else
+    {
+        int was_open = win[W_DISK].open;
+
+        if (!was_open)
+            open_icon(I_DISK);
+        else
+            raise_win(W_DISK);
+        if (!win[W_DISK].open || (!was_open && i != 2))  /* just opened: nothing chosen in it yet */
+            return;
+        if (i == 0)
+            file_open();
+        else if (i == 1)
+            file_delete();
+        else if (i == 2)
+            file_new_dir();
+        else if (path[0] && !(path[0] == '/' && path[1] == 0) && f_chdir("..") == FR_OK)
+            read_dir();
+    }
 }
 
 static void boot_game(void)
@@ -2150,6 +2386,9 @@ static int hit(void)
 
     if (w < 0)
     {
+        for (i = 0; i < ngads; i++)                 /* the menu titles */
+            if (gads[i].win < 0 && inside(gads[i].x, gads[i].y, gads[i].hw, gads[i].h))
+                return gads[i].hit;
         for (i = 0; i < N_ICONS; i++)
             if (inside(4, ICON_Y(i) - 4, 56, 40))
                 return HIT_DESK + i;
@@ -2158,9 +2397,9 @@ static int hit(void)
     p = &win[w];
     x = p->c * 8;
     y = p->r * 8;
-    if (inside(x, y, 10, 9))
+    if (w != W_MENU && inside(x, y, 10, 9))
         return HIT_CLOSE + w;
-    if (inside(x, y, p->cw * 8, 9))
+    if (w != W_MENU && inside(x, y, p->cw * 8, 9))
         return HIT_TITLE + w;
     for (i = ngads - 1; i >= 0; i--)                /* its gadgets */
     {
@@ -2287,8 +2526,6 @@ static void step(void)
     move_pointer();
     if (click_age < 99)
         ++click_age;
-    if (del_age < 999)
-        ++del_age;
     wav_step();
     midi_step();
     mod_step();
@@ -2321,6 +2558,55 @@ static void step(void)
         }
         else
             act_kind = -1;
+        return;
+    }
+    if (win[W_REQ].open)                            /* a requester: nothing else takes clicks */
+    {
+        if (jo_is_input_key_down(0, JO_KEY_B) || jo_is_input_key_down(0, JO_KEY_C))
+        {
+            req_answer(0);
+            return;
+        }
+        if (!jo_is_input_key_down(0, JO_KEY_A))
+            return;
+        h = hit();
+        held_hit = h;
+        if (h == HIT_REQ || h == HIT_REQ + 1)
+            req_answer(h == HIT_REQ);
+        else if (h == HIT_CLOSE + W_REQ)
+            req_answer(0);
+        else if (h == HIT_TITLE + W_REQ)
+        {
+            drag = W_REQ;
+            drag_dx = ptr_x - win[W_REQ].c * 8;
+            drag_dy = ptr_y - win[W_REQ].r * 8;
+        }
+        return;
+    }
+    if (menu_open >= 0)                             /* a menu: an item, or anywhere else closes it */
+    {
+        int m;
+
+        for (m = 0; m < N_MENUS; m++)               /* moving across the titles switches menus */
+            if (m != menu_open && ptr_y < 8 && ptr_x >= menu_col[m] * 8 &&
+                ptr_x < (menu_col[m] + jo_strlen(menu_title[m]) + 2) * 8)
+                open_menu(m);
+        if (jo_is_input_key_down(0, JO_KEY_B) || jo_is_input_key_down(0, JO_KEY_C) || jo_is_pad1_key_down(JO_KEY_START))
+        {
+            close_menu();
+            return;
+        }
+        if (!jo_is_input_key_down(0, JO_KEY_A))
+            return;
+        h = hit();
+        close_menu();
+        if (h >= HIT_MENU && h < HIT_MENU + N_MENUS * 16)
+            menu_action((h - HIT_MENU) / 16, (h - HIT_MENU) % 16);
+        return;
+    }
+    if (jo_is_pad1_key_down(JO_KEY_START))         /* START: the menus */
+    {
+        open_menu(0);
         return;
     }
     if (jo_is_input_key_down(0, JO_KEY_B) || jo_is_input_key_down(0, JO_KEY_C))
@@ -2365,6 +2651,8 @@ static void step(void)
         drag_dx = ptr_x - win[drag].c * 8;
         drag_dy = ptr_y - win[drag].r * 8;
     }
+    else if (h >= HIT_MTITLE && h < HIT_MTITLE + N_MENUS)
+        open_menu(h - HIT_MTITLE);
     else if (h >= HIT_GAD && h < HIT_GAD + MAX_GADS)
     {
         act_kind = gads[h - HIT_GAD].kind;          /* a slider or scroll bar: held from now on */
@@ -2410,8 +2698,13 @@ static void step(void)
         }
         else if (save_settings() != 0)
             set_status("SETTINGS NOT SAVED");
-        else if (set_screen != cur_screen)
-            restart_os();                           /* the new screen mode */
+        else if (set_screen != cur_screen)          /* the new screen mode: asked first */
+        {
+            char l1[40];
+
+            jo_sprintf(l1, "SWITCH TO %s?", screen_names[set_screen]);
+            req_open(REQ_SCREEN, "SCREEN MODE", l1, "THE OS RESTARTS IN THAT MODE.", 0, "SWITCH", "CANCEL");
+        }
         else
             set_status("SETTINGS SAVED");
     }
