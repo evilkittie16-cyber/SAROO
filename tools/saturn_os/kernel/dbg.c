@@ -66,7 +66,7 @@ int dbg_last_stop(char *buf, int size)
     char *p = buf;
     int  i;
 
-    if (s[0] != SNAP_MAGIC || size < 600)
+    if (s[0] != SNAP_MAGIC || size < 2048)
         return 0;
     s[0] = 0;                                       /* written once */
     p += jo_sprintf(p, "SATURN OS DEBUGGER: LAST STOP\r\n\r\nGAME     ");
@@ -90,6 +90,20 @@ int dbg_last_stop(char *buf, int size)
     }
     /* after the frame (24 words) and the two names (52 bytes): lines, clock */
     p += jo_sprintf(p, "\r\nSCREEN   CLOCK %u, LINE AT VBLANK %u\r\n", s[2 + 24 + 14], s[2 + 24 + 13]);
+    /* then: VDP2 registers read back (1/0), and the 0x90 VDP2 registers as read at the stop */
+    p += jo_sprintf(p, "\r\nVDP2 REGISTERS AS READ (READ BACK %s)\r\n", s[2 + 24 + 15] ? "YES: RESTORED ON RUN" : "NO");
+    {
+        const volatile unsigned short *v = (const volatile unsigned short *)(SNAP_BASE + (2 + 24 + 16) * 4);
+        int r, k;
+
+        for (r = 0; r < 0x90 / 8; r++)
+        {
+            p += jo_sprintf(p, "%03X ", r * 16);
+            for (k = 0; k < 8; k++)
+                p += jo_sprintf(p, " %04X", v[r * 8 + k]);
+            p += jo_sprintf(p, "\r\n");
+        }
+    }
     *p = 0;
     return (int)(p - buf);
 }

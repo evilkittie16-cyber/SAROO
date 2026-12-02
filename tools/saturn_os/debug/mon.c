@@ -55,6 +55,8 @@ typedef struct
     char why[20];
     char game[32];
     u32  lines, clock;
+    u32  vreadable;                                 /* the VDP2 registers read back (1), or not (0) */
+    u16  vregs[0x90];                               /* the VDP2 registers as read at the stop */
 } snap_t;
 
 #define SNAP        ((volatile snap_t *)0x223BF000u)
@@ -335,12 +337,21 @@ static void screen_regs(void)
         VREG(0x00) = (u16)(0x8000u | (clock ? 1u : 0u));
 }
 
+/* The VDP2 registers as read before the debugger's screen, and whether reads
+   give back what was written (tested on three registers the screen sets): if
+   they do, the game's settings are written back when it runs on. */
+#define N_VREGS     0x90
+static u16  vregs[N_VREGS], vrb[3];
+static int  vreadable = -1;                         /* -1: not tested yet */
+
 static void screen_on(void)
 {
     u32 i;
 
     if (!screen_up)
     {
+        for (i = 0; i < N_VREGS; i++)
+            vregs[i] = VREG(i * 2);
         for (i = 0; i < SAVE_LEN / 2; i++)
             save_vram[i] = R16(VRAM + SAVE_OFF + i * 2);
         for (i = 0; i < CRAM_LEN / 2; i++)
@@ -354,6 +365,13 @@ static void screen_on(void)
     }
     x0 = clock ? 2 : 0;                             /* 352 dots: 44 columns, the 40 in the middle */
     screen_regs();
+    if (vreadable < 0)
+    {
+        vrb[0] = VREG(0x20);                        /* written 0x0001, 0x0007, 0x0E0E just now */
+        vrb[1] = VREG(0xF8);
+        vrb[2] = VREG(0x40);
+        vreadable = vrb[0] == 0x0001 && vrb[1] == 0x0007 && vrb[2] == (MAP_OFF / 0x2000u) * 0x0101u;
+    }
 }
 
 static void screen_off(void)
@@ -367,7 +385,14 @@ static void screen_off(void)
         R16(VRAM + SAVE_OFF + i * 2) = save_vram[i];
     for (i = 0; i < CRAM_LEN / 2; i++)
         R16(0x25F00000u + CRAM_OFF + i * 2) = save_cram[i];
-    if (forced)
+    if (vreadable > 0)                              /* the game's own settings back, the screen mode last */
+    {
+        for (i = 1; i < N_VREGS; i++)
+            if (i < 2 || i > 5)
+                VREG(i * 2) = vregs[i];
+        VREG(0x00) = vregs[0];
+    }
+    else if (forced)
         VREG(0x00) = tvmd_guess();
     R16(0x25B00400u) = save_mvol;
     screen_up = 0;
@@ -729,7 +754,7 @@ static void step_arm(const frame_t *f, int m)
 #define VIEW_TOP    14
 #define VIEW_N      10
 
-static int  view, cur, editing, edig, quit_armed;
+static int  view, cur, editing, edig, quit_armed, vtop;   /* view: 0 code, 1 memory, 2 VDP2 registers */
 static u32  dtop, mtop, eval;
 static char msg[44];
 static const char *why;
@@ -737,7 +762,7 @@ static const char *why;
 static const char *const rname[23] =
 {
     "R0", "R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9", "R10", "R11", "R12", "R13", "R14", "R15",
-    "PC", "SR", "PR", "GBR", "VBR", "MACH", "MACL"
+    "PC", "SR", "PR", "GBR", "VBR", "MCH", "MCL"
 };
 
 static u32 cur_addr(void)
@@ -764,7 +789,7 @@ static void draw(const frame_t *f)
     for (i = 0; i < 23; i++)                        /* R0-R15, then PC SR PR GBR VBR MACH MACL: 3 a row */
     {
         p = s_cpy(b, rname[i]);
-        while (p < b + 5)
+        while (p < b + 4)                           /* label, value, then a space before the next column */
             *p++ = ' ';
         s_hex(p, regs[i], 8);
         put((i % 3) * 13, 4 + i / 3, b, i == 16 ? P_GREEN : P_WHITE);
@@ -777,9 +802,22 @@ static void draw(const frame_t *f)
     s_dec(p, (s32)((f->sr >> 4) & 15));
     put(26, 11, b, P_WHITE);
 
-    p = s_cpy(b, view ? "MEMORY" : "CODE");
-    p = s_cpy(p, view ? "   C: WATCH WRITES" : "     C: BREAKPOINT");
-    if (watch_on && view)
+    if (view == 2)
+    {
+        p = s_cpy(b, "VDP2 READ BACK: ");
+        p = s_cpy(p, vreadable > 0 ? "YES" : "NO ");
+        for (i = 0; i < 3; i++)
+        {
+            *p++ = ' ';
+            p = s_hex(p, vrb[i], 4);
+        }
+    }
+    else
+    {
+        p = s_cpy(b, view ? "MEMORY" : "CODE");
+        p = s_cpy(p, view ? "   C: WATCH WRITES" : "     C: BREAKPOINT");
+    }
+    if (watch_on && view == 1)
     {
         p = s_cpy(p, " (");
         p = s_hex(p, watch, 8);
@@ -814,6 +852,19 @@ static void draw(const frame_t *f)
                 pal = P_RED;
             else if (a == f->pc && r != cur)
                 pal = P_GREEN;
+        }
+        else if (view == 2)                         /* 8 registers a row: offset, then 4 pairs */
+        {
+            int row = vtop + r;
+
+            p = s_hex(b, (u32)row * 16, 3);
+            for (i = 0; i < 8 && row * 8 + i < N_VREGS; i++)
+            {
+                if (i % 2 == 0)
+                    *p++ = ' ';
+                p = s_hex(p, vregs[row * 8 + i], 4);
+            }
+            *p = 0;
         }
         else
         {
@@ -863,6 +914,25 @@ static void move(int d)                             /* the cursor d rows down (u
 {
     u32 step = view ? 8 : 2;
 
+    if (view == 2)                                  /* the registers: 18 rows */
+    {
+        cur += d;
+        while (cur < 0)
+        {
+            vtop--;
+            cur++;
+        }
+        while (cur >= VIEW_N)
+        {
+            vtop++;
+            cur--;
+        }
+        if (vtop < 0)
+            vtop = 0;
+        if (vtop > N_VREGS / 8 - VIEW_N)
+            vtop = N_VREGS / 8 - VIEW_N;
+        return;
+    }
     cur += d;
     if (cur < 0)
     {
@@ -972,9 +1042,11 @@ static int ui(frame_t *f)
             move(VIEW_N);
         if (down & (K_L | K_R))
         {
-            view ^= 1;
+            view = (view + ((down & K_R) ? 1 : 2)) % 3;
             cur = 0;
         }
+        if (view == 2)
+            down &= ~(u32)(K_X | K_Y | K_C);         /* nothing to go to or mark there */
         if (down & K_X)
         {
             editing = 1;
@@ -1059,6 +1131,9 @@ static void snapshot(const frame_t *f)
     s->game[i] = 0;
     s->lines = lines;
     s->clock = clock;
+    s->vreadable = vreadable > 0;
+    for (i = 0; i < 0x90; i++)
+        s->vregs[i] = vregs[i];
     s->magic = SNAP_MAGIC;
 }
 
@@ -1152,8 +1227,8 @@ void mon_main(frame_t *f)
         }
         start_bp = 0;
     }
-    snapshot(f);
     screen_on();
+    snapshot(f);                                    /* (after screen_on: the VDP2 registers as read) */
     if (!was_tmp || f->pc < dtop || f->pc >= dtop + VIEW_N * 2)
     {
         dtop = (f->pc & ~1u) - 8;
