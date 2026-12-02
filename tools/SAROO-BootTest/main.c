@@ -18,7 +18,7 @@
 #if defined(JO_320)
 # define BT_MODE "320"
 #elif defined(JO_CLOCK_FIX)
-# define BT_MODE "352 FIX"
+# define BT_MODE "352 FIX2"
 #else
 # define BT_MODE "352"
 #endif
