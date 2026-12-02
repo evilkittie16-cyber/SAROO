@@ -1,6 +1,7 @@
 
 /obj/*
 /ssfirm.bin
+/ssfirm_*.bin
 /ssfirm.elf
 /dump.txt
 
