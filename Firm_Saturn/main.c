@@ -627,14 +627,8 @@ static int sel_handle(int ctrl)
 				retv = bios_cd_cmd(0);
 			}
 			if(retv){
-				char buf[80];
-				if(retv==-0x101){
-					/* [SDRAM_OWN] step 2 debug: the bad header */
-					extern u32 blk_dbg[5];
-					sprintf(buf, "-257 %08x %08x %08x %d %d", blk_dbg[0], blk_dbg[1], blk_dbg[2], blk_dbg[3], blk_dbg[4]);
-				}else{
-					sprintf(buf, TT("游戏启动失败! %d"), retv);
-				}
+				char buf[40];
+				sprintf(buf, TT("游戏启动失败! %d"), retv);
 				menu_status(menu, buf);
 			}
 		}else{

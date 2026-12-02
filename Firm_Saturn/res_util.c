@@ -287,15 +287,10 @@ static int blk_fifo_count(void)
 /* Receive blocks until the end block. Returns its retv; *aux gets its aux.
    -0x100: nothing came within first_ms (an mcuapp.bin without this protocol),
    -0x101: bad header, -0x102: the data stopped. */
-/* [SDRAM_OWN] step 2 debug: what the last bad header looked like
-   {h0, h1, h2, blocks received before it, FIFO count after it} */
-u32 blk_dbg[5];
-
 int blk_recv(int first_ms, u32 *aux)
 {
 	u32 h0, h1, h2, v;
 	int ms = first_ms;
-	int blocks = 0;
 
 	reset_timer();
 	while(1){
@@ -314,15 +309,8 @@ int blk_recv(int first_ms, u32 *aux)
 				*aux = h2;
 			return (int)h1;
 		}
-		if(h0!=0x424b0000){		// 'B','K': data block
-			blk_dbg[0] = h0;
-			blk_dbg[1] = h1;
-			blk_dbg[2] = h2;
-			blk_dbg[3] = blocks;
-			blk_dbg[4] = blk_fifo_count();
+		if(h0!=0x424b0000)		// 'B','K': data block
 			return -0x101;
-		}
-		blocks++;
 
 		u8 *dst = (u8*)h1;
 		int len = h2;
