@@ -560,21 +560,24 @@ void crash_dump(REGS *r, int type)
 		while(1);
 	busy = 1;
 	/* red screen: interrupts off (so the program's vblank code can't undo it),
-	   every background layer and the sprites off, a single back screen colour
-	   (not per line) set to red, the display on */
+	   every background layer and the sprites off, colour effects off, and the
+	   back screen pointed at the last word of VDP2 VRAM, set to red. VDP2's
+	   registers are write-only: nothing here reads one (hardware: reading
+	   BKTAU/BKTAL to find the program's back screen colour gave black) */
 	{
-		u32 sr, bk;
+		u32 sr;
 		__asm volatile ( "stc sr,%0" : "=r" (sr) );
 		sr |= 0xf0;
 		__asm volatile ( "ldc %0,sr" : : "r" (sr) );
 		REG16(0x25f80020) = 0;					/* BGON: no layers */
 		REG16(0x25f800f0) = 0; REG16(0x25f800f2) = 0;		/* PRISA-D: sprites */
 		REG16(0x25f800f4) = 0; REG16(0x25f800f6) = 0;		/*   priority 0 = hidden */
-		REG16(0x25f800ac) &= 0x7fff;				/* BKCLMD: one colour */
-		bk = ((REG16(0x25f800ac) & 7) << 16) | REG16(0x25f800ae);
-		REG16(0x25e00000 + ((bk << 1) & 0x7fffe)) = 0x801f;	/* back screen red */
+		REG16(0x25f800ec) = 0;					/* CCCTL: no colour calc */
+		REG16(0x25f80110) = 0;					/* CLOFEN: no colour offset */
+		REG16(0x25e7fffe) = 0x801f;				/* red, in VRAM's last word */
+		REG16(0x25f800ac) = 0x0003;				/* BKTAU: one colour, */
+		REG16(0x25f800ae) = 0xffff;				/* BKTAL: at word 0x3ffff */
 		REG16(0x25f00000) = 0x001f;				/* colour 0 red */
-		REG16(0x25f80000) |= 0x8000;				/* TVMD: display on */
 	}
 
 	name = (t==ISR_GEN_INST)? "ILLEGAL INSTRUCTION" : (t==ISR_SLOT_INST)? "ILLEGAL SLOT INSTRUCTION" :
