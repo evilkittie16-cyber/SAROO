@@ -52,6 +52,8 @@ module abusmon(
 	input ref_busy,			// tsdram: a refresh is in progress
 	input [2:0] ref_why,		// tsdram: its slot (1..5)
 	input fc1,			// Saturn FC1 pin (low = A-Bus refresh cycle), asynchronous
+	input [15:0] ss_rst_cnt,	// [PHASE4] Saturn resets seen (SS_RST low >= 1us), since power-up
+	input ss_rst_level,		// [PHASE4] SS_RST now
 	input clear,			// pulse: clear every counter
 	input load,			// pulse: take a snapshot of counter sel
 	input [4:0] sel,
@@ -236,6 +238,8 @@ module abusmon(
 			5'd27:   value <= rcnt[4];
 			5'd28:   value <= rcnt[5];
 			5'd29:   value <= n_blk;		// [SDRAM_LOCK] (16-23 are the histogram)
+			5'd30:   value <= {16'b0, ss_rst_cnt};	// [PHASE4]
+			5'd31:   value <= {31'b0, ss_rst_level};	// [PHASE4]
 			default: value <= (sel[4:3] == 2'b10) ? hist[sel[2:0]] : 32'b0;
 			endcase
 		end

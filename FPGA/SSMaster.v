@@ -224,6 +224,8 @@ module SSMaster(
 	// dropped (they never reach the SDRAM) and counted (abusmon sel 29).
 	reg st_lock;
 	wire st_sd_allow;
+	wire ss_cs1_win;		// [PHASE4] see ss_map
+	reg [2:0] ss_map;
 	wire[31:0] mon_value;	// [ABUS_EXP] timing monitor snapshot (abusmon, near the end)
 	reg[15:0] ss_resp1;
 	reg[15:0] ss_resp2;
@@ -408,6 +410,7 @@ module SSMaster(
 
 						(fsmc_addr[7:0]==8'h30)? mon_value[31:16] :	// [ABUS_EXP] timing monitor
 						(fsmc_addr[7:0]==8'h32)? mon_value[15: 0] :
+						(fsmc_addr[7:0]==8'h34)? {13'b0, ss_map} :	// [PHASE4]
 
 						16'hffff;
 	end
@@ -479,7 +482,7 @@ module SSMaster(
 
 	assign SS_DATA =
 					(SS_RD==0 && SS_CS0==0)? ss_ram_data_out :
-					(SS_RD==0 && SS_CS1==0)? ss_cs1_data_out :
+					(SS_RD==0 && SS_CS1==0)? (ss_cs1_win ? ss_ram_data_out : ss_cs1_data_out) :	// [PHASE4]
 					(SS_RD==0 && ss_reg_cs==1)? ss_bcr_data_out :
 					(SS_RD==0 && ss_cdc_cs==1)? ss_cdc_data_out :
 					16'hzzzz;
@@ -510,6 +513,54 @@ module SSMaster(
 
 	wire[15:0] ss_reg_stat = {4'b0, fifo_full, fifo_usedw};
 
+	// [PHASE4] Memory map register (0 at FPGA reset = the layout as before).
+	// Written by the STM32 (FSMC register 0x34) or the Saturn (0x25807024):
+	//   bit 0  boot mirror: CS0 0x000000-0x0FFFFF shows SDRAM bank 2 (where the
+	//          SAROO image lives), so the BIOS finds the cart header there
+	//   bit 1  CS1 window: CS1 0x000000-0xFEFFFF is SDRAM bank 2 (the top 64KB
+	//          still answers the cart ID as before)
+	//   bit 2  set bit 0 again when the Saturn is reset (SS_RST low for 1us);
+	//          left off until the reset line is confirmed on hardware
+	// The Saturn reset line is watched: debounced low pulses are counted
+	// (abusmon sel 30) and its live level is readable (sel 31).
+	assign ss_cs1_win = (SS_CS1==0) && ss_map[1] && (SS_ADDR[23:16]!=8'hff);
+	wire ss_cs0_mirror = ss_map[0] && (SS_ADDR[23:20]==4'h0) && !(st_reg_ctrl[12] & SS_SCLK);
+
+	reg [2:0] ssrst_s;
+	reg [7:0] ssrst_low;
+	reg       ssrst_seen;
+	reg [15:0] ssrst_cnt;
+	always @(posedge mclk) ssrst_s <= {ssrst_s[1:0], SS_RST};
+	wire ssrst_hold = (ssrst_low==8'd100);	// low for 1us
+
+	always @(negedge NRESET or posedge mclk)
+	begin
+		if(NRESET==0) begin
+			ss_map <= 3'b000;
+			ssrst_low <= 0;
+			ssrst_seen <= 0;
+			ssrst_cnt <= 0;
+		end else begin
+			if(ssrst_s[2]==0) begin
+				if(!ssrst_hold) ssrst_low <= ssrst_low + 1'b1;
+			end else begin
+				ssrst_low <= 0;
+				ssrst_seen <= 0;
+			end
+			if(ssrst_hold && !ssrst_seen) begin
+				ssrst_seen <= 1;
+				ssrst_cnt <= ssrst_cnt + 1'b1;
+			end
+
+			if(st_wr_start==1 && fsmc_addr[24]==0 && fsmc_addr[7:0]==8'h34)
+				ss_map <= ST_AD[2:0];
+			else if(ss_wr_start==1 && ss_reg_cs==1 && SS_ADDR[5:2]==4'b10_01)
+				ss_map <= SS_DATA[2:0];
+			else if(ssrst_hold && ss_map[2])
+				ss_map[0] <= 1'b1;
+		end
+	end
+
 
 	// 0x25807000
 	wire ss_reg_cs = (SS_CS2==0 && SS_ADDR[14:12]==3'b111);
@@ -528,6 +579,7 @@ module SSMaster(
 			(SS_ADDR[5:2]==4'b01_10 )? ss_fifo_data_out :
 			(SS_ADDR[5:1]==5'b10_000)? mon_value[31:16] :	// [ABUS_EXP] 0x25807020: timing monitor
 			(SS_ADDR[5:1]==5'b10_001)? mon_value[15: 0] :
+			(SS_ADDR[5:2]==4'b10_01 )? {13'b0, ss_map} :	// [PHASE4] 0x25807024
 			16'h0000;
 	end
 
@@ -715,7 +767,8 @@ module SSMaster(
 	// 02800000 - 03000000 :  8MB Free Space
 	// 03000000 - 04000000 : 16MB Free Space
 	// Saturn is BigEndian system
-	wire ss_ram_cs = ~SS_CS0;
+	// [PHASE4] CS1 0x24000000-0x24FEFFFF can be SDRAM bank 2 (ss_map[1])
+	wire ss_ram_cs = ~SS_CS0 | ss_cs1_win;
 	//wire[25:0] ss_ram_addr = {2'b0, SS_ADDR};
 	wire[ 1:0] ss_mask = {SS_WR0,SS_WR1};
 	wire[15:0] ss_ram_din = {SS_DATA[7:0], SS_DATA[15:8]};
@@ -730,16 +783,24 @@ module SSMaster(
 	reg[25:0] ss_ram_addr;
 	always @(posedge mclk)
 	begin
-		ss_ram_addr[25] <= 1'b0;
-		ss_ram_addr[24] <= st_reg_ctrl[12] & SS_SCLK;
-		ss_ram_addr[23:21] <= SS_ADDR[23:21];
+		if(SS_CS1==0) begin
+			// [PHASE4] CS1 window: bank 2
+			ss_ram_addr <= {2'b10, SS_ADDR[23:0]};
+		end else if(ss_cs0_mirror) begin
+			// [PHASE4] boot mirror: CS0's first 1MB shows bank 2
+			ss_ram_addr <= {2'b10, 4'b0000, SS_ADDR[19:0]};
+		end else begin
+			ss_ram_addr[25] <= 1'b0;
+			ss_ram_addr[24] <= st_reg_ctrl[12] & SS_SCLK;
+			ss_ram_addr[23:21] <= SS_ADDR[23:21];
 
-		if(SS_ADDR[23:22]==2'b01 && ss_cs0_type==2'b10)
-			ss_ram_addr[20:19] <= 2'b00;
-		else
-			ss_ram_addr[20:19] <= SS_ADDR[20:19];
+			if(SS_ADDR[23:22]==2'b01 && ss_cs0_type==2'b10)
+				ss_ram_addr[20:19] <= 2'b00;
+			else
+				ss_ram_addr[20:19] <= SS_ADDR[20:19];
 
-		ss_ram_addr[18: 0] <= SS_ADDR[18:0];
+			ss_ram_addr[18: 0] <= SS_ADDR[18:0];
+		end
 	end
 
 	memhub _mh(
@@ -765,10 +826,11 @@ module SSMaster(
 	// [PIN_TIMING] all counters on again: with the pins constrained the size no longer matters
 	abusmon #(.COLL_STATS(1), .SLOT_STATS(1), .FC1_STATS(1)) _mon(
 		.reset(NRESET), .clk(mclk),
-		.cs0(ss_ram_cs), .rd_start(ss_rd_start), .nwait(ss_ram_wait),
+		.cs0(~SS_CS0), .rd_start(ss_rd_start), .nwait(ss_ram_wait),	// [PHASE4] CS0 only (not the CS1 window)
 		.st_op((st_rd_start==1 || st_wr_start==1) && fsmc_addr[24]==1 && st_sd_allow==1),
 		.st_blk((st_rd_start==1 || st_wr_start==1) && fsmc_addr[24]==1 && st_sd_allow==0),	// [SDRAM_LOCK]
 		.ref_busy(ref_busy), .ref_why(ref_why), .fc1(SS_FC1),
+		.ss_rst_cnt(ssrst_cnt), .ss_rst_level(ssrst_s[2]),	// [PHASE4] Saturn reset watch
 		.clear((mon_ss_wr || mon_st_wr) && mon_cmd[15]),
 		.load(mon_ss_wr || mon_st_wr),
 		.sel(mon_cmd[4:0]),

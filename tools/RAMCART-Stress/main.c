@@ -80,14 +80,14 @@ typedef struct
 }                       bank_t;
 
 enum { KIND_NONE, KIND_1MB, KIND_4MB, KIND_UNKNOWN };
-enum { T_PROBE, T_ALIAS, T_ADDR, T_CACHED, T_RANDOM, T_INV, T_CHK16, T_RETAIN, T_DMA, T_CODE, T_XRAM, T_AA24, T_COUNT };
-enum { S_PENDING, S_RUNNING, S_PASS, S_FAIL, S_SKIP, S_NOSAROO, S_NOROMCTL, S_MIRROR, S_UNSTABLE };
+enum { T_PROBE, T_ALIAS, T_ADDR, T_CACHED, T_RANDOM, T_INV, T_CHK16, T_RETAIN, T_DMA, T_CODE, T_XRAM, T_AA24, T_CS1, T_COUNT };
+enum { S_PENDING, S_RUNNING, S_PASS, S_FAIL, S_SKIP, S_NOSAROO, S_NOROMCTL, S_MIRROR, S_UNSTABLE, S_NOCS1 };
 enum { PH_START, PH_FILL, PH_WAIT, PH_VERIFY, PH_RANDOM, PH_CODE, PH_XRAM, PH_DONE, PH_NOCART };
 
 static const char *const test_name[T_COUNT] =
 {
     "PROBE 16/32", "ALIASING", "ADDRESS", "CACHED READ", "RANDOM W/R", "INVERTED", "CHECKER 16BIT",
-    "RETENTION 3S", "DMA SH2", "CODE FROM CART", "SAROO XRAM 8MB", "AA24 HIGH 16MB"
+    "RETENTION 3S", "DMA SH2", "CODE FROM CART", "SAROO XRAM 8MB", "AA24 HIGH 16MB", "CS1 WINDOW 8MB"
 };
 
 /* Test 12 (1.4): newer SAROO boards can route cart address line AA24 to the FPGA (its SS_SCLK pin). The MCU
@@ -109,6 +109,12 @@ static unsigned int     xr_size;
    the 4 MB cart) is RAM too. Nothing in the SAROO firmware uses it; YZB's "Saroo only" hacks keep game data there.
    0x22000000-0x223FFFFF is the SAROO's own (firmware, save RAM): never touched. */
 #define XRAM_BASE       0x22800000u
+/* Test 13 (1.10): phase 4a FPGA. Its memory map register (0x25807024) can open CS1 0x24000000-0x24FEFFFF onto SDRAM bank 2
+   (bit 1); the cart ID at the top of CS1 must keep answering. The test opens the window, tests the first 8 MB and closes
+   it again. An FPGA without the register reads it back as 0: NO CS1 MAP. */
+#define MAP_REG         (*(volatile unsigned short *)0x25807024u)
+#define CS1_BASE        0x24000000u
+#define CS1_SIZE        KB(8192)
 #define XRAM_SIZE       KB(8192)
 #define SAROO_ID        (*(volatile unsigned short *)0x25807000u)   /* "SR" on a SAROO */
 #define XRAM_RND_FRAMES 60u
@@ -1087,6 +1093,10 @@ static void             draw_ref_page(void)
         jo_printf_with_color(1, 5, JO_COLOR_INDEX_White, "AVG GAP -                       ");
     jo_printf_with_color(1, 6, JO_COLOR_INDEX_White, "GAP MIN %-8u MAX %-8u CLK  ", mon_read(12), mon_read(13));
     jo_printf_with_color(1, 7, JO_COLOR_INDEX_White, "LEN MIN %-4u MAX %-4u CLK (10NS) ", mon_read(14), mon_read(15));
+    /* 1.10: phase 4a FPGA watches the Saturn reset line (SS_RST): resets seen since power-up and its level now
+       (an older FPGA shows 0 and LOW) */
+    jo_printf_with_color(1, 8, JO_COLOR_INDEX_White, "SATURN RESETS %-5u RESET LINE %s ", mon_read(30),
+                         mon_read(31) ? "HIGH" : "LOW ");
     jo_printf_with_color(1, 9, JO_COLOR_INDEX_Yellow, "SDRAM REFRESHES BY SLOT            ");
     jo_printf_with_color(1, 10, JO_COLOR_INDEX_White, "E SATURN CYCLE %-10u          ", mon_read(24));
     jo_printf_with_color(1, 11, JO_COLOR_INDEX_White, "H CACHE HIT    %-10u          ", mon_read(26));
@@ -1182,6 +1192,8 @@ static void             start_run(void)
     code_calls = 0;
     if (aa24_on)
         romctl(0);                      /* never leave AA24 on between runs */
+    if (is_saroo())
+        MAP_REG = 0;                    /* 1.10: nor the CS1 window */
     cur_test = 0;
     pos = 0;
     ++run_count;
@@ -1350,6 +1362,42 @@ static void             step(void)
             finish_test();
         }
         return;
+    case T_CS1:
+        if (phase == PH_START)
+        {
+            if (!is_saroo())
+            {
+                finish_test();
+                if (test_errors[T_CS1] == 0)
+                    test_status[T_CS1] = S_NOSAROO;
+                return;
+            }
+            MAP_REG = 2;
+            if ((MAP_REG & 7u) != 2u)
+            {
+                MAP_REG = 0;
+                finish_test();
+                if (test_errors[T_CS1] == 0)
+                    test_status[T_CS1] = S_NOCS1;
+                return;
+            }
+            if (CART_ID_WORD != (unsigned short)cart_id)     /* the ID must not move into the window */
+                record_error(0x24FFFFFEu, cart_id, CART_ID_WORD);
+            pos = 0;
+            xr_base = CS1_BASE;
+            xr_size = CS1_SIZE;
+            xram_stage = XR_FILL;
+            phase = PH_XRAM;
+            return;
+        }
+        if (run_xram_frame())
+        {
+            if (CART_ID_WORD != (unsigned short)cart_id)
+                record_error(0x24FFFFFEu, cart_id, CART_ID_WORD);
+            MAP_REG = 0;
+            finish_test();
+        }
+        return;
     case T_CACHED:
         /* Only reads: straight to the verify phase */
         if (phase == PH_START)
@@ -1435,7 +1483,7 @@ static void             draw(void)
     unsigned int        percent;
 
     jo_set_printf_color_index(JO_COLOR_INDEX_White);
-    jo_printf(1, 1, "RAM CART STRESS 1.9        RUN %u", run_count);
+    jo_printf(1, 1, "RAM CART STRESS 1.10       RUN %u", run_count);
     switch (cart_kind)
     {
     case KIND_4MB:
@@ -1509,6 +1557,9 @@ static void             draw(void)
         case S_MIRROR:
             jo_printf_with_color(18, 3 + i, JO_COLOR_INDEX_Yellow, "NO AA24 (MIRROR)");
             break;
+        case S_NOCS1:
+            jo_printf_with_color(18, 3 + i, JO_COLOR_INDEX_Yellow, "FPGA: NO CS1 MAP");
+            break;
         case S_UNSTABLE:
             jo_printf_with_color(18, 3 + i, JO_COLOR_INDEX_Yellow, "UNSTABLE %u/%u/%u", aa24_seen[0], aa24_seen[1],
                                  aa24_seen[2]);
@@ -1521,11 +1572,13 @@ static void             draw(void)
 
     /* CD load */
     jo_set_printf_color_index(JO_COLOR_INDEX_White);
-    jo_printf(1, 15, "CD LOAD %s  LOADS %-6u", cd_load_on ? "ON " : "OFF", cd_loads);
-    if (cd_errors || cd_start_fail)
-        jo_printf_with_color(26, 15, JO_COLOR_INDEX_Red, "BAD %u/%u   ", cd_errors, cd_start_fail);
+    /* 1.10: on the RESULT line (row 15 is test 13 now) */
+    if (!cd_load_on)
+        jo_printf(17, 21, "CD LOAD OFF          ");
+    else if (cd_errors || cd_start_fail)
+        jo_printf_with_color(17, 21, JO_COLOR_INDEX_Red, "CD %-5u BAD %u/%u   ", cd_loads, cd_errors, cd_start_fail);
     else
-        jo_printf_with_color(26, 15, JO_COLOR_INDEX_Green, "DATA OK   ");
+        jo_printf_with_color(17, 21, JO_COLOR_INDEX_Green, "CD %-5u DATA OK    ", cd_loads);
 
     /* Progress of the current test */
     jo_set_printf_color_index(JO_COLOR_INDEX_White);
@@ -1556,13 +1609,13 @@ static void             draw(void)
 
         if (xram_stage == XR_RANDOM)
         {
-            jo_printf(1, 16, "%s %08X %s %4u    ", cur_test == T_AA24 ? "AA24" : "XRAM", xr_base,
+            jo_printf(1, 16, "%s %08X %s %4u    ", cur_test == T_AA24 ? "AA24" : cur_test == T_CS1 ? "CS1 " : "XRAM", xr_base,
                       stage_name[xram_stage], pos);
             draw_bar(17, (pos * 100u) / XRAM_RND_FRAMES);
         }
         else
         {
-            jo_printf(1, 16, "%s %08X %s %5u KB", cur_test == T_AA24 ? "AA24" : "XRAM", xr_base + pos,
+            jo_printf(1, 16, "%s %08X %s %5u KB", cur_test == T_AA24 ? "AA24" : cur_test == T_CS1 ? "CS1 " : "XRAM", xr_base + pos,
                       stage_name[xram_stage], pos >> 10);
             draw_bar(17, (pos >> 10) * 100u / (xr_size >> 10));
         }

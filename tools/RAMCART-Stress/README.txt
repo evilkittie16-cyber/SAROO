@@ -146,3 +146,9 @@ shortest/longest gap and length in 10 ns FPGA clocks) and SDRAM refreshes by slo
 power-up (not cleared by START). With the lock FPGA and its mcuapp.bin this is 2: the STM32's own self-test read right
 after it sets the lock. More than 2 (yellow) means something in the STM32 firmware still tried to use the cart's
 SDRAM outside a Saturn command. An FPGA without the lock shows 0.
+
+1.10 (2026-12-02): test 13 "CS1 WINDOW 8MB" for the phase 4a FPGA: opens its CS1 window (memory map register
+0x25807024, bit 1: CS1 0x24000000-0x24FEFFFF = SDRAM bank 2), tests 0x24000000-0x247FFFFF like test 11, checks the
+cart ID at 0x24FFFFFE still answers, and closes the window again. An FPGA without the register shows "FPGA: NO CS1
+MAP". The refresh page shows SATURN RESETS (Saturn reset line low for 1 us, counted since power-up) and the reset
+line's level now. The CD load status moved to the RESULT line.
