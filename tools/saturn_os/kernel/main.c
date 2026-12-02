@@ -39,7 +39,7 @@
 #include "pic.h"
 #include "midi.h"
 
-#define VERSION     "0.11"
+#define VERSION     "0.11B"
 
 /* screen: 352 x 224 = 44 x 28 text cells of 8 x 8 */
 #define SCR_W       352
@@ -1199,7 +1199,7 @@ static void open_text(const char *name)
         set_status("SHOWING THE FIRST 16 KB");
 }
 
-static int has_ext(const char *n, const char *ext)  /* ext in capitals, 3 letters */
+static int has_ext(const char *n, const char *ext)  /* the whole extension, ext in capitals */
 {
     const char *d = 0;
     int k;
@@ -1209,10 +1209,10 @@ static int has_ext(const char *n, const char *ext)  /* ext in capitals, 3 letter
             d = n + 1;
     if (!d)
         return 0;
-    for (k = 0; k < 3; k++)
+    for (k = 0; ext[k]; k++)
         if ((d[k] >= 'a' && d[k] <= 'z' ? d[k] - 32 : d[k]) != ext[k])
             return 0;
-    return d[3] == 0;
+    return d[k] == 0;
 }
 
 static void open_midi(const char *name)
@@ -1282,7 +1282,7 @@ static void file_open(void)
         open_text(files[fcur].name);
     else if (has_ext(files[fcur].name, "WAV"))
         open_wav(files[fcur].name);
-    else if (has_ext(files[fcur].name, "MID"))
+    else if (has_ext(files[fcur].name, "MID") || has_ext(files[fcur].name, "MIDI") || has_ext(files[fcur].name, "SMF"))
         open_midi(files[fcur].name);
     else if (has_ext(files[fcur].name, "BMP") || has_ext(files[fcur].name, "TGA"))
         open_pic(files[fcur].name);
