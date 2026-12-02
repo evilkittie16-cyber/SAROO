@@ -33,6 +33,8 @@
 * in 3D in the window layer; sliders and scroll bars follow the pointer while
 * A is held. Menus on the title line (PROJECT, WINDOW, DISK; START opens
 * them too) and requesters (delete, screen switch, SAROO menu, About).
+* Cart RAM: the OS's fixed areas in its first 4 MB, the rest (12 MB, or 28 MB
+* with AA24) handed out to the viewers and players by cmem.c.
 *
 * Windows are drawn in VDP2's NBG1 bitmap, text on NBG0 above it, icons and
 * the pointer are VDP1 sprites. Window positions snap to the 8-pixel text
@@ -47,8 +49,9 @@
 #include "pic.h"
 #include "midi.h"
 #include "mod.h"
+#include "cmem.h"
 
-#define VERSION     "0.16"
+#define VERSION     "0.17"
 
 /* screen: 320 or 352 x 224 or 240 (Settings), text cells of 8 x 8: up to 44 x 30 */
 #define COLS_MAX    44
@@ -127,7 +130,7 @@ typedef struct
 } entry;
 
 static FATFS        fs;
-static int          mounted, boots, level;
+static int          mounted, boots, level, cart_mb;         /* cart_mb: cart RAM for programs, 16 or 32 */
 static char         label[24], status[44];
 
 /* windows: order[0..nopen-1], the last is the front one */
@@ -162,16 +165,16 @@ static char         path[64];
 static int          del_target = -1;                /* the file a DELETE requester asks about */
 
 /* text viewer */
-#define TEXT_MAX    16384
-#define TEXT_LINES  1200
-static char         text_buf[TEXT_MAX + 1], text_title[40], play_title[40], pic_title[40], pic_info[40];
+static char         *text_buf;                      /* the whole file (cart RAM, cmem) while the viewer is open */
+static int          text_len;
+static char         text_title[40], play_title[40], pic_title[40], pic_info[40];
 
 /* picture viewer: the scaled picture, drawn into the window layer */
 #define PIC_W       304
 #define PIC_H       176
 static jo_color     pic_px[PIC_W * PIC_H];
 static int          pic_w, pic_h;
-static unsigned short text_line[TEXT_LINES];
+static unsigned int *text_line;                     /* where each screen line starts (cart RAM, cmem) */
 static int          text_nlines, text_top;
 static unsigned int free_mb;
 
@@ -1310,7 +1313,13 @@ static void draw_desktop(void)
     }
     for (i = 0; i < N_MENUS; i++)                   /* the menu bar */
         gad_mtitle(menu_col[i], menu_title[i], HIT_MTITLE + i, menu_open == i);
-    putf(-1, COLS - 14, 0, T_WHITE, "SATURN OS %s", VERSION);
+    {
+        unsigned int tenths = cmem_free_bytes() / 104858u;     /* free cart RAM, in 0.1 MB */
+        char buf[16];
+
+        jo_sprintf(buf, "%u.%u MB FREE", tenths / 10u, tenths % 10u);
+        put(-1, COLS - jo_strlen(buf), 0, buf, T_WHITE);
+    }
     if (status[0])
         put(-1, 0, ROWS - 1, status, T_YELLOW);
 }
@@ -1687,51 +1696,83 @@ static int is_text(const char *n)
            (e[0] == 'L' && e[1] == 'O' && e[2] == 'G') || (e[0] == 'I' && e[1] == 'N' && e[2] == 'I');
 }
 
-/* split the text into screen lines of w characters */
-static void text_layout(int w)
+static void text_close(void)                        /* the viewer's cart RAM back to the pool */
 {
-    int i = 0, col = 0;
+    cmem_free(text_buf);
+    cmem_free(text_line);
+    text_buf = 0;
+    text_line = 0;
+    text_len = text_nlines = text_top = 0;
+}
 
-    text_nlines = 0;
-    text_line[text_nlines++] = 0;
-    while (text_buf[i] && text_nlines < TEXT_LINES)
+/* split the text into screen lines of w characters: counted, then the line table made */
+static int text_layout(int w)
+{
+    int i, col, n = 0, pass;
+
+    for (pass = 0; pass < 2; pass++)
     {
-        char ch = text_buf[i++];
-
-        if (ch == '\n' || ++col >= w)
-        {
-            text_line[text_nlines++] = (unsigned short)i;
-            col = 0;
-        }
+        n = 0;
+        col = 0;
+        if (pass)
+            text_line[n] = 0;
+        ++n;
+        for (i = 0; i < text_len; i++)
+            if (text_buf[i] == '\n' || ++col >= w)
+            {
+                if (pass)
+                    text_line[n] = (unsigned int)(i + 1);
+                ++n;
+                col = 0;
+            }
+        if (!pass && (text_line = (unsigned int *)cmem_alloc((unsigned int)n * 4u)) == 0)
+            return 0;
     }
+    text_nlines = n;
+    return 1;
 }
 
 static void open_text(const char *name)
 {
     FIL  f;
     UINT n = 0;
+    unsigned int size;
     int  i;
 
+    text_close();
     if (f_open(&f, name, FA_READ) != FR_OK)
     {
         set_status("CAN'T OPEN THE FILE");
         return;
     }
-    f_read(&f, text_buf, TEXT_MAX, &n);
+    size = (unsigned int)f_size(&f);
+    text_buf = (char *)cmem_alloc(size + 1);        /* the whole file */
+    if (!text_buf)
+    {
+        f_close(&f);
+        set_status("NOT ENOUGH FREE MEMORY");
+        return;
+    }
+    f_read(&f, text_buf, size, &n);
     f_close(&f);
     text_buf[n] = 0;
-    for (i = 0; i < (int)n; i++)                    /* tabs and CRs as spaces, other control codes as dots */
+    text_len = (int)n;
+    for (i = 0; i < text_len; i++)                  /* tabs and CRs as spaces, other control codes as dots */
         if (text_buf[i] == '\t' || text_buf[i] == '\r')
             text_buf[i] = ' ';
         else if ((unsigned char)text_buf[i] < 32 && text_buf[i] != '\n')
             text_buf[i] = '.';
+    if (!text_layout(win[W_TEXT].cw - 3))           /* a column for the scroll bar */
+    {
+        text_close();
+        set_status("NOT ENOUGH FREE MEMORY");
+        return;
+    }
     copy_str(text_title, name, sizeof(text_title));
     win[W_TEXT].title = text_title;
-    text_layout(win[W_TEXT].cw - 3);                /* a column for the scroll bar */
     text_top = 0;
+    set_status("");
     raise_win(W_TEXT);
-    if (n == TEXT_MAX)
-        set_status("SHOWING THE FIRST 16 KB");
 }
 
 static int has_ext(const char *n, const char *ext)  /* the whole extension, ext in capitals */
@@ -1759,7 +1800,7 @@ static void open_midi(const char *name)
     r = midi_open(name);
     if (r != 0)
     {
-        set_status(r == -2 ? "SMPTE MIDI TIMING NOT SUPPORTED" : r == -4 ? "MIDI FILE TOO BIG" : "NOT A MIDI FILE");
+        set_status(r == -2 ? "SMPTE MIDI TIMING NOT SUPPORTED" : r == -4 ? "NOT ENOUGH FREE MEMORY" : "NOT A MIDI FILE");
         return;
     }
     copy_str(play_title, name, sizeof(play_title));
@@ -1797,7 +1838,7 @@ static void open_mod(const char *name)
     r = mod_open(name);
     if (r != 0)
     {
-        set_status(r == -2 ? "NOT A MOD OR S3M FILE" : r == -3 ? "MODULE TOO BIG (2 MB MAX)" :
+        set_status(r == -2 ? "NOT A MOD OR S3M FILE" : r == -3 ? "NOT ENOUGH FREE MEMORY" :
                    r == -4 ? "NO SAMPLES FIT IN SOUND RAM" : "CAN'T OPEN THE FILE");
         return;
     }
@@ -1817,7 +1858,7 @@ static void open_pic(const char *name)
     if (r != 0)
     {
         pic_w = 0;
-        set_status(r == -2 ? "UNSUPPORTED PICTURE KIND" : r == -4 ? "PICTURE TOO BIG (5 MB MAX)" : "CAN'T READ THE PICTURE");
+        set_status(r == -2 ? "UNSUPPORTED PICTURE KIND" : r == -4 ? "NOT ENOUGH FREE MEMORY" : "CAN'T READ THE PICTURE");
         return;
     }
     if (f_getcwd(pic_file, sizeof(pic_file)) != FR_OK)  /* the full path, for [BACKDROP] */
@@ -1908,12 +1949,12 @@ static void file_new_dir(void)
 static void draw_text(void)
 {
     window *p = &win[W_TEXT];
-    int i, c = p->c + 1, r = p->r, rows = p->ch - 4, len = jo_strlen(text_buf);
+    int i, c = p->c + 1, r = p->r, rows = p->ch - 4, len = text_len;
 
     put(W_TEXT, p->c + 2, r, cut(p->title, p->cw - 4), title_color(W_TEXT));
     for (i = 0; i < rows && text_top + i < text_nlines; i++)
     {
-        int s = text_line[text_top + i], e = (text_top + i + 1 < text_nlines) ? text_line[text_top + i + 1] : len;
+        int s = (int)text_line[text_top + i], e = (text_top + i + 1 < text_nlines) ? (int)text_line[text_top + i + 1] : len;
         char line[48];
         int k = 0;
 
@@ -2037,6 +2078,8 @@ static void open_games(int cat, int game)
 
 static void close_win(int w)
 {
+    if (w == W_TEXT)
+        text_close();
     if (w == W_GAMES)
         save_state(0);
     if (w == W_CD)
@@ -2095,7 +2138,11 @@ static void to_saroo(void)
 {
     save_state(0);
     saroo_logf("Saturn OS %s: to the SAROO menu\n", VERSION);
+    if (cart_mb > 16)
+        saroo_romctl(0);                            /* the upper 16 MB off again, as at power-on */
     saroo_reboot_to_menu();
+    if (cart_mb > 16)
+        saroo_romctl(1);
     set_status("NEEDS THE AUTO-BOOT FIRMWARE");
 }
 
@@ -2170,7 +2217,7 @@ static void about(void)
 
     jo_sprintf(l1, "DISK %s, %u MB FREE", mounted ? label : "MISSING", free_mb);
     jo_sprintf(l2, "BOOT %d, SAROO API LEVEL %d", boots, level);
-    jo_sprintf(l3, "SCREEN %s", screen_names[cur_screen]);
+    jo_sprintf(l3, "SCREEN %s, CART RAM %d MB", screen_names[cur_screen], cart_mb);
     req_open(REQ_ABOUT, "SATURN OS " VERSION, l1, l2, l3, "OK", 0);
 }
 
@@ -2245,10 +2292,14 @@ static void boot_game(void)
     save_state(1);
     saroo_logf("Saturn OS %s: booting %s\n", VERSION, gname[gcur]);
     set_status("BOOTING...");
+    if (cart_mb > 16)
+        saroo_romctl(0);                            /* games see the cart as at power-on (AA24 off) */
     if (set_fast && level >= 4)
         saroo_boot_game_fast(category, gcur);
     else
         saroo_boot_game(category, gcur);
+    if (cart_mb > 16)
+        saroo_romctl(1);
     set_status("BOOT FAILED");
 }
 
@@ -2802,6 +2853,10 @@ void jo_main(void)
             PRISTINE[i] = (unsigned char)_etext[i];
     /* the disk and the settings first: the screen mode is chosen before the video starts */
     level = saroo_api_level();
+    cart_mb = saroo_cart_ram_mb();                  /* 32 with AA24 (switched on here), else 16 */
+    if (cart_mb < 16)
+        cart_mb = 16;
+    cmem_init(cart_mb > 16 ? 0x24000000u : 0x23000000u);
     mounted = (f_mount(&fs, "", 1) == FR_OK);
     if (mounted)
         load_settings();

@@ -34,11 +34,13 @@
 #define MVOL        (*(volatile unsigned short *)0x25B00400u)
 #define SMPC_COM    (*(volatile unsigned char *)0x2010001Fu)
 #define SMPC_SF     (*(volatile unsigned char *)0x20100063u)
-#define MOD_BUF     ((unsigned char *)0x22E00000u)  /* cart RAM (CS0): the file, kept while it plays */
+#include "cmem.h"
 #define pc_keyon(c) ((void)0)
 #endif
 
-#define MOD_MAX     (2u * 1024u * 1024u)
+static unsigned char *mod_buf;                      /* the file, in cart RAM (cmem) while it is open */
+#define MOD_BUF     mod_buf
+
 #define SRAM_FIRST  0x01000u                        /* sound RAM for the samples */
 #define SRAM_END    0x80000u
 
@@ -1049,34 +1051,44 @@ int mod_open(const char *name)
     if (f_open(&f, name, FA_READ) != FR_OK)
         return -1;
     file_size = (unsigned int)f_size(&f);
-    if (file_size > MOD_MAX)
+    mod_buf = (unsigned char *)cmem_alloc(file_size);  /* as big as the free cart RAM allows */
+    if (!mod_buf)
     {
         f_close(&f);
         return -3;
     }
     f_read(&f, MOD_BUF, file_size, &n);
     f_close(&f);
-    if (n != file_size)
-        return -1;
-    jo_memset(smp, 0, sizeof(smp));
-    jo_memset(raw, 0, sizeof(raw));
-    jo_memset(init_pan, 0, sizeof(init_pan));
-    title[0] = 0;
-    if (file_size >= 0x70 && MOD_BUF[0x2C] == 'S' && MOD_BUF[0x2D] == 'C' && MOD_BUF[0x2E] == 'R' && MOD_BUF[0x2F] == 'M')
-        r = load_s3m();
-    else if (file_size >= 1084)
-        r = load_mod();
-    else
+    r = n != file_size ? -1 : 0;
+    if (!r)
+    {
+        jo_memset(smp, 0, sizeof(smp));
+        jo_memset(raw, 0, sizeof(raw));
+        jo_memset(init_pan, 0, sizeof(init_pan));
+        title[0] = 0;
+        if (file_size >= 0x70 && MOD_BUF[0x2C] == 'S' && MOD_BUF[0x2D] == 'C' && MOD_BUF[0x2E] == 'R' && MOD_BUF[0x2F] == 'M')
+            r = load_s3m();
+        else if (file_size >= 1084)
+            r = load_mod();
+        else
+            r = -2;
+    }
+    if (!r && nch <= 0)
         r = -2;
+    if (!r)
+    {
+        headroom = nch <= 4 ? 0 : nch <= 8 ? 8 : nch <= 16 ? 18 : 26;  /* TL steps of 0.375 dB */
+        sound_cpu_off();
+        all_slots_off();
+        if (!upload_samples())
+            r = -4;
+    }
     if (r)
+    {
+        cmem_free(mod_buf);
+        mod_buf = 0;
         return r;
-    if (nch <= 0)
-        return -2;
-    headroom = nch <= 4 ? 0 : nch <= 8 ? 8 : nch <= 16 ? 18 : 26;  /* TL steps of 0.375 dB */
-    sound_cpu_off();
-    all_slots_off();
-    if (!upload_samples())
-        return -4;
+    }
     reset_song();
     is_open = 1;
     jo_sprintf(info, "%s, %d CHANNELS", fmt == F_S3M ? "S3M" : "MOD", nch);
@@ -1088,6 +1100,8 @@ void mod_close(void)
     if (playing)
         mod_stop();
     is_open = 0;
+    cmem_free(mod_buf);                             /* the cart RAM back to the pool */
+    mod_buf = 0;
 }
 
 int mod_is_open(void) { return is_open; }

@@ -21,8 +21,10 @@
 #define SMPC_COM    (*(volatile unsigned char *)0x2010001Fu)
 #define SMPC_SF     (*(volatile unsigned char *)0x20100063u)
 
-#define FILE_BUF    ((unsigned char *)0x22D00000u)  /* cart RAM (CS0): the whole file, past the picture loader's 5 MB */
-#define FILE_MAX    (1024u * 1024u)
+#include "cmem.h"
+
+static unsigned char *midi_buf;                     /* the whole file, in cart RAM (cmem) while it is open */
+#define FILE_BUF    midi_buf
 
 #define FIRST_SLOT  2
 #define NSLOTS      30
@@ -350,6 +352,13 @@ static void rewind_tracks(void)
     reset_channels();
 }
 
+static int open_fail(int r)                        /* midi_open() gives up: the buffer back */
+{
+    cmem_free(midi_buf);
+    midi_buf = 0;
+    return r;
+}
+
 int midi_open(const char *name)
 {
     FIL f;
@@ -361,29 +370,30 @@ int midi_open(const char *name)
     if (f_open(&f, name, FA_READ) != FR_OK)
         return -1;
     size = (unsigned int)f_size(&f);
-    if (size < 22 || size > FILE_MAX)
+    midi_buf = size >= 22 ? (unsigned char *)cmem_alloc(size) : 0;
+    if (!midi_buf)
     {
         f_close(&f);
-        return -4;
+        return size < 22 ? -3 : -4;
     }
     f_read(&f, FILE_BUF, size, &n);
     f_close(&f);
     if (n != size || FILE_BUF[0] != 'M' || FILE_BUF[1] != 'T' || FILE_BUF[2] != 'h' || FILE_BUF[3] != 'd')
-        return -3;
+        return open_fail(-3);
     ntracks = (FILE_BUF[10] << 8) | FILE_BUF[11];
     division = (FILE_BUF[12] << 8) | FILE_BUF[13];
     if (division & 0x8000 || division == 0)        /* SMPTE timing: not supported */
-        return -2;
+        return open_fail(-2);
     if (ntracks > MAX_TRACKS)
         ntracks = MAX_TRACKS;
     p = FILE_BUF + 14;                              /* check the track chunks fit */
     for (t = 0; t < (unsigned int)ntracks; t++)
     {
         if (p + 8 > FILE_BUF + size || p[0] != 'M' || p[1] != 'T' || p[2] != 'r' || p[3] != 'k')
-            return -3;
+            return open_fail(-3);
         p += 8 + be32(p + 4);
         if (p > FILE_BUF + size)
-            return -3;
+            return open_fail(-3);
     }
     rewind_tracks();
     is_open = 1;
@@ -396,6 +406,8 @@ void midi_close(void)
     if (playing)
         midi_stop();
     is_open = 0;
+    cmem_free(midi_buf);                            /* the cart RAM back to the pool */
+    midi_buf = 0;
 }
 
 int midi_is_open(void) { return is_open; }

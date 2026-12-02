@@ -7,16 +7,26 @@
  */
 #include "pic.h"
 
-#ifdef PIC_PC_TEST                                  /* PC test harness: cart RAM as an array */
-extern unsigned char pc_cart[];
-#define FILE_BUF    (pc_cart)
-#define TGA_BUF     (pc_cart + 8u * 1024u * 1024u)
+#ifdef PIC_PC_TEST                                  /* PC test harness: it provides these two */
+void *cmem_alloc(unsigned int bytes);
+void cmem_free(void *p);
 #else
-#define FILE_BUF    ((unsigned char *)0x22800000u)  /* cart RAM (CS0): up to 5 MB of file (the MIDI and tracker files follow) */
-#define TGA_BUF     ((unsigned char *)0x22400000u)  /* an RLE TGA, unpacked (up to 4 MB) */
+#include "cmem.h"
 #endif
-#define FILE_MAX    (5u * 1024u * 1024u)
-#define TGA_MAX     (4u * 1024u * 1024u)
+
+/* while a picture loads: the file and an unpacked RLE TGA, in cart RAM
+   (cmem), given back once the picture is scaled */
+static unsigned char *file_buf, *tga_buf;
+#define FILE_BUF    file_buf
+#define TGA_BUF     tga_buf
+
+static int release(int r)
+{
+    cmem_free(file_buf);
+    cmem_free(tga_buf);
+    file_buf = tga_buf = 0;
+    return r;
+}
 
 static unsigned int rd16(const unsigned char *p) { return p[0] | (p[1] << 8); }
 static unsigned int rd32(const unsigned char *p) { return rd16(p) | (rd16(p + 2) << 16); }
@@ -101,7 +111,8 @@ static int parse_tga(const unsigned char *b, unsigned int size, src_img *s, char
         unsigned int total = (unsigned int)(s->stride * s->h), o = 0;
         const unsigned char *end = b + size;
 
-        if (total > TGA_MAX)
+        tga_buf = (unsigned char *)cmem_alloc(total);
+        if (!tga_buf)
             return -4;
         while (o < total && p < end)
         {
@@ -136,10 +147,11 @@ static int load_src(const char *name, src_img *s, char *info)
     if (f_open(&f, name, FA_READ) != FR_OK)
         return -1;
     size = (unsigned int)f_size(&f);
-    if (size < 32 || size > FILE_MAX)
+    file_buf = size >= 32 ? (unsigned char *)cmem_alloc(size) : 0;
+    if (!file_buf)
     {
         f_close(&f);
-        return -4;
+        return size < 32 ? -2 : -4;
     }
     f_read(&f, FILE_BUF, size, &n);
     f_close(&f);
@@ -159,7 +171,7 @@ int pic_backdrop(const char *name, jo_color *out, int pitch, int scr_w, int scr_
 
     r = load_src(name, &s, info);
     if (r)
-        return r;
+        return release(r);
     switch (style)
     {
     case PIC_FILL:                  /* cover the screen, keeping the proportions: the overflow is cut */
@@ -214,7 +226,7 @@ int pic_backdrop(const char *name, jo_color *out, int pitch, int scr_w, int scr_
                 row[x] = pixel(&s, rx * s.w / dw, sy);
         }
     }
-    return 0;
+    return release(0);
 }
 
 int pic_load(const char *name, jo_color *out, int max_w, int max_h, int *out_w, int *out_h, char *info)
@@ -224,7 +236,7 @@ int pic_load(const char *name, jo_color *out, int max_w, int max_h, int *out_w, 
 
     r = load_src(name, &s, info);
     if (r)
-        return r;
+        return release(r);
     dw = max_w;                     /* fit, keeping the proportions */
     dh = s.h * max_w / s.w;
     if (dh > max_h)
@@ -245,5 +257,5 @@ int pic_load(const char *name, jo_color *out, int max_w, int max_h, int *out_w, 
     }
     *out_w = dw;
     *out_h = dh;
-    return 0;
+    return release(0);
 }
