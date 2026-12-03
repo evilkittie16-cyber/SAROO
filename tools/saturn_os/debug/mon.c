@@ -453,8 +453,9 @@ int mon_rec_fast(const u32 *r, u32 pc);
 #define VBI_CAP     24
 #define VBI_HEAVY   3
 #define VBI_OFF     64
-#define VBI_MAX     48                              /* never more in one handler (slowed past a frame, the game's timing goes) */
-#define VBI_FULL    4                               /* nor more full entries (a new PC: searched, much slower) */
+#define VBI_MAX     64                              /* never more in one handler (slowed past a frame, the game's timing goes) */
+#define VBI_FULL    64                              /* nor more full entries (a new PC: searched, slower; a scene's setup,
+                                                       written once, is many new places: 4 lost Metal Slug's NBG0 zoom) */
 static u32  vbi_cur, vbi_n, vbi_nfull, vbi_last_heavy, vbi_nheavy, vbi_offs;
 static u32  vbi_traps, vbi_fulls, vbi_cut;          /* (for DEBUG.LOG) */
 
@@ -1152,6 +1153,9 @@ static void screen_on(void)
                 if (src_of[i] && !(rec_win[i >> 5] & (1u << (i & 31))))
                     vregs[i] = R16(src_of[i]);      /* not written in the last frames: the game's value now, where it copies it from */
             }
+        for (i = 0x78 / 2; i <= 0x7C / 2; i += 2)   /* NBG0's zoom guessed as 0 (never set so: no copy of it): 1.0, as most games have it */
+            if (!reg_known(i) && !reg_known(i + 1) && vregs[i] == 0 && vregs[i + 1] == 0)
+                vregs[i] = 1;
         for (i = 0; i < (u32)N_SREGS; i++)          /* the screen changes what it needs, and what it can put back */
             sreg_on[i] = (u8)(sregs[i][2] || reg_known(sregs[i][0] / 2));
         for (i = 0; i < SAVE_LEN / 2; i++)
