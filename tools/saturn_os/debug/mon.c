@@ -444,6 +444,7 @@ int mon_rec_fast(const u32 *r, u32 pc);
 #define VBI_CAP     24
 #define VBI_HEAVY   3
 #define VBI_OFF     64
+#define VBI_MAX     64                              /* (a handler slowed past a frame: the next VBLANK comes in it) */
 static u32  vbi_cur, vbi_n, vbi_last_heavy, vbi_nheavy, vbi_offs;
 
 static int vbi_count(void)
@@ -457,7 +458,9 @@ static int vbi_count(void)
         vbi_cur = fr;
         vbi_n = 0;
     }
-    if (++vbi_n != VBI_CAP)
+    if (++vbi_n == VBI_MAX)
+        return 1;                                   /* never more than this in one handler */
+    if (vbi_n != VBI_CAP)
         return 0;
     if (fr - vbi_last_heavy > VBI_OFF + 8)          /* quiet a while: start counting again */
         vbi_nheavy = 0;

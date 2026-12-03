@@ -224,7 +224,10 @@ _vbi_entry:
 	tst	r0, r0			! it unless mon.c turned it off for a while
 	bt	2f
 	mov.l	vbi_p, r1		! mon_vbi: [0] in the handler, [1] frames,
-	mov	#1, r0			! [2] frames left with channel B off in it
+	mov.l	@r1, r0			! [2] frames left with channel B off in it
+	tst	r0, r0			! (a VBLANK in the handler, slowed by the
+	bf	2f			! traps: run as it is, back into the first)
+	mov	#1, r0
 	mov.l	r0, @r1			! (mon.c: a game that writes its registers
 	mov.l	@(4, r1), r0		! every frame); else its writes are trapped
 	add	#1, r0
