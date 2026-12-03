@@ -65,6 +65,7 @@ typedef struct
     u16  guessed[16];                               /* the guessed ones' offsets */
     u16  left[16];                                  /* the ones the screen left alone (only for looks, not known) */
     u32  vbi_traps, vbi_fulls, vbi_cut, vbi_offs, vbi_waited;  /* VBLANK handler: traps, full entries, handlers cut short, off spells, VBLANKs that waited */
+    u32  ist, smpc_busy;                            /* at the stop: SCU interrupts waiting, SMPC busy (the game's pad read) */
 } snap_t;
 
 #define SNAP        ((volatile snap_t *)0x223BF000u)
@@ -262,6 +263,9 @@ static u32 pad_read(void)
 enum { P_WHITE = 12, P_YELLOW, P_GREEN, P_RED };
 
 static u16  save_vram[SAVE_LEN / 2], save_cram[CRAM_LEN / 2], save_mvol;
+static u32  save_ist, save_sf;                      /* the SCU interrupts waiting at the stop, SMPC busy then */
+#define SCU_IST     R32(0x25FE00A4u)                /* (written: a 0 bit clears it) */
+#define IST_SMPC    0x0180u                         /* System Manager, PAD: the debugger's pad reads raise them */
 static int  screen_up, forced, x0;
 static u32  clock, lines;
 
@@ -1153,6 +1157,8 @@ static void screen_on(void)
             save_cram[i] = R16(0x25F00000u + CRAM_OFF + i * 2);
         save_mvol = R16(0x25B00400u);
         R16(0x25B00400u) = (u16)(save_mvol & ~0x000Fu);    /* the sound muted */
+        save_ist = SCU_IST;
+        save_sf = SMPC_SF & 1;
         measure();
         smpc_wait();
         SMPC_IREG(0) = 0x40;                        /* the game's own pad read, if one was going on: ended */
@@ -1195,6 +1201,8 @@ static void screen_off(void)
     if (!(save_mvol & 0x000Fu))                     /* (read back as 0: games run at full volume) */
         save_mvol |= 0x000Fu;
     R16(0x25B00400u) = save_mvol;
+    smpc_wait();                                    /* the debugger's last pad read over: its interrupts not passed */
+    SCU_IST = ~(IST_SMPC & ~save_ist);              /* to the game (its handler would read the debugger's data, out of step) */
     screen_up = 0;
     forced = 0;
 }
@@ -2001,6 +2009,8 @@ static void snapshot(const frame_t *f)
     s->vbi_cut = vbi_cut;
     s->vbi_offs = vbi_offs;
     s->vbi_waited = mon_vbi[4];
+    s->ist = save_ist;
+    s->smpc_busy = save_sf;
     for (i = 0; i < 512; i++)                       /* 2 KB from 0x06000800 (the BIOS's interrupt code in RAM): BIOSINT.BIN */
         R32(0x223BF600u + (u32)i * 4) = R32(0x06000800u + (u32)i * 4);
     s->magic = SNAP_MAGIC;
