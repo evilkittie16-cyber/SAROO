@@ -73,7 +73,21 @@ the state is written), the SMPC, the CD block's registers, the backup RAM
 and the master CPU with its on-chip registers. Not the slave CPU (it keeps
 running), nor the registers that can't be read back. The file layout is
 described at the top of state.c. Refused while the game has CD data waiting
-in the FIFO (a file call would drop it). Loading: the next stage.
+in the FIFO (a file call would drop it).
+
+Y twice loads the slot into the stopped game (same game only, checked by
+name), about 2 seconds; A then runs it. The slave and sound CPUs are
+switched off, the RAMs, VDP1/VDP2 RAM, colour RAM and SCSP registers (no
+key-on) written, the sound CPU started at a small routine at the end of
+sound RAM that loads its registers and returns where it was caught, the
+master's interrupt set-up and FRT put back and its registers replaced. The
+VDP2 registers the state knows are written when the game runs on (TVMD only
+if the state's mode is another). The debugger's vectors are put back over
+the loaded RAM (a state from another debugger build still loads). Not put
+back: the backup RAM (the game's saves stay), the SMPC, the CD block (the
+drive isn't where it was: a game reading the disc may need a moment or
+fail), the SCU DSP. The slave CPU is restarted from its boot (the game's own
+slave entry in the loaded RAM).
 
 Breakpoints are an invalid instruction written over the game's code while it
 runs. A step puts them on the next instruction(s); code in the BIOS ROM is

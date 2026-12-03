@@ -78,6 +78,7 @@ static int  st_used[ST_SLOTS], st_known;            /* the slots' files there (s
 static char st_name[128];
 static u32  st_bump;
 static int  st_err;
+static int  st_arm;                                 /* load asked for once: slot + 1 (Y again loads) */
 
 /* ---- the sound CPU ---- */
 
@@ -381,6 +382,7 @@ static const char *st_save(const frame_t *f, int n)
         st_h->game[i] = HDR->game[i];
     st_h->flags = (sound ? STF_M68K : 0) | (fb2 ? STF_FB2 : 0) | (vreadable > 0 ? STF_VREAD : 0) | STF_NOSLAVE;
     st_h->slot = (u32)n + 1;
+    st_h->spare = (u32)vbi_entry;                   /* this debugger's VBLANK hook, as found in the saved RAM (st_load) */
     st_sec("CPUM", sizeof(frame_t) + 0x200, 0xFFFFFE00u);
     st_sec("HWRM", 0x100000, 0x06000000u);
     st_sec("LWRM", 0x100000, 0x00200000u);
@@ -442,4 +444,208 @@ static const char *st_save(const frame_t *f, int n)
         return "SAVE FAILED: IS THERE A /STATE FOLDER?";
     st_used[n] = 1;
     return sound ? 0 : "SAVED, BUT NOT THE SOUND CPU (OFF?)";
+}
+
+/* ---- stage 2: load (the same game, stopped) ---- */
+
+static const u16 m68k_start[] =                     /* at 0x7FF00: the sound CPU's reset goes here */
+{
+    0x2079, 0x0007, 0xFFBC,                         /* 00 movea.l $7FFBC,a0 */
+    0x4E60,                                         /* 06 move    a0,usp */
+    0x4CF9, 0x7FFF, 0x0007, 0xFF80,                 /* 08 movem.l $7FF80,d0-d7/a0-a6 */
+    0x33FC, 0x0001, 0x0007, 0xFFC8,                 /* 10 move.w  #1,$7FFC8: here */
+    0x4A79, 0x0007, 0xFFCA,                         /* 18 tst.w   $7FFCA: go? */
+    0x67F8,                                         /* 1E beq.s   18 */
+    0x4E73                                          /* 20 rte: SR, PC where the state caught it */
+};
+
+static const st_sec_t *st_find(const char *id)
+{
+    u32 i;
+
+    for (i = 0; i < st_h->nsec && i < 28; i++)
+        if (st_h->sec[i].id[0] == id[0] && st_h->sec[i].id[1] == id[1] && st_h->sec[i].id[2] == id[2] &&
+            st_h->sec[i].id[3] == id[3])
+            return &st_h->sec[i];
+    return 0;
+}
+
+static int st_read(const char *id, u32 from, u32 len, u32 dst)     /* len bytes of section id, from its byte from */
+{
+    st_file_fn r = (st_file_fn)SAROO_FN(0x08);
+    const st_sec_t *s = st_find(id);
+
+    if (st_err || !s || from + len > s->size)
+    {
+        st_err = 1;
+        return 0;
+    }
+    if (r(st_name, (int)(s->off + from), (int)len, (void *)dst) != (int)len)
+        st_err = 1;
+    return !st_err;
+}
+
+static void st_onchip(u32 c)                        /* the master's interrupt set-up and FRT, as saved (c: its 0x200 bytes) */
+{
+    static const u16 w16[] = { 0x60, 0x62, 0x64, 0x66, 0x68, 0xE2, 0xE4 };     /* IPRB VCRA-D IPRA VCRWDT */
+    static const u16 w32[] = { 0x10C, 0x1A0, 0x1A8 };                         /* VCRDIV VCRDMA0-1 */
+    u32 i;
+
+    for (i = 0; i < sizeof w16 / 2; i++)
+        R16(0xFFFFFE00u + w16[i]) = (u16)(R8(c + w16[i]) << 8 | R8(c + w16[i] + 1));
+    for (i = 0; i < sizeof w32 / 2; i++)
+        R32(0xFFFFFE00u + w32[i]) = R32(c + w32[i]);
+    R8(0xFFFFFE16u) = R8(c + 0x16);                 /* TCR */
+    R8(0xFFFFFE17u) = R8(c + 0x17);                 /* TOCR */
+    R8(0xFFFFFE10u) = R8(c + 0x10);                 /* TIER */
+}
+
+/* Loads slot n into the stopped game (f: its frame, replaced). Returns 0, or why not. */
+static const char *st_load(frame_t *f, int n)
+{
+    u32 i, buf, scsp, mon_vbi_old, gvbi;
+    int sound, m68k_ok;
+    st_file_fn r = (st_file_fn)SAROO_FN(0x08);
+
+    if (!saroo_ok())
+        return "NO SAROO FILE CALLS";
+    if (R16(0x25897008u) & 0x0FFFu)
+        return "CD TRANSFER OPEN: RUN ON, TRY AGAIN";
+    st_make_name(n);
+    st_err = 0;
+    st_bump = ST_BUF;
+    st_h = (st_head_t *)st_alloc(sizeof(st_head_t));
+    if (r(st_name, 0, sizeof(st_head_t), st_h) != (int)sizeof(st_head_t) || R32(st_h->magic) != 0x53415453u ||
+        st_h->version != 1)
+        return "NO STATE IN THAT SLOT";
+    for (i = 0; i < 31 && (HDR->game[i] || st_h->game[i]); i++)
+        if (HDR->game[i] != st_h->game[i])
+            return "THAT STATE IS FOR ANOTHER GAME";
+    if (!st_find("HWRM") || !st_find("SNDR") || !st_find("CPUM"))
+        return "STATE FILE INCOMPLETE";
+    buf = st_alloc(0x1000);
+    mon_vbi_old = st_h->spare;                      /* the saving debugger's vbi_entry (0: before 0.53) */
+
+    /* nothing else running on what's replaced */
+    smpc_cmd(0x03);                                 /* SSHOFF: the slave CPU */
+    smpc_cmd(0x07);                                 /* SNDOFF: the sound CPU */
+
+    st_read("HWRM", 0, 0x100000, 0x26000000u);      /* (cache-through: purged below) */
+    st_read("LWRM", 0, 0x100000, 0x20200000u);
+    st_read("VD1V", 0, 0x80000, 0x25C00000u);
+    save_cmd0 = R16(VDP1_CMD0);                     /* put back on run; hidden while the debugger is up */
+    R16(VDP1_CMD0) = (u16)(save_cmd0 | 0x8000u);
+    if (fb_swapped)
+    {
+        st_read("FB_D", 0, FB_LEN, FB_SAVE);        /* the one drawn: put back by fb_back */
+        st_read(st_find("FB_S") ? "FB_S" : "FB_D", 0, FB_LEN, VDP1_FB);    /* the one shown */
+    }
+    else
+        st_read("FB_D", 0, FB_LEN, VDP1_FB);
+    st_read("VD2V", 0, SAVE_OFF, VRAM);
+    st_read("VD2V", SAVE_OFF, SAVE_LEN, (u32)save_vram);
+    st_read("VD2V", SAVE_OFF + SAVE_LEN, 0x80000 - SAVE_OFF - SAVE_LEN, VRAM + SAVE_OFF + SAVE_LEN);
+    st_read("CRAM", 0, 0x1000, buf);
+    for (i = 0; i < 0x1000; i += 2)
+        if (i < CRAM_OFF || i >= CRAM_OFF + CRAM_LEN)
+            R16(0x25F00000u + i) = R16(buf + i);
+        else
+            save_cram[(i - CRAM_OFF) / 2] = R16(buf + i);
+    if (st_err)
+        return "LOAD FAILED (READ ERROR): STATE MIXED";
+
+    /* the VDP2 registers: those the state knows, written on run (screen_off) */
+    if (st_read("VD2R", 0, N_VREGS * 3, buf))
+    {
+        u16 tvmd = vregs[0];
+
+        for (i = 0; i < N_VREGS; i++)
+        {
+            st_vhow[i] = R8(buf + N_VREGS * 2 + i);
+            if (st_vhow[i] && (i < 2 || i > 5))
+                vregs[i] = R16(buf + i * 2);
+        }
+        st_vtvmd = st_vhow[0] && vregs[0] != tvmd;  /* TVMD only if the state's mode is another one */
+        st_vload = 1;
+    }
+
+    /* the sound: registers (no key-on yet), RAM, then the sound CPU started where it was */
+    scsp = st_alloc(0x1000);
+    st_read("SCSP", 0, 0x1000, scsp);
+    for (i = 0; i < 0x400; i += 2)                  /* the 32 slots, KYONEX left out */
+        R16(SCSP + i) = (u16)(R16(scsp + i) & ((i & 0x1F) ? 0xFFFFu : 0xEFFFu));
+    for (i = 0x402; i < 0x430; i += 2)              /* common: not MEM4MB/MVOL (0x400), the MIDI ports, the */
+        if (i != 0x404 && i != 0x406 && i != 0x408 && (i < 0x412 || i > 0x416) &&    /* monitor, DMA, */
+            i != 0x420 && i != 0x422 && i != 0x42C && i != 0x42E)                     /* the interrupt requests */
+            R16(SCSP + i) = R16(scsp + i);
+    for (i = 0x700; i < 0xEE4; i += 2)              /* the DSP */
+        R16(SCSP + i) = R16(scsp + i);
+    st_read("SNDR", 0, 0x80000, SND_RAM);
+    m68k_ok = 0;
+    sound = st_read("M68K", 0, 80, buf) && R32(buf + 76) == 1;
+    if (sound)
+    {
+        u16 vec[4];
+
+        for (i = 0; i < 4; i++)
+            vec[i] = SNDW(i * 2);
+        for (i = 0; i < 128; i++)
+            snd_old[i] = SNDW(SND_STUB + i * 2);
+        for (i = 0; i < 128; i++)
+            SNDW(SND_STUB + i * 2) = 0;
+        for (i = 0; i < sizeof m68k_start / 2; i++)
+            SNDW(SND_STUB + i * 2) = m68k_start[i];
+        for (i = 0; i < 16; i++)                    /* D0-D7 A0-A6, USP */
+        {
+            SNDW(0x7FF80 + i * 4) = (u16)(R32(buf + i * 4) >> 16);
+            SNDW(0x7FF82 + i * 4) = (u16)R32(buf + i * 4);
+        }
+        i = R32(buf + 64) - 6;                      /* the stack as the interrupt left it: SR, PC on top */
+        SNDW(0) = (u16)(i >> 16);
+        SNDW(2) = (u16)i;
+        SNDW(4) = 0x0007;
+        SNDW(6) = (u16)SND_STUB;
+        smpc_cmd(0x06);                             /* SNDON: it starts at the routine */
+        for (i = 0; i < 3000000 && SNDW(0x7FFC8) != 1; i++)
+            ;
+        m68k_ok = SNDW(0x7FFC8) == 1;
+        SNDW(0x7FFCA) = 1;
+        for (i = 0; i < 200000; i++)
+            (void)TVSTAT;
+        for (i = 0; i < 4; i++)
+            SNDW(i * 2) = vec[i];
+        for (i = 0; i < 128; i++)
+            SNDW(SND_STUB + i * 2) = snd_old[i];
+    }
+    else
+        smpc_cmd(0x06);                             /* (not captured: its program starts again) */
+    R16(SCSP) = (u16)((R16(scsp) & 0xEFFFu) | 0x1000u);    /* KYONEX: the slots keyed as saved */
+
+    /* the master CPU */
+    if (st_read("CPUM", 0, sizeof(frame_t) + 0x200, buf))
+    {
+        memcpy(f, (const void *)buf, sizeof(frame_t));
+        st_onchip(buf + sizeof(frame_t));
+    }
+    R8(0xFFFFFE92u) = R8(0xFFFFFE92u) | 0x10;       /* cache purge: work RAM was written past it */
+    gvbi = 0;
+    if (st_read("DBGI", (u32)((u32)&((snap_t *)0)->game_vbi), 4, buf))
+        gvbi = R32(buf);
+    R32(f->vbr + 4 * 4) = (u32)ginst_entry;         /* the debugger's vectors (the state may come from another build) */
+    R32(f->vbr + 6 * 4) = (u32)sinst_entry;
+    R32(f->vbr + 9 * 4) = (u32)caddr_entry;
+    R32(f->vbr + 10 * 4) = (u32)daddr_entry;
+    R32(f->vbr + 11 * 4) = (u32)nmi_entry;
+    R32(f->vbr + 12 * 4) = (u32)ubr_entry;
+    if (mon_vbi_old && R32(f->vbr + 0x100) == mon_vbi_old && gvbi)
+    {
+        mon_game_vbi = gvbi;                        /* the game's VBLANK handler, through this debugger's hook */
+        R32(f->vbr + 0x100) = (u32)vbi_entry;
+    }
+    smpc_cmd(0x02);                                 /* SSHON: the slave CPU starts again (the game's slave entry) */
+    if (st_err)
+        return "LOADED, BUT A SECTION FAILED TO READ";
+    if (sound && !m68k_ok)
+        return "LOADED, BUT THE SOUND CPU DIDN'T START";
+    return 0;
 }

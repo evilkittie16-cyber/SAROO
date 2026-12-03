@@ -1270,6 +1270,9 @@ static void screen_on(void)
     }
 }
 
+static u8  st_vhow[N_VREGS];                        /* a state was loaded (st_load): how its VDP2 registers were known */
+static int st_vload, st_vtvmd;                      /* (all known written on run; TVMD if it's another mode) */
+
 static void screen_off(void)
 {
     u32 i;
@@ -1292,7 +1295,16 @@ static void screen_off(void)
     }
     else                                            /* only what reads back */
         VREG(0x0E) = vregs[7];
-    if (forced)                                     /* TVMD only if the screen changed it: written back as read, */
+    if (st_vload)                                   /* a loaded state: all its known registers */
+    {
+        for (i = 1; i < N_VREGS; i++)
+            if (st_vhow[i] && (i < 2 || i > 5))
+                VREG(i * 2) = vregs[i];
+        if (st_vtvmd)
+            VREG(0x00) = vregs[0];
+        st_vload = st_vtvmd = 0;
+    }
+    if (forced)                                   /* TVMD only if the screen changed it: written back as read, */
         VREG(0x00) = vregs[0];                      /* Metal Slug's levels flickered, stretched (it doesn't read back) */
     fb_back();
     smpc_wait();                                   /* the debugger's last pad read over: its interrupts not passed */
@@ -1738,7 +1750,7 @@ static void draw(const frame_t *f)
             p = s_cpy(b, "VDP2: NO COPY FOUND, 2 REGISTERS ONLY");
     }
     else if (view == 3)
-        p = s_cpy(b, "SAVE STATES   C: SAVE TO /STATE");
+        p = s_cpy(b, "SAVE STATES   C: SAVE  Y: LOAD");
     else
     {
         p = s_cpy(b, view ? "MEMORY" : "CODE");
@@ -1764,8 +1776,8 @@ static void draw(const frame_t *f)
             put(0, VIEW_TOP + r, b, r == cur ? P_YELLOW : P_WHITE);
         }
         put(0, VIEW_TOP + 5, "RAM, VDP1/2, SOUND, CPU: ABOUT 4 MB", P_GREEN);
-        put(0, VIEW_TOP + 6, "NOT THE SLAVE CPU. LOADING: NEXT", P_GREEN);
-        put(0, VIEW_TOP + 7, "NEEDS A STATE FOLDER ON THE CARD", P_GREEN);
+        put(0, VIEW_TOP + 6, "NOT THE SLAVE CPU (RESTARTED ON LOAD)", P_GREEN);
+        put(0, VIEW_TOP + 7, "IN /STATE ON THE CARD (MAKE IT ONCE)", P_GREEN);
         r = VIEW_N;
     }
     for (; r < VIEW_N; r++)
@@ -2037,6 +2049,36 @@ static int ui(frame_t *f)
                 *p = 0;
             }
         }
+        if (view == 3 && (down & K_Y) && st_arm != cur + 1)     /* load: Y twice (it replaces the game as it is) */
+        {
+            char *p = s_cpy(msg, "Y AGAIN: LOAD SLOT ");
+
+            *p++ = st_digit(cur);
+            *p = 0;
+            st_arm = cur + 1;
+            down &= ~(u32)K_Y;
+        }
+        else if (view == 3 && (down & K_Y))
+        {
+            const char *e;
+
+            st_arm = 0;
+            s_cpy(msg, "LOADING... (ABOUT 2 SECONDS)");
+            draw(f);
+            e = st_load(f, cur);
+            if (e)
+                s_cpy(msg, e);
+            else
+            {
+                char *p = s_cpy(msg, "LOADED SLOT ");
+
+                *p++ = st_digit(cur);
+                s_cpy(p, ": A RUNS IT");
+            }
+            dtop = (f->pc & ~1u) - 8;               /* the code view at the loaded PC */
+        }
+        else if (down)
+            st_arm = 0;
         if (view >= 2)
             down &= ~(u32)(K_X | K_Y | K_C);         /* nothing to go to or mark there */
         if (down & K_X)
