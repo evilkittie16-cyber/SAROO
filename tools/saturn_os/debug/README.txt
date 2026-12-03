@@ -22,7 +22,10 @@ game's start" on, it also stops at the game's first instruction. A crash
   Y       CODE: back to the PC; MEMORY: the stack (R15)
   L, R    CODE / MEMORY view
   Z       force the picture on (320 or 352 x 224) if the screen stays black
-  START   twice: quit to the desktop (a reset; the game's sound is stopped)
+  START   twice: return to the desktop (a reset; the game's sound is
+          stopped). The OS reopens its desktop as it was when the game
+          booted (DESKTOP.CFG); without the debugger the reset button
+          does the same.
 
 The game's sound isn't muted while it is stopped: the master volume shares
 its SCSP register with the sound RAM's size (MEM4MB) and doesn't read back,

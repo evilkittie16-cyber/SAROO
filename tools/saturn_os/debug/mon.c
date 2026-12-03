@@ -1868,7 +1868,7 @@ static void draw(const frame_t *f)
     else
         put(0, 24, msg, P_YELLOW);
     put(0, 25, "A RUN B STEP X GO TO Y PC/SP L R VIEW", P_WHITE);
-    put(0, 26, "Z PICTURE  START QUIT", P_WHITE);
+    put(0, 26, "Z PICTURE  START RETURN TO DESKTOP", P_WHITE);
 }
 
 static void move(int d)                             /* the cursor d rows down (up when < 0) */
@@ -2169,7 +2169,7 @@ static int ui(frame_t *f)
         if (down & K_START)
         {
             quit_armed = 1;
-            s_cpy(msg, "START AGAIN: QUIT TO THE DESKTOP");
+            s_cpy(msg, "START AGAIN: RETURN TO DESKTOP");
         }
     }
 }

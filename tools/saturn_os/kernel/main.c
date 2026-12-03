@@ -9,8 +9,11 @@
 *               [DELETE] (click twice), [NEW DIR]; WAV and MID files open the player, BMP and TGA the
 *               picture viewer ([BACKDROP] makes the picture the desktop backdrop)
 *   Games       a drawer window: a cover icon for every CD image on the SD
-*               card; open one to boot the game; reset during the game comes
-*               back here with the drawer open on that game (STATE.CFG)
+*               card; open one to boot the game; reset during the game (or
+*               the debugger's START twice) comes back to the desktop as it
+*               was: the same windows, places, folders, files (DESKTOP.CFG,
+*               written as the game boots, deleted when read); a power-on
+*               opens the drawer on the last game (STATE.CFG)
 *   CD drive    the CD player: the disc in the SAROO's drive (a game image
 *               mounted from the Games drawer with [MOUNT]) or in the
 *               console's own drive; track list, play, pause, stop;
@@ -54,7 +57,7 @@
 #include "snd.h"
 #include "dbg.h"
 
-#define VERSION     "0.62"
+#define VERSION     "0.63"
 
 /* screen: 320 or 352 x 224 or 240 (Settings), text cells of 8 x 8: up to 44 x 30 */
 #define COLS_MAX    44
@@ -219,6 +222,8 @@ static char         iso_path[64];
 static int          set_colour, set_ptr = 1, set_fast, set_screen = 1, cur_screen = 1, restarted, set_style = PIC_FIT, set_edge, set_tab, set_sounds = 1;   /* set_tab: the Settings tab shown */
 static int          set_debug, set_dbgstart;                /* the game debugger; stop at the game's first instruction */
 static char         set_backdrop[96], pic_file[96];
+static char         text_file[96], play_file[96];   /* full paths of the files shown, for DESKTOP.CFG */
+static int          play_auto = 1;                  /* 0: a player reopened after a game stays stopped */
 static const char  *const style_names[PIC_STYLES] = { "FIT", "FILL", "STRETCH", "CENTRE", "TILE" };
 
 /* the desktop backdrop: built in low work RAM in rows of 512 pixels, as the
@@ -900,6 +905,22 @@ static void read_dir(void)
     }
     f_closedir(&dir);
     f_getcwd(path, sizeof(path));
+}
+
+/* the folder now + name, or "" if it doesn't fit */
+static void full_path(char *d, int size, const char *name)
+{
+    int k;
+
+    if (f_getcwd(d, size) != FR_OK)
+        d[0] = 0;
+    k = jo_strlen(d);
+    if (k && d[k - 1] != '/' && k < size - 1)
+        d[k++] = '/', d[k] = 0;
+    if (k + jo_strlen(name) < size)
+        copy_str(d + k, name, size - k);
+    else
+        d[0] = 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1828,6 +1849,7 @@ static void open_text(const char *name)
         return;
     }
     copy_str(text_title, name, sizeof(text_title));
+    full_path(text_file, sizeof(text_file), name);
     win[W_TEXT].title = text_title;
     text_top = 0;
     set_status("");
@@ -1864,8 +1886,10 @@ static void open_midi(const char *name)
     }
     copy_str(play_title, name, sizeof(play_title));
     win[W_PLAY].title = play_title;
+    full_path(play_file, sizeof(play_file), name);
     raise_win(W_PLAY);
-    midi_play();
+    if (play_auto)
+        midi_play();
 }
 
 static void open_wav(const char *name)
@@ -1883,8 +1907,10 @@ static void open_wav(const char *name)
     }
     copy_str(play_title, name, sizeof(play_title));
     win[W_PLAY].title = play_title;
+    full_path(play_file, sizeof(play_file), name);
     raise_win(W_PLAY);
-    wav_play();
+    if (play_auto)
+        wav_play();
 }
 
 static void open_mod(const char *name)
@@ -1904,8 +1930,10 @@ static void open_mod(const char *name)
     set_status("");
     copy_str(play_title, name, sizeof(play_title));
     win[W_PLAY].title = play_title;
+    full_path(play_file, sizeof(play_file), name);
     raise_win(W_PLAY);
-    mod_play();
+    if (play_auto)
+        mod_play();
 }
 
 static void open_pic(const char *name)
@@ -1920,14 +1948,7 @@ static void open_pic(const char *name)
         set_status(r == -2 ? "UNSUPPORTED PICTURE KIND" : r == -4 ? "NOT ENOUGH FREE MEMORY" : "CAN'T READ THE PICTURE");
         return;
     }
-    if (f_getcwd(pic_file, sizeof(pic_file)) != FR_OK)  /* the full path, for [BACKDROP] */
-        pic_file[0] = 0;
-    if (pic_file[0] && pic_file[jo_strlen(pic_file) - 1] != '/' && (int)jo_strlen(pic_file) < (int)sizeof(pic_file) - 1)
-        copy_str(pic_file + jo_strlen(pic_file), "/", 2);
-    if (jo_strlen(pic_file) + jo_strlen(name) < (int)sizeof(pic_file))
-        copy_str(pic_file + jo_strlen(pic_file), name, (int)sizeof(pic_file) - jo_strlen(pic_file));
-    else
-        pic_file[0] = 0;
+    full_path(pic_file, sizeof(pic_file), name);    /* the full path, for [BACKDROP] */
     copy_str(pic_title, name, sizeof(pic_title));
     win[W_PIC].title = pic_title;
     set_status("");
@@ -2371,11 +2392,170 @@ static void menu_action(int m, int i)
     }
 }
 
+/* the desktop across a game: DESKTOP.CFG, written as a game boots, read and
+   deleted at the next start (the reset that leaves the game). The windows open
+   back to front (WINS=id column row ...), the icon selected, the Hard Disk
+   folder and its cursor, the Games drawer, the CD window's track, the Settings
+   tab, the text viewer's file and line, the picture, the player's file (it
+   comes back stopped). */
+#define DESKTOP_CFG "/DESKTOP.CFG"
+static void fit_windows(void);
+
+static void save_desktop(void)
+{
+    static char buf[1024];
+    FIL  f;
+    UINT n;
+    int  i;
+
+    if (!mounted || cd_real)
+        return;
+    jo_sprintf(buf, "WINS=");
+    for (i = 0; i < nopen; i++)
+        if (order[i] < W_REQ)                       /* not a requester or a menu */
+            jo_sprintf(buf + jo_strlen(buf), "%d %d %d ", order[i], win[order[i]].c, win[order[i]].r);
+    jo_sprintf(buf + jo_strlen(buf), "\r\nSEL=%d\r\nPATH=%s\r\nFCUR=%d\r\nFTOP=%d\r\nCAT=%d\r\nGAME=%d\r\n",
+               desk_sel, path, fcur, ftop, category, gcur);
+    jo_sprintf(buf + jo_strlen(buf), "CDSEL=%d\r\nCDTOP=%d\r\nCDNAME=%s\r\nTAB=%d\r\n", cd_sel, cd_top, cd_name, set_tab);
+    jo_sprintf(buf + jo_strlen(buf), "TEXT=%s\r\nTEXTTOP=%d\r\nPIC=%s\r\nPLAY=%s\r\n",
+               win[W_TEXT].open ? text_file : "", text_top, win[W_PIC].open ? pic_file : "", win[W_PLAY].open ? play_file : "");
+    if (f_open(&f, DESKTOP_CFG, FA_WRITE | FA_CREATE_ALWAYS) == FR_OK)
+    {
+        f_write(&f, buf, jo_strlen(buf), &n);
+        f_close(&f);
+    }
+}
+
+/* a file opened from its own folder (the viewers keep the name as their title), then back in the Hard Disk folder */
+static void reopen_file(const char *full, const char *home, int w)
+{
+    char dir[96];
+    const char *name;
+    int  i, cut = -1;
+
+    for (i = 0; full[i]; i++)
+        if (full[i] == '/')
+            cut = i;
+    if (cut < 0 || !full[cut + 1])
+        return;
+    copy_str(dir, full, cut ? cut + 1 : 2);         /* "/" for the root */
+    name = full + cut + 1;
+    if (f_chdir(dir) != FR_OK)
+        return;
+    if (w == W_TEXT)
+        open_text(name);
+    else if (w == W_PIC)
+        open_pic(name);
+    else if (has_ext(name, "WAV"))
+        open_wav(name);
+    else if (has_ext(name, "MID") || has_ext(name, "MIDI") || has_ext(name, "SMF"))
+        open_midi(name);
+    else if (has_ext(name, "MOD") || has_ext(name, "S3M"))
+        open_mod(name);
+    if (f_chdir(home) != FR_OK)
+        f_chdir("/");
+}
+
+static int restore_desktop(void)
+{
+    static char buf[1024];
+    static char s[160], home[64];
+    FIL  f;
+    UINT n = 0;
+    const char *p;
+    int  ids[N_WIN], nw = 0, i, w, c, r, k;
+
+    if (!mounted || f_open(&f, DESKTOP_CFG, FA_READ) != FR_OK)
+        return 0;
+    f_read(&f, buf, sizeof(buf) - 1, &n);
+    f_close(&f);
+    buf[n] = 0;
+    f_unlink(DESKTOP_CFG);                          /* once: the next power-on starts as before */
+    saroo_logf("Saturn OS %s: back from a game, reopening the desktop\n", VERSION);
+
+    /* where the windows were, first (the text viewer lays its lines out in its window) */
+    setting_str(buf, "WINS", s, sizeof(s));
+    p = s;
+    while (nw < N_WIN)
+    {
+        while (*p == ' ')
+            ++p;
+        if (!*p)
+            break;
+        w = parse_int(&p);
+        c = parse_int(&p);
+        r = parse_int(&p);
+        if (w >= W_REQ)
+            break;
+        for (k = 0; k < nw && ids[k] != w; k++)
+            ;
+        if (k < nw)
+            continue;
+        win[w].c = c;
+        win[w].r = r;
+        ids[nw++] = w;
+    }
+    fit_windows();
+    desk_sel = setting(buf, "SEL", 0, N_ICONS - 1);
+    set_tab = setting(buf, "TAB", 0, 3);
+    setting_str(buf, "PATH", home, sizeof(home));
+    if (!home[0] || f_chdir(home) != FR_OK)
+    {
+        f_chdir("/");
+        copy_str(home, "/", sizeof(home));
+    }
+
+    /* opened back to front: each comes to the front as it opens */
+    for (i = 0; i < nw; i++)
+    {
+        w = ids[i];
+        if (w == W_DISK)
+        {
+            read_dir();
+            fcur = setting(buf, "FCUR", 0, nfiles ? nfiles - 1 : 0);
+            ftop = setting(buf, "FTOP", 0, fcur);
+            raise_win(W_DISK);
+        }
+        else if (w == W_GAMES)
+            open_games(setting(buf, "CAT", 0, 999), setting(buf, "GAME", 0, MAX_GAMES - 1));
+        else if (w == W_CD)
+        {
+            setting_str(buf, "CDNAME", cd_name, NAME_LEN);
+            cd_use(0);
+            if (cd_have_toc)
+            {
+                cd_sel = setting(buf, "CDSEL", cd_sel, cd_last - 1);
+                cd_top = setting(buf, "CDTOP", 0, cd_sel);
+            }
+            raise_win(W_CD);
+        }
+        else if (w == W_SET)
+            raise_win(W_SET);
+        else if (w == W_TEXT || w == W_PIC || w == W_PLAY)
+        {
+            setting_str(buf, w == W_TEXT ? "TEXT" : w == W_PIC ? "PIC" : "PLAY", s, sizeof(s));
+            play_auto = 0;
+            reopen_file(s, home, w);
+            play_auto = 1;
+            if (w == W_TEXT && win[W_TEXT].open)
+            {
+                int rows = win[W_TEXT].ch - 4;
+
+                text_top = setting(buf, "TEXTTOP", 0, text_nlines > rows ? text_nlines - rows : 0);
+            }
+        }
+    }
+    if (!status[0])
+        set_status("DESKTOP RESTORED");
+    return 1;
+}
+
 static void boot_game(void)
 {
     wav_close();
     midi_close();
     mod_close();
+    save_desktop();                                 /* (the player's window is still open: it comes back stopped) */
     save_state(1);
     saroo_logf("Saturn OS %s: booting %s%s\n", VERSION, gname[gcur], set_debug && level >= 5 ? " with the debugger" : "");
     set_status("BOOTING...");
@@ -2392,6 +2572,8 @@ static void boot_game(void)
         saroo_boot_game(category, gcur);
     if (cart_mb > 16)
         saroo_romctl(1);
+    if (mounted)
+        f_unlink(DESKTOP_CFG);                      /* still here: nothing to come back to */
     set_status("BOOT FAILED");
 }
 
@@ -3040,6 +3222,8 @@ void jo_main(void)
         raise_win(W_SET);
         set_status("SCREEN SWITCHED");
     }
+    else if (restore_desktop())                     /* back from a game: the desktop as it was */
+        ;
     else if (load_state(&cat, &game))
     {
         desk_sel = I_GAMES;
