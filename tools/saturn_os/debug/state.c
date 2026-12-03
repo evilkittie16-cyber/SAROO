@@ -88,19 +88,20 @@ static int  st_arm;                                 /* load asked for once: slot
 
 static const u16 m68k_stub[] =                      /* at 0x7FF00 (68000, assembled by hand) */
 {
-    0x48F9, 0x7FFF, 0x0007, 0xFF80,                 /* 00 movem.l d0-d7/a0-a6,$7FF80 */
-    0x4E68,                                         /* 08 move    usp,a0 */
-    0x23C8, 0x0007, 0xFFBC,                         /* 0A move.l  a0,$7FFBC */
-    0x23CF, 0x0007, 0xFFC0,                         /* 10 move.l  sp,$7FFC0 (SR, PC on top) */
-    0x33FC, 0x0001, 0x0007, 0xFFC8,                 /* 16 move.w  #1,$7FFC8: here */
-    0x4A79, 0x0007, 0xFFCA,                         /* 1E tst.w   $7FFCA: let go? */
-    0x67F8,                                         /* 24 beq.s   1E */
-    0x4CF9, 0x7FFF, 0x0007, 0xFF80,                 /* 26 movem.l $7FF80,d0-d7/a0-a6 */
-    0x4E73                                          /* 2E rte */
+    0x46FC, 0x2700,                                 /* 00 move.w  #$2700,sr: no other interrupt in here */
+    0x48F9, 0x7FFF, 0x0007, 0xFF80,                 /* 04 movem.l d0-d7/a0-a6,$7FF80 */
+    0x4E68,                                         /* 0C move    usp,a0 */
+    0x23C8, 0x0007, 0xFFBC,                         /* 0E move.l  a0,$7FFBC */
+    0x23CF, 0x0007, 0xFFC0,                         /* 14 move.l  sp,$7FFC0 (SR, PC on top) */
+    0x33FC, 0x0001, 0x0007, 0xFFC8,                 /* 1A move.w  #1,$7FFC8: here */
+    0x4A79, 0x0007, 0xFFCA,                         /* 22 tst.w   $7FFCA: let go? */
+    0x67F8,                                         /* 28 beq.s   22 */
+    0x4CF9, 0x7FFF, 0x0007, 0xFF80,                 /* 2A movem.l $7FF80,d0-d7/a0-a6 */
+    0x4E73                                          /* 32 rte (the SR the interrupt saved) */
 };
-static u16  snd_old[128], snd_vec7[2], scsp_old[4];
+static u16  snd_old[128], snd_vec[14], scieb_old, dsp_old[0x200];
 static u32  m68k[20];                               /* D0-D7 A0-A6 USP SSP SR PC, captured */
-static int  m68k_held;
+static int  m68k_held, m68k_ilv;                    /* m68k_ilv: caught through SCILV (the fallback) */
 
 #define SNDW(a)     R16(SND_RAM + (a))
 
@@ -109,52 +110,102 @@ static u32 snd_long(u32 a)
     return (u32)SNDW(a) << 16 | SNDW(a + 2);
 }
 
-static void m68k_undo(void)                         /* the vector, the routine's place, the SCSP back */
+/* The DSP's program paused (MPRO all 0: no MW, nothing written to its ring
+   buffer) while the routine is at the end of sound RAM: Virtua Fighter 2's
+   ring buffer is 0x70000-0x7FFFF (RBP 0x38, RBL 64 KB) and its DSP wrote
+   over the routine as the sound CPU ran it. */
+static void dsp_pause(void)
 {
     u32 i;
 
-    R16(SCSP + 0x424) = scsp_old[1];
-    R16(SCSP + 0x426) = scsp_old[2];
-    R16(SCSP + 0x428) = scsp_old[3];
-    R16(SCSP + 0x41E) = scsp_old[0];
-    SNDW(0x7C) = snd_vec7[0];
-    SNDW(0x7E) = snd_vec7[1];
-    for (i = 0; i < 128; i++)
-        SNDW(SND_STUB + i * 2) = snd_old[i];
+    for (i = 0; i < 0x200; i++)
+    {
+        dsp_old[i] = R16(SCSP + 0x800 + i * 2);
+        R16(SCSP + 0x800 + i * 2) = 0;
+    }
 }
 
+static void dsp_resume(void)
+{
+    u32 i;
+
+    for (i = 0; i < 0x200; i++)
+        R16(SCSP + 0x800 + i * 2) = dsp_old[i];
+}
+
+static void m68k_undo(void)                         /* the vectors, the routine's place, the DSP back */
+{
+    u32 i;
+
+    R16(SCSP + 0x41E) = 0;                          /* no interrupt while the vectors change */
+    if (m68k_ilv)                                   /* (the fallback: the levels as they read, 0) */
+    {
+        R16(SCSP + 0x424) = 0;
+        R16(SCSP + 0x426) = 0;
+        R16(SCSP + 0x428) = 0;
+    }
+    for (i = 0; i < 14; i++)
+        SNDW(0x64 + i * 2) = snd_vec[i];
+    for (i = 0; i < 20000; i++)                     /* it leaves the routine (it may have come back in once) */
+        (void)TVSTAT;
+    for (i = 0; i < 128; i++)
+        SNDW(SND_STUB + i * 2) = snd_old[i];
+    dsp_resume();
+    R16(SCSP + 0x41E) = scieb_old;
+}
+
+/* The sound CPU caught in a routine at the end of sound RAM, its registers
+   read. Through its own interrupts: the 7 autovectors point at the routine,
+   and the driver's next timer interrupt goes there (the interrupt stays
+   pending: its handler runs once the vectors are back). SCILV (the
+   interrupts' levels) is write-only and reads 0: 0.52-0.64 put the main
+   CPU's interrupt at level 7 there and wrote back the 0s, which switched
+   off Virtua Fighter 2's timer interrupts (levels 1-3): no sound, and a
+   match never loaded (the game waits for the sound CPU). That's now only
+   the fallback, for a driver with no interrupt enabled. */
 static int m68k_capture(void)
 {
     u32 i, sp;
 
-    m68k_held = 0;
+    m68k_held = m68k_ilv = 0;
+    scieb_old = R16(SCSP + 0x41E);                  /* SCIEB (reads back) */
+    R16(SCSP + 0x41E) = 0;                          /* none while the vectors change */
+    dsp_pause();
     for (i = 0; i < 128; i++)
         snd_old[i] = SNDW(SND_STUB + i * 2);
-    snd_vec7[0] = SNDW(0x7C);
-    snd_vec7[1] = SNDW(0x7E);
-    scsp_old[0] = R16(SCSP + 0x41E);                /* SCIEB */
-    scsp_old[1] = R16(SCSP + 0x424);                /* SCILV0-2 */
-    scsp_old[2] = R16(SCSP + 0x426);
-    scsp_old[3] = R16(SCSP + 0x428);
+    for (i = 0; i < 14; i++)
+        snd_vec[i] = SNDW(0x64 + i * 2);
     for (i = 0; i < 128; i++)
         SNDW(SND_STUB + i * 2) = 0;
     for (i = 0; i < sizeof m68k_stub / 2; i++)
         SNDW(SND_STUB + i * 2) = m68k_stub[i];
-    SNDW(0x7C) = 0x0007;                            /* level 7 autovector: the routine */
-    SNDW(0x7E) = (u16)SND_STUB;
-    R16(SCSP + 0x424) = (u16)(scsp_old[1] | 0x20);  /* the main CPU's interrupt (bit 5) at level 7 */
-    R16(SCSP + 0x426) = (u16)(scsp_old[2] | 0x20);
-    R16(SCSP + 0x428) = (u16)(scsp_old[3] | 0x20);
-    R16(SCSP + 0x41E) = (u16)(scsp_old[0] | 0x20);
-    R16(SCSP + 0x420) = 0x20;                       /* SCIPD: raised */
-    for (i = 0; i < 3000000 && SNDW(0x7FFC8) != 1; i++)
-        ;
-    R16(SCSP + 0x422) = 0x20;                       /* SCIRE: taken (or given up) */
+    for (i = 0; i < 7; i++)                         /* autovectors 1-7: the routine */
+    {
+        SNDW(0x64 + i * 4) = 0x0007;
+        SNDW(0x66 + i * 4) = (u16)SND_STUB;
+    }
+    R16(SCSP + 0x41E) = scieb_old;
+    if (scieb_old & ~0x20u)
+        for (i = 0; i < 3000000 && SNDW(0x7FFC8) != 1; i++)
+            ;
+    if (SNDW(0x7FFC8) != 1)                         /* no interrupt came: the main CPU's, at level 7 */
+    {
+        m68k_ilv = 1;
+        R16(SCSP + 0x424) = 0x20;
+        R16(SCSP + 0x426) = 0x20;
+        R16(SCSP + 0x428) = 0x20;
+        R16(SCSP + 0x41E) = (u16)(scieb_old | 0x20);
+        R16(SCSP + 0x420) = 0x20;                   /* SCIPD: raised */
+        for (i = 0; i < 3000000 && SNDW(0x7FFC8) != 1; i++)
+            ;
+        R16(SCSP + 0x422) = 0x20;                   /* SCIRE: taken (or given up) */
+    }
     if (SNDW(0x7FFC8) != 1)                         /* sound CPU off, or not taking it */
     {
         m68k_undo();
         return 0;
     }
+    R16(SCSP + 0x41E) = 0;                          /* caught: no more (SCIEB back in m68k_undo) */
     for (i = 0; i < 15; i++)
         m68k[i] = snd_long(0x7FF80 + i * 4);
     m68k[15] = snd_long(0x7FFBC);                   /* USP */
@@ -372,16 +423,15 @@ static const char *st_save(const frame_t *f, int n)
     scsp = st_alloc(0x1000);
     for (i = 0; i < 0x1000; i += 2)
         R16(scsp + i) = i == 0x404 ? 0 : R16(SCSP + i);
-    if (sound)                                      /* as the game had them */
+    if (sound)                                      /* as the game had them: SCIEB, the DSP's program */
     {
-        R16(scsp + 0x41E) = scsp_old[0];
-        R16(scsp + 0x424) = scsp_old[1];
-        R16(scsp + 0x426) = scsp_old[2];
-        R16(scsp + 0x428) = scsp_old[3];
+        R16(scsp + 0x41E) = scieb_old;
+        for (i = 0; i < 0x200; i++)
+            R16(scsp + 0x800 + i * 2) = dsp_old[i];
     }
-    vec = st_alloc(4);
-    R16(vec) = sound ? snd_vec7[0] : SNDW(0x7C);
-    R16(vec + 2) = sound ? snd_vec7[1] : SNDW(0x7E);
+    vec = st_alloc(28);                             /* the autovectors (1-7) as the game had them */
+    for (i = 0; i < 14; i++)
+        R16(vec + i * 2) = sound ? snd_vec[i] : SNDW(0x64 + i * 2);
     m68r = st_alloc(20 * 4);
     for (i = 0; i < 20; i++)
         R32(m68r + i * 4) = sound ? m68k[i] : 0;
@@ -438,8 +488,8 @@ static const char *st_save(const frame_t *f, int n)
     st_write(-2, (void *)vd2r, N_VREGS * 3 + 6);
     st_write(-2, (void *)scur, 9 * 4 + 0x400);
     st_write(-2, (void *)scsp, 0x1000);
-    st_write(-2, (void *)SND_RAM, 0x7C);
-    st_write(-2, (void *)vec, 4);
+    st_write(-2, (void *)SND_RAM, 0x64);
+    st_write(-2, (void *)vec, 28);
     if (sound)
     {
         st_write(-2, (void *)(SND_RAM + 0x80), SND_STUB - 0x80);
@@ -618,7 +668,7 @@ static int sddrv_cdlev(void)
 static const char *st_load(frame_t *f, int n)
 {
     u32 i, buf, scsp, mon_vbi_old, gvbi;
-    int sound, m68k_ok, cd;
+    int sound, m68k_ok, cd, dsp_ok;
     st_file_fn r = (st_file_fn)SAROO_FN(0x08);
 
     if (!saroo_ok())
@@ -704,14 +754,20 @@ static const char *st_load(frame_t *f, int n)
        MPRO (Metal Slug doesn't use it: 0), SCIEB. The slots without KYONEX
        (no key-on: the driver keys its notes). Not the write-only common
        registers (RBP/RBL, timers, SCILV, MCIEB read 0): writing those back
-       (0.53-0.54) silenced Metal Slug's sound effects. */
+       (0.53-0.54) silenced Metal Slug's sound effects; they stay as the
+       running game's driver set them. The DSP's program is held at 0 until
+       the sound CPU has been through the routine at the end of sound RAM
+       (Virtua Fighter 2's DSP ring buffer is there). */
     scsp = st_alloc(0x1000);
-    if (st_read("SCSP", 0, 0xC00, scsp))
+    dsp_ok = st_read("SCSP", 0, 0xC00, scsp);
+    if (dsp_ok)
     {
         for (i = 0; i < 0x400; i += 2)
             R16(SCSP + i) = (u16)(R16(scsp + i) & ((i & 0x1F) ? 0xFFFFu : 0xEFFFu));
-        for (i = 0x700; i < 0xC00; i += 2)
+        for (i = 0x700; i < 0x800; i += 2)          /* COEF, MADRS; the program after the sound CPU's start */
             R16(SCSP + i) = R16(scsp + i);
+        for (i = 0x800; i < 0xC00; i += 2)          /* (paused meanwhile: its ring buffer may hold the routine) */
+            R16(SCSP + i) = 0;
         R16(SCSP + 0x41E) = R16(scsp + 0x41E);
     }
     st_read("SNDR", 0, 0x80000, SND_RAM);
@@ -753,7 +809,10 @@ static const char *st_load(frame_t *f, int n)
     }
     else
         smpc_cmd(0x06);                             /* (not captured: its program starts again) */
-    sddrv_cdlev();                                  /* the CD audio's level in the SCSP, as the loaded driver has it */
+    if (dsp_ok)                                     /* the DSP's program, now the routine is gone */
+        for (i = 0x800; i < 0xC00; i += 2)
+            R16(SCSP + i) = R16(scsp + i);
+    sddrv_cdlev();                                 /* the CD audio's level in the SCSP, as the loaded driver has it */
     cd = st_read("CDBL", 0, 12, buf) ? st_cd(buf) : 0;     /* the CD audio */
 
     /* the master CPU */

@@ -76,9 +76,16 @@ The STATE view (L/R) has 4 slots: C saves the stopped game to
 /STATE/<game>.S1-S4 on the SD card (make the STATE folder once: the SAROO
 creates files, not folders). About 4.2 MB, 5 seconds: both work RAMs, VDP1
 RAM and its frame buffers, VDP2 RAM, colour RAM and its registers as far as
-they're known, the SCU, SCSP and sound RAM, the sound CPU's registers (it's
-interrupted at level 7 into a small routine at the end of sound RAM while
-the state is written), the SMPC, the CD block's registers, the backup RAM
+they're known, the SCU, SCSP and sound RAM, the sound CPU's registers (its interrupt
+vectors point at a small routine at the end of sound RAM for a moment, and
+its driver's next timer interrupt goes there; it waits there while the
+state is written, then the interrupt is handled as usual. The interrupt
+levels, SCILV, are write-only: 0.52-0.64 changed them to catch it and wrote
+back the 0s they read, which switched off Virtua Fighter 2's timer
+interrupts: no sound, matches never loaded. Now only a driver with no
+interrupt on is caught that way. The SCSP's DSP program is paused meanwhile:
+Virtua Fighter 2's DSP ring buffer is at the end of sound RAM and wrote over
+the routine),the SMPC, the CD block's registers, the backup RAM
 and the master CPU with its on-chip registers. Not the slave CPU (it keeps
 running), nor the registers that can't be read back. The file layout is
 described at the top of state.c. Refused while the game has CD data waiting
