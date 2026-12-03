@@ -93,7 +93,10 @@ drive isn't where it was: a game reading the disc may need a moment or
 fail), the SCU DSP. CD audio is: if the state's drive report says it
 was playing an audio track, it's played again from there to the end of
 that track, repeating (the game's own end and repeat count aren't known);
-if not, audio playing now is paused. The slave CPU is restarted from its boot (the game's own
+if not, audio playing now is paused. With SEGA's sound driver (found by
+its code) its CD audio level is put in the SCSP too: it writes it only
+when it changes, so loaded over Metal Slug's menu (level 0) the music
+was silent. The slave CPU is restarted from its boot (the game's own
 slave entry in the loaded RAM).
 
 Breakpoints are an invalid instruction written over the game's code while it

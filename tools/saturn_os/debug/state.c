@@ -551,6 +551,34 @@ static int st_cd(u32 cdbl)
     return 0;
 }
 
+/* SEGA's sound driver (SDDRV, seen: Ver2.04) keeps its CD audio level (EFSDL/
+   EFPAN of slots 16-17, the CD inputs) in its work RAM and writes the SCSP
+   only when it changes: loaded over a game whose level is another (Metal
+   Slug's menu: 0, in a level E0), the music stays silent. Its own copy put
+   in the SCSP, found in its code: lea $base.w,a6 near its start, then
+   move.b d0,$x(a6); move.b d0,$217(a5) (and $237). Returns 1 if found. */
+static int sddrv_cdlev(void)
+{
+    u32 a, base = 0, xl = 0, xr = 0;
+
+    for (a = 0x1000; a < 0x1200 && !base; a += 2)
+        if (SNDW(a) == 0x4DF8u)
+            base = SNDW(a + 2);
+    for (a = 0x1000; a < 0x10000 && (!xl || !xr); a += 2)
+        if (SNDW(a) == 0x1D40u && SNDW(a + 4) == 0x1B40u)
+        {
+            if (SNDW(a + 6) == 0x0217u)
+                xl = SNDW(a + 2);
+            if (SNDW(a + 6) == 0x0237u)
+                xr = SNDW(a + 2);
+        }
+    if (!base || !xl || !xr || base + xl >= 0x80000u || base + xr >= 0x80000u)
+        return 0;
+    R8(SCSP + 0x217) = R8(SND_RAM + base + xl);
+    R8(SCSP + 0x237) = R8(SND_RAM + base + xr);
+    return 1;
+}
+
 /* Loads slot n into the stopped game (f: its frame, replaced). Returns 0, or why not. */
 static const char *st_load(frame_t *f, int n)
 {
@@ -677,6 +705,7 @@ static const char *st_load(frame_t *f, int n)
     }
     else
         smpc_cmd(0x06);                             /* (not captured: its program starts again) */
+    sddrv_cdlev();                                  /* the CD audio's level in the SCSP, as the loaded driver has it */
     cd = st_read("CDBL", 0, 12, buf) ? st_cd(buf) : 0;     /* the CD audio */
 
     /* the master CPU */
