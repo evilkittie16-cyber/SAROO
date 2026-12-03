@@ -453,8 +453,9 @@ int mon_rec_fast(const u32 *r, u32 pc);
 #define VBI_CAP     24
 #define VBI_HEAVY   3
 #define VBI_OFF     64
-#define VBI_MAX     64                              /* never more in one handler (slowed past a frame, the game's timing goes) */
-#define VBI_FULL    64                              /* nor more full entries (a new PC: searched, slower; a scene's setup,
+#define VBI_MAX     200                             /* never more in one handler (a whole setup is 0x90 registers; a VBLANK
+                                                       coming in a slowed handler waits for it, see crt.S) */
+#define VBI_FULL    200                             /* nor more full entries (a new PC: searched, slower; a scene's setup,
                                                        written once, is many new places: 4 lost Metal Slug's NBG0 zoom) */
 static u32  vbi_cur, vbi_n, vbi_nfull, vbi_last_heavy, vbi_nheavy, vbi_offs;
 static u32  vbi_traps, vbi_fulls, vbi_cut;          /* (for DEBUG.LOG) */
@@ -2027,6 +2028,8 @@ static void snapshot(const frame_t *f)
 
 /* ---- entry points ---- */
 
+static void vbi_hook(u32 vbr);
+
 /* from the firmware, before the game starts (its code is loaded) */
 void mon_install(u32 vbr)
 {
@@ -2055,6 +2058,9 @@ void mon_install(u32 vbr)
             bps_insert();
         }
     }
+    vbi_hook(vbr);                                  /* from the start: games set their screen up in their first VBLANKs
+                                                       (Metal Slug: PRINA, SCRCTL, never again; at level 15 their traps
+                                                       came after the handler, too late) */
     ubc_apply();
 }
 
