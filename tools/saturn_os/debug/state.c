@@ -80,6 +80,7 @@ static int  st_used[ST_SLOTS], st_known;            /* the slots' files there (s
 static char st_name[128];
 static u32  st_bump;
 static int  st_err;
+static int  st_busy;                                /* the slots couldn't be looked at: a CD transfer open */
 static int  st_carm, st_fifo_ok;                    /* save asked for with CD data waiting: slot + 1; go on anyway (once) */
 static int  st_arm;                                 /* load asked for once: slot + 1 (Y again loads) */
 
@@ -248,7 +249,8 @@ static void st_look(void)                           /* which slots have a file *
     int i;
 
     st_known = 1;
-    if (R16(0x25897008u) & 0x0FFFu)                 /* the game's CD data in the FIFO: a file call would drop it */
+    st_busy = st_fifo() != 0;                       /* the game's CD data in the FIFO: a file call would drop it */
+    if (st_busy)
         return;
     for (i = 0; i < ST_SLOTS; i++)
     {
@@ -552,6 +554,17 @@ static int cd_cmd(u16 c1, u16 c2, u16 c3, u16 c4)   /* one CD block command (its
     for (i = 0; i < 2000000 && !(CD_HIRQ & 1); i++)
         ;
     return (CD_HIRQ & 1) != 0;
+}
+
+/* A CD transfer the game left open (its data in the FIFO) ended, as the game's
+   own End Data Transfer would: the SAROO's file calls refuse to run with one
+   open (the STM32 answers 0xA55A: Virtua Fighter 2 in a fight, SAVE FAILED),
+   and they'd drop its data anyway. */
+static void st_cd_end(void)
+{
+    if (st_fifo())
+        cd_cmd(0x0600u, 0, 0, 0);
+    st_known = 0;                                   /* the slots looked at again */
 }
 
 /* The CD audio as the state had it: the saved CR1-CR4 are the drive's

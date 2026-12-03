@@ -1772,7 +1772,7 @@ static void draw(const frame_t *f)
         {
             p = s_cpy(b, r == cur ? "> SLOT " : "  SLOT ");
             *p++ = st_digit(r);
-            s_cpy(p, st_used[r] ? "  SAVED" : "  EMPTY");
+            s_cpy(p, st_busy ? "  ? (CD BUSY)" : st_used[r] ? "  SAVED" : "  EMPTY");
             put(0, VIEW_TOP + r, b, r == cur ? P_YELLOW : P_WHITE);
         }
         put(0, VIEW_TOP + 5, "RAM, VDP1/2, SOUND, CPU: ABOUT 4 MB", P_GREEN);
@@ -2039,7 +2039,7 @@ static int ui(frame_t *f)
             char *p = s_cpy(msg, "CD FIFO: ");
 
             p = s_hex(p, st_fifo(), 3);
-            s_cpy(p, " WORDS. C AGAIN SAVES");
+            s_cpy(p, " WORDS. C AGAIN ENDS, SAVES");
             st_carm = cur + 1;
             down &= ~(u32)K_C;
         }
@@ -2049,6 +2049,7 @@ static int ui(frame_t *f)
 
             st_carm = 0;
             st_fifo_ok = 1;
+            st_cd_end();                            /* the game's CD transfer ended: the file calls refuse it open */
             s_cpy(msg, "SAVING... (ABOUT 5 SECONDS)");
             draw(f);
             e = st_save(f, cur);
@@ -2071,7 +2072,7 @@ static int ui(frame_t *f)
             *p = 0;
             if (st_fifo())                          /* (the game's CD data waiting: dropped) */
             {
-                p = s_cpy(p, ", CD FIFO ");
+                p = s_cpy(p, ", ENDS CD ");
                 p = s_hex(p, st_fifo(), 3);
                 s_cpy(p, " LOST");
             }
@@ -2084,6 +2085,7 @@ static int ui(frame_t *f)
 
             st_arm = 0;
             st_fifo_ok = 1;
+            st_cd_end();
             s_cpy(msg, "LOADING... (ABOUT 2 SECONDS)");
             draw(f);
             e = st_load(f, cur);

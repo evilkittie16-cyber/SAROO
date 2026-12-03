@@ -74,7 +74,8 @@ and the master CPU with its on-chip registers. Not the slave CPU (it keeps
 running), nor the registers that can't be read back. The file layout is
 described at the top of state.c. Refused while the game has CD data waiting
 in the FIFO (a file call would drop it): the word count is shown and
-a second C saves anyway (Virtua Fighter 2 keeps some there in a fight;
+a second C ends that transfer (End Data Transfer, as the game would: the
+SAROO's file calls refuse to run with one open) and saves (Virtua Fighter 2 keeps some there in a fight;
 a game's own End Data Transfer drops what's left too). Loading says so
 on its first Y.
 
