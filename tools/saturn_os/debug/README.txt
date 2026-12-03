@@ -61,6 +61,20 @@ cleared and shown, and swapped back and put back when the game runs on.
 interrupt level 14 (the user break is level 15) so its writes can be
 trapped as they happen. Quitting stops the game's CD audio and sound CPU.
 
+Save states
+-----------
+The STATE view (L/R) has 4 slots: C saves the stopped game to
+/STATE/<game>.S1-S4 on the SD card (make the STATE folder once: the SAROO
+creates files, not folders). About 4.2 MB, 5 seconds: both work RAMs, VDP1
+RAM and its frame buffers, VDP2 RAM, colour RAM and its registers as far as
+they're known, the SCU, SCSP and sound RAM, the sound CPU's registers (it's
+interrupted at level 7 into a small routine at the end of sound RAM while
+the state is written), the SMPC, the CD block's registers, the backup RAM
+and the master CPU with its on-chip registers. Not the slave CPU (it keeps
+running), nor the registers that can't be read back. The file layout is
+described at the top of state.c. Refused while the game has CD data waiting
+in the FIFO (a file call would drop it). Loading: the next stage.
+
 Breakpoints are an invalid instruction written over the game's code while it
 runs. A step puts them on the next instruction(s); code in the BIOS ROM is
 stepped with the CPU's user break controller instead, which waits while the

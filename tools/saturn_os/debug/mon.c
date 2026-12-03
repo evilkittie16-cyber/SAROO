@@ -1301,6 +1301,8 @@ static void screen_off(void)
     forced = 0;
 }
 
+#include "state.c"                                  /* save states (the STATE view) */
+
 static void put(int c, int r, const char *s, int pal)
 {
     volatile u16 *m = (volatile u16 *)(VRAM + MAP_OFF) + r * 64 + c + x0;
@@ -1662,7 +1664,7 @@ static void step_arm(const frame_t *f, int m)
 #define VIEW_TOP    14
 #define VIEW_N      10
 
-static int  view, cur, editing, edig, quit_armed, vtop;   /* view: 0 code, 1 memory, 2 VDP2 registers */
+static int  view, cur, editing, edig, quit_armed, vtop;   /* view: 0 code, 1 memory, 2 VDP2 registers, 3 save states */
 static u32  dtop, mtop, eval;
 static char msg[44];
 static const char *why;
@@ -1735,6 +1737,8 @@ static void draw(const frame_t *f)
         else
             p = s_cpy(b, "VDP2: NO COPY FOUND, 2 REGISTERS ONLY");
     }
+    else if (view == 3)
+        p = s_cpy(b, "SAVE STATES   C: SAVE TO /STATE");
     else
     {
         p = s_cpy(b, view ? "MEMORY" : "CODE");
@@ -1747,7 +1751,24 @@ static void draw(const frame_t *f)
         s_cpy(p, ")");
     }
     put(0, 13, b, P_YELLOW);
-    for (r = 0; r < VIEW_N; r++)
+    r = 0;
+    if (view == 3)                                  /* the slots, then what a state holds */
+    {
+        if (!st_known)
+            st_look();
+        for (r = 0; r < ST_SLOTS; r++)
+        {
+            p = s_cpy(b, r == cur ? "> SLOT " : "  SLOT ");
+            *p++ = st_digit(r);
+            s_cpy(p, st_used[r] ? "  SAVED" : "  EMPTY");
+            put(0, VIEW_TOP + r, b, r == cur ? P_YELLOW : P_WHITE);
+        }
+        put(0, VIEW_TOP + 5, "RAM, VDP1/2, SOUND, CPU: ABOUT 4 MB", P_GREEN);
+        put(0, VIEW_TOP + 6, "NOT THE SLAVE CPU. LOADING: NEXT", P_GREEN);
+        put(0, VIEW_TOP + 7, "NEEDS A STATE FOLDER ON THE CARD", P_GREEN);
+        r = VIEW_N;
+    }
+    for (; r < VIEW_N; r++)
     {
         int pal = r == cur ? P_YELLOW : P_WHITE;
 
@@ -1842,6 +1863,15 @@ static void move(int d)                             /* the cursor d rows down (u
 {
     u32 step = view ? 8 : 2;
 
+    if (view == 3)                                  /* the 4 slots */
+    {
+        cur += d;
+        if (cur < 0)
+            cur = 0;
+        if (cur >= ST_SLOTS)
+            cur = ST_SLOTS - 1;
+        return;
+    }
     if (view == 2)                                  /* the registers: 18 rows */
     {
         cur += d;
@@ -1987,10 +2017,27 @@ static int ui(frame_t *f)
             move(VIEW_N);
         if (down & (K_L | K_R))
         {
-            view = (view + ((down & K_R) ? 1 : 2)) % 3;
+            view = (view + ((down & K_R) ? 1 : 3)) % 4;
             cur = 0;
         }
-        if (view == 2)
+        if (view == 3 && (down & K_C))              /* save the stopped game to the slot */
+        {
+            const char *e;
+
+            s_cpy(msg, "SAVING... (ABOUT 5 SECONDS)");
+            draw(f);
+            e = st_save(f, cur);
+            if (e)
+                s_cpy(msg, e);
+            else
+            {
+                char *p = s_cpy(msg, "SAVED TO SLOT ");
+
+                *p++ = st_digit(cur);
+                *p = 0;
+            }
+        }
+        if (view >= 2)
             down &= ~(u32)(K_X | K_Y | K_C);         /* nothing to go to or mark there */
         if (down & K_X)
         {
