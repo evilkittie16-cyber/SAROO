@@ -52,6 +52,9 @@ ones only there for looks (sprites, colour effects) are changed only if the
 game's value is known. The sprites are hidden through VDP1 instead (its RAM
 reads back): the first command of its table gets the END bit while the
 debugger is up, so a game whose VDP1 draws every frame by itself shows none.
+A game that swaps VDP1's two frame buffers itself (Metal Slug) gets them
+swapped: the one being drawn is saved in cart RAM (0x22370000, 256 KB),
+cleared and shown, and swapped back and put back when the game runs on.
 (0.48 set their priorities, guessed: Metal Slug's never came back.) The VDP2 view and DEBUG.LOG say how many of each. The game's VBLANK-IN handler runs at
 interrupt level 14 (the user break is level 15) so its writes can be
 trapped as they happen. Quitting stops the game's CD audio and sound CPU.

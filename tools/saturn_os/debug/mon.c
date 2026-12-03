@@ -271,9 +271,61 @@ static u32  save_ist, save_sf;                      /* the SCU interrupts waitin
    sets them once by DMA (guessed in 0.48: its sprites never came back). VDP1
    RAM reads back, so its first command (where every drawing starts) gets the
    END bit while the debugger is up: a game whose VDP1 draws each frame by
-   itself shows no sprites then. The word is put back exactly. */
+   itself shows no sprites then. The word is put back exactly.
+   A game that swaps VDP1's frame buffers itself (Metal Slug: its last frame
+   stays up while it's stopped) gets them swapped: the one being drawn (the
+   only one the CPU sees) is saved in cart RAM, cleared and shown; when the
+   game runs on they're swapped back and it's put back, so both are as they
+   were. Found by a mark in that buffer surviving a VBLANK (VDP1 swapping by
+   itself would have shown it). */
 #define VDP1_CMD0   0x25C00000u
+#define VDP1_FB     0x25C80000u
+#define VDP1_FBCR   R16(0x25D00002u)
+#define VDP1_EDSR   R16(0x25D00010u)
+#define FB_LEN      0x40000u
+#define FB_SAVE     0x22370000u                     /* CS0, past the debugger, below its last stop (0x223BF000) */
+#define FB_MARK     (VDP1_FB + FB_LEN - 2u)         /* off screen */
 static u16  save_cmd0;
+static int  fb_swapped;
+static void wait_vblank(void);
+
+static void fb_hide(void)
+{
+    u32 i;
+    u16 m;
+
+    fb_swapped = 0;
+    for (i = 0; i < 400000 && !(VDP1_EDSR & 2); i++)   /* its drawing over */
+        ;
+    m = R16(FB_MARK);
+    R16(FB_MARK) = 0x5A3C;
+    wait_vblank();
+    for (i = 0; i < 400000 && (TVSTAT & 8); i++)    /* (a swap is over once VBLANK is) */
+        ;
+    if (R16(FB_MARK) != 0x5A3C)                     /* VDP1 swaps by itself: left alone */
+        return;
+    R16(FB_MARK) = m;
+    for (i = 0; i < FB_LEN; i += 4)
+    {
+        R32(FB_SAVE + i) = R32(VDP1_FB + i);
+        R32(VDP1_FB + i) = 0;
+    }
+    VDP1_FBCR = 3;                                  /* manual: swapped at the next VBLANK */
+    fb_swapped = 1;
+}
+
+static void fb_back(void)                           /* (after VDP1_FBCR = 3 and a VBLANK) */
+{
+    u32 i;
+
+    if (!fb_swapped)
+        return;
+    for (i = 0; i < 400000 && (TVSTAT & 8); i++)
+        ;
+    for (i = 0; i < FB_LEN; i += 4)
+        R32(VDP1_FB + i) = R32(FB_SAVE + i);
+    fb_swapped = 0;
+}
 static u32  int_pc, int_sr;                         /* reset button: where the VBLANK interrupt came (mon_main) */
 #define SCU_IST     R32(0x25FE00A4u)                /* (written: a 0 bit clears it) */
 #define IST_SMPC    0x0180u                         /* System Manager, PAD: the debugger's pad reads raise them */
@@ -1183,6 +1235,7 @@ static void screen_on(void)
            read changed the sound CPU's memory under its program) */
         save_cmd0 = R16(VDP1_CMD0);                 /* the game's sprites hidden: its command table ends at once */
         R16(VDP1_CMD0) = (u16)(save_cmd0 | 0x8000u);
+        fb_hide();
         save_ist = SCU_IST;
         save_sf = SMPC_SF & 1;
         measure();
@@ -1207,6 +1260,8 @@ static void screen_off(void)
 
     if (!screen_up)
         return;
+    if (fb_swapped)
+        VDP1_FBCR = 3;                              /* the game's frame buffers swapped back at this VBLANK */
     wait_vblank();
     R16(VDP1_CMD0) = save_cmd0;
     for (i = 0; i < SAVE_LEN / 2; i++)
@@ -1223,7 +1278,8 @@ static void screen_off(void)
         VREG(0x0E) = vregs[7];
     if (forced)                                     /* TVMD only if the screen changed it: written back as read, */
         VREG(0x00) = vregs[0];                      /* Metal Slug's levels flickered, stretched (it doesn't read back) */
-    smpc_wait();                                    /* the debugger's last pad read over: its interrupts not passed */
+    fb_back();
+    smpc_wait();                                   /* the debugger's last pad read over: its interrupts not passed */
     SCU_IST = ~(IST_SMPC & ~save_ist);              /* to the game (its handler would read the debugger's data, out of step) */
     screen_up = 0;
     forced = 0;
