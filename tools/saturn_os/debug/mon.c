@@ -2032,13 +2032,27 @@ static int ui(frame_t *f)
             view = (view + ((down & K_R) ? 1 : 3)) % 4;
             cur = 0;
         }
+        if (down & ~(u32)K_C)
+            st_carm = 0;
+        if (view == 3 && (down & K_C) && st_fifo() && st_carm != cur + 1)
+        {                                           /* the game's CD data waiting: the file calls drop it */
+            char *p = s_cpy(msg, "CD FIFO: ");
+
+            p = s_hex(p, st_fifo(), 3);
+            s_cpy(p, " WORDS. C AGAIN SAVES");
+            st_carm = cur + 1;
+            down &= ~(u32)K_C;
+        }
         if (view == 3 && (down & K_C))              /* save the stopped game to the slot */
         {
             const char *e;
 
+            st_carm = 0;
+            st_fifo_ok = 1;
             s_cpy(msg, "SAVING... (ABOUT 5 SECONDS)");
             draw(f);
             e = st_save(f, cur);
+            st_fifo_ok = 0;
             if (e)
                 s_cpy(msg, e);
             else
@@ -2055,6 +2069,12 @@ static int ui(frame_t *f)
 
             *p++ = st_digit(cur);
             *p = 0;
+            if (st_fifo())                          /* (the game's CD data waiting: dropped) */
+            {
+                p = s_cpy(p, ", CD FIFO ");
+                p = s_hex(p, st_fifo(), 3);
+                s_cpy(p, " LOST");
+            }
             st_arm = cur + 1;
             down &= ~(u32)K_Y;
         }
@@ -2063,9 +2083,11 @@ static int ui(frame_t *f)
             const char *e;
 
             st_arm = 0;
+            st_fifo_ok = 1;
             s_cpy(msg, "LOADING... (ABOUT 2 SECONDS)");
             draw(f);
             e = st_load(f, cur);
+            st_fifo_ok = 0;
             if (e)
                 s_cpy(msg, e);
             else

@@ -73,7 +73,10 @@ the state is written), the SMPC, the CD block's registers, the backup RAM
 and the master CPU with its on-chip registers. Not the slave CPU (it keeps
 running), nor the registers that can't be read back. The file layout is
 described at the top of state.c. Refused while the game has CD data waiting
-in the FIFO (a file call would drop it).
+in the FIFO (a file call would drop it): the word count is shown and
+a second C saves anyway (Virtua Fighter 2 keeps some there in a fight;
+a game's own End Data Transfer drops what's left too). Loading says so
+on its first Y.
 
 Y twice loads the slot into the stopped game (same game only, checked by
 name), about 2 seconds; A then runs it. The slave and sound CPUs are

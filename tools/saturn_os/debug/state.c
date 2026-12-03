@@ -80,6 +80,7 @@ static int  st_used[ST_SLOTS], st_known;            /* the slots' files there (s
 static char st_name[128];
 static u32  st_bump;
 static int  st_err;
+static int  st_carm, st_fifo_ok;                    /* save asked for with CD data waiting: slot + 1; go on anyway (once) */
 static int  st_arm;                                 /* load asked for once: slot + 1 (Y again loads) */
 
 /* ---- the sound CPU ---- */
@@ -210,6 +211,13 @@ static void st_make_name(int slot)
     *p = 0;
 }
 
+static u32 st_fifo(void)                            /* the words of the game's CD data waiting in the SAROO's FIFO */
+{
+    u32 s = R16(0x25897008u);
+
+    return (s & 0x0800u) ? 0x800u : (s & 0x07FFu);
+}
+
 static int saroo_ok(void)
 {
     return R16(0x25807000u) == 0x5253u && SAROO_FN(0x40) == 0x53523035u;
@@ -290,8 +298,9 @@ static const char *st_save(const frame_t *f, int n)
 
     if (!saroo_ok())
         return "NO SAROO FILE CALLS";
-    if (R16(0x25897008u) & 0x0FFFu)                 /* the CD data FIFO in use: the game's CD read */
+    if (st_fifo() && !st_fifo_ok)                   /* the CD data FIFO in use: the game's CD read (ui: C twice) */
         return "CD TRANSFER OPEN: RUN ON, TRY AGAIN";
+    st_fifo_ok = 0;
     st_make_name(n);
     st_err = 0;
     st_bump = ST_BUF;
@@ -551,8 +560,9 @@ static const char *st_load(frame_t *f, int n)
 
     if (!saroo_ok())
         return "NO SAROO FILE CALLS";
-    if (R16(0x25897008u) & 0x0FFFu)
+    if (st_fifo() && !st_fifo_ok)
         return "CD TRANSFER OPEN: RUN ON, TRY AGAIN";
+    st_fifo_ok = 0;
     st_make_name(n);
     st_err = 0;
     st_bump = ST_BUF;
