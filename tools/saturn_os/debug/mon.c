@@ -259,7 +259,7 @@ static u32 pad_read(void)
 #define CHR_BASE    (CHR_OFF / 32u)
 #define CRAM_OFF    0xF80u                          /* palettes 12-15 of colour bank 7 (2048-colour mode) */
 #define CRAM_LEN    0x80u
-#define COLS        40
+#define COLS        38                              /* centred: TVs crop the edges (the first column was cut off) */
 #define ROWS        28
 
 enum { P_WHITE = 12, P_YELLOW, P_GREEN, P_RED };
@@ -1179,7 +1179,7 @@ static void screen_on(void)
         SMPC_IREG(0) = 0x40;                        /* the game's own pad read, if one was going on: ended */
         screen_up = 1;
     }
-    x0 = clock ? 2 : 0;                             /* 352 dots: 44 columns, the 40 in the middle */
+    x0 = clock ? 3 : 1;                             /* the 38 columns in the middle of 40 (320 dots) or 44 (352) */
     screen_regs();
     if (vreadable < 0)
     {
@@ -1692,18 +1692,23 @@ static void draw(const frame_t *f)
             else if (a == f->pc && r != cur)
                 pal = P_GREEN;
         }
-        else if (view == 2)                         /* 8 registers a row: offset, then 4 pairs */
+        else if (view == 2)                         /* 8 registers a row: offset (green, no space: 38 columns), then 4 pairs */
         {
             int row = vtop + r;
 
-            p = s_hex(b, (u32)row * 16, 3);
+            s_hex(b, (u32)row * 16, 3);
+            b[3] = 0;
+            put(0, VIEW_TOP + r, b, r == cur ? P_YELLOW : P_GREEN);
+            p = b;
             for (i = 0; i < 8 && row * 8 + i < N_VREGS; i++)
             {
-                if (i % 2 == 0)
+                if (i % 2 == 0 && i)
                     *p++ = ' ';
                 p = s_hex(p, vregs[row * 8 + i], 4);
             }
             *p = 0;
+            put(3, VIEW_TOP + r, b, pal);
+            continue;
         }
         else
         {
