@@ -30,7 +30,9 @@ and putting back what was read changed the sound CPU's memory under its
 program (games lost their sound, then waited for it when loading a level,
 and hung). The sound CPU plays on while the game is stopped. The debugger's screen uses
 12 KB of VDP2 RAM and 128 bytes of colour RAM, saved and put back when the
-game runs on. Most VDP2 registers can't be read (only TVMD and RAMCTL), so
+game runs on. TVMD isn't written back unless Z changed it (written back as
+read, Metal Slug's levels flickered: it may not read back after all). Most
+VDP2 registers can't be read, so
 when the reset button is pressed the game runs on for 4 more frames while
 the debugger records its writes to them, then stops at the start of its
 VBLANK handler. The user break controller's channel B traps each CPU write

@@ -1146,11 +1146,13 @@ static void screen_on(void)
             vregs[i] = VREG(i * 2);
         if (vreadable <= 0)
             find_copy();
-        for (i = 1; i < N_VREGS; i++)               /* what the game wrote beats the copy (not TVMD, RAMCTL, the status: read) */
-            if (i != 7 && (i < 2 || i > 5))
+        for (i = 0; i < N_VREGS; i++)               /* what the game wrote beats the copy and what was read (not the status) */
+            if (i < 2 || i > 5)
             {
                 if (rec_have[i >> 5] & (1u << (i & 31)))
-                    vregs[i] = rec[i];
+                    vregs[i] = rec[i];                  /* (TVMD, RAMCTL too: they may not read back either) */
+                if (i == 0 || i == 7)
+                    continue;
                 if (src_of[i] && !(rec_win[i >> 5] & (1u << (i & 31))))
                     vregs[i] = R16(src_of[i]);      /* not written in the last frames: the game's value now, where it copies it from */
             }
@@ -1200,13 +1202,11 @@ static void screen_off(void)
         for (i = 0; i < (u32)N_SREGS; i++)
             if (sreg_on[i])
                 VREG(sregs[i][0]) = vregs[sregs[i][0] / 2];
-        VREG(0x00) = vregs[0];
     }
     else                                            /* only what reads back */
-    {
         VREG(0x0E) = vregs[7];
-        VREG(0x00) = vregs[0];                      /* (TVMD reads back: also after Z) */
-    }
+    if (forced)                                     /* TVMD only if the screen changed it: written back as read, */
+        VREG(0x00) = vregs[0];                      /* Metal Slug's levels flickered, stretched (it doesn't read back) */
     smpc_wait();                                    /* the debugger's last pad read over: its interrupts not passed */
     SCU_IST = ~(IST_SMPC & ~save_ist);              /* to the game (its handler would read the debugger's data, out of step) */
     screen_up = 0;
