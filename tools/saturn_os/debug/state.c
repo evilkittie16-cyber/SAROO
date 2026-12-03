@@ -607,7 +607,10 @@ static const char *st_load(frame_t *f, int n)
     mon_vbi_old = st_h->spare;                      /* the saving debugger's vbi_entry (0: before 0.53) */
 
     /* nothing else running on what's replaced */
-    smpc_cmd(0x03);                                 /* SSHOFF: the slave CPU */
+    /* (the slave CPU is left running: while the master is stopped a game's
+       slave waits idle for work, and then finds the loaded state's requests;
+       0.53-0.58 switched it off and restarted it from the game's slave entry,
+       and Virtua Fighter 2's master froze waiting for it) */
     smpc_cmd(0x07);                                 /* SNDOFF: the sound CPU */
 
     st_read("HWRM", 0, 0x100000, 0x26000000u);      /* (cache-through: purged below) */
@@ -729,7 +732,6 @@ static const char *st_load(frame_t *f, int n)
         mon_game_vbi = gvbi;                        /* the game's VBLANK handler, through this debugger's hook */
         R32(f->vbr + 0x100) = (u32)vbi_entry;
     }
-    smpc_cmd(0x02);                                 /* SSHON: the slave CPU starts again (the game's slave entry) */
     if (st_err)
         return "LOADED, BUT A SECTION FAILED TO READ";
     if (sound && !m68k_ok)

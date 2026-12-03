@@ -96,8 +96,9 @@ that track, repeating (the game's own end and repeat count aren't known);
 if not, audio playing now is paused. With SEGA's sound driver (found by
 its code) its CD audio level is put in the SCSP too: it writes it only
 when it changes, so loaded over Metal Slug's menu (level 0) the music
-was silent. The slave CPU is restarted from its boot (the game's own
-slave entry in the loaded RAM).
+was silent. The slave CPU is left running: while the master is
+stopped a game's slave waits idle, and then finds the loaded state's
+requests (restarted from the game's slave entry, Virtua Fighter 2 froze).
 
 Breakpoints are an invalid instruction written over the game's code while it
 runs. A step puts them on the next instruction(s); code in the BIOS ROM is
