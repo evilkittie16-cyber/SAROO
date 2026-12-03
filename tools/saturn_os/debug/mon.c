@@ -1776,7 +1776,7 @@ static void draw(const frame_t *f)
             put(0, VIEW_TOP + r, b, r == cur ? P_YELLOW : P_WHITE);
         }
         put(0, VIEW_TOP + 5, "RAM, VDP1/2, SOUND, CPU: ABOUT 4 MB", P_GREEN);
-        put(0, VIEW_TOP + 6, "NOT THE SLAVE CPU (LEFT RUNNING)", P_GREEN);
+        put(0, VIEW_TOP + 6, "NOT THE SLAVE CPU (RESTARTED ON LOAD)", P_GREEN);
         put(0, VIEW_TOP + 7, "IN /STATE ON THE CARD (MAKE IT ONCE)", P_GREEN);
         r = VIEW_N;
     }

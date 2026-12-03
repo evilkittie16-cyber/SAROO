@@ -642,10 +642,12 @@ static const char *st_load(frame_t *f, int n)
     mon_vbi_old = st_h->spare;                      /* the saving debugger's vbi_entry (0: before 0.53) */
 
     /* nothing else running on what's replaced */
-    /* (the slave CPU is left running: while the master is stopped a game's
-       slave waits idle for work, and then finds the loaded state's requests;
-       0.53-0.58 switched it off and restarted it from the game's slave entry,
-       and Virtua Fighter 2's master froze waiting for it) */
+    /* The slave CPU off, then restarted from the game's slave entry in the
+       loaded RAM (SSHON at the end). Left running (0.59-0.61), Virtua Fighter
+       2's slave went on with its cache full of the code it had: loading its
+       menu over a fight blacked the screen and even the reset button died.
+       (0.58's freeze was the DMA controller, not this.) */
+    smpc_cmd(0x03);                                 /* SSHOFF: the slave CPU */
     smpc_cmd(0x07);                                 /* SNDOFF: the sound CPU */
 
     st_read("HWRM", 0, 0x100000, 0x26000000u);      /* (cache-through: purged below) */
@@ -695,15 +697,23 @@ static const char *st_load(frame_t *f, int n)
         st_vload = 1;
     }
 
-    /* the sound: RAM, then the sound CPU started where it was. The SCSP's
-       registers stay as they are (the same game's driver set them up): they
-       don't read back (all 32 slots read the same words, the DSP and the
-       write-only common registers 0), and 0.53-0.54 writing back what was
-       read silenced Metal Slug's sound effects (no slot output level, the
-       DSP's ring buffer at 0). Only SCIEB, which reads back. */
+    /* the sound: the SCSP registers that read back, RAM, then the sound CPU
+       started where it was. Read back: the 32 slots (Virtua Fighter 2's differ
+       slot by slot; its driver sets some once per scene, and its fight loaded
+       over its menu sounded wrong with the menu's), the DSP's COEF, MADRS and
+       MPRO (Metal Slug doesn't use it: 0), SCIEB. The slots without KYONEX
+       (no key-on: the driver keys its notes). Not the write-only common
+       registers (RBP/RBL, timers, SCILV, MCIEB read 0): writing those back
+       (0.53-0.54) silenced Metal Slug's sound effects. */
     scsp = st_alloc(0x1000);
-    if (st_read("SCSP", 0x41E, 2, scsp))
-        R16(SCSP + 0x41E) = R16(scsp);
+    if (st_read("SCSP", 0, 0xC00, scsp))
+    {
+        for (i = 0; i < 0x400; i += 2)
+            R16(SCSP + i) = (u16)(R16(scsp + i) & ((i & 0x1F) ? 0xFFFFu : 0xEFFFu));
+        for (i = 0x700; i < 0xC00; i += 2)
+            R16(SCSP + i) = R16(scsp + i);
+        R16(SCSP + 0x41E) = R16(scsp + 0x41E);
+    }
     st_read("SNDR", 0, 0x80000, SND_RAM);
     m68k_ok = 0;
     sound = st_read("M68K", 0, 80, buf) && R32(buf + 76) == 1;
@@ -767,6 +777,7 @@ static const char *st_load(frame_t *f, int n)
         mon_game_vbi = gvbi;                        /* the game's VBLANK handler, through this debugger's hook */
         R32(f->vbr + 0x100) = (u32)vbi_entry;
     }
+    smpc_cmd(0x02);                                 /* SSHON: the slave starts at the game's slave entry, cache clear */
     if (st_err)
         return "LOADED, BUT A SECTION FAILED TO READ";
     if (sound && !m68k_ok)

@@ -81,9 +81,9 @@ on its first Y.
 
 Y twice loads the slot into the stopped game (same game only, checked by
 name), about 2 seconds; A then runs it. The slave and sound CPUs are
-switched off, the RAMs, VDP1/VDP2 RAM, colour RAM and sound RAM written (not the SCSP's registers: most don't read
-back, and writing back what was read silenced Metal Slug's sound effects;
-the game's driver set them up already), the sound CPU started at a small routine at the end of
+switched off, the RAMs, VDP1/VDP2 RAM, colour RAM, sound RAM and the SCSP registers that read back written (the
+32 slots without key-on, the DSP program; not the write-only common ones,
+which read 0: writing those back silenced Metal Slug's sound effects), the sound CPU started at a small routine at the end of
 sound RAM that loads its registers and returns where it was caught, the
 master's interrupt set-up, FRT and DMA controller (channels not
 started, DMAOR's NMI flag cleared: Virtua Fighter 2 froze waiting for a
@@ -99,9 +99,9 @@ that track, repeating (the game's own end and repeat count aren't known);
 if not, audio playing now is paused. With SEGA's sound driver (found by
 its code) its CD audio level is put in the SCSP too: it writes it only
 when it changes, so loaded over Metal Slug's menu (level 0) the music
-was silent. The slave CPU is left running: while the master is
-stopped a game's slave waits idle, and then finds the loaded state's
-requests (restarted from the game's slave entry, Virtua Fighter 2 froze).
+was silent. The slave CPU is switched off and restarted from the
+game's slave entry in the loaded RAM (left running, Virtua Fighter 2's
+slave went on with the old code in its cache and wrecked memory).
 
 Breakpoints are an invalid instruction written over the game's code while it
 runs. A step puts them on the next instruction(s); code in the BIOS ROM is
