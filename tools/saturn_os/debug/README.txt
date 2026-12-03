@@ -24,7 +24,11 @@ game's start" on, it also stops at the game's first instruction. A crash
   Z       force the picture on (320 or 352 x 224) if the screen stays black
   START   twice: quit to the desktop (a reset; the game's sound is stopped)
 
-The game's sound is muted while it is stopped. The debugger's screen uses
+The game's sound isn't muted while it is stopped: the master volume shares
+its SCSP register with the sound RAM's size (MEM4MB) and doesn't read back,
+and putting back what was read changed the sound CPU's memory under its
+program (games lost their sound, then waited for it when loading a level,
+and hung). The sound CPU plays on while the game is stopped. The debugger's screen uses
 12 KB of VDP2 RAM and 128 bytes of colour RAM, saved and put back when the
 game runs on. Most VDP2 registers can't be read (only TVMD and RAMCTL), so
 when the reset button is pressed the game runs on for 4 more frames while

@@ -264,7 +264,7 @@ static u32 pad_read(void)
 
 enum { P_WHITE = 12, P_YELLOW, P_GREEN, P_RED };
 
-static u16  save_vram[SAVE_LEN / 2], save_cram[CRAM_LEN / 2], save_mvol;
+static u16  save_vram[SAVE_LEN / 2], save_cram[CRAM_LEN / 2];
 static u32  save_ist, save_sf;                      /* the SCU interrupts waiting at the stop, SMPC busy then */
 static u32  int_pc, int_sr;                         /* reset button: where the VBLANK interrupt came (mon_main) */
 #define SCU_IST     R32(0x25FE00A4u)                /* (written: a 0 bit clears it) */
@@ -1158,8 +1158,9 @@ static void screen_on(void)
             save_vram[i] = R16(VRAM + SAVE_OFF + i * 2);
         for (i = 0; i < CRAM_LEN / 2; i++)
             save_cram[i] = R16(0x25F00000u + CRAM_OFF + i * 2);
-        save_mvol = R16(0x25B00400u);
-        R16(0x25B00400u) = (u16)(save_mvol & ~0x000Fu);    /* the sound muted */
+        /* (the sound isn't muted: MVOL shares its register with MEM4MB, the
+           sound RAM's size, and it doesn't read back; writing it back as
+           read changed the sound CPU's memory under its program) */
         save_ist = SCU_IST;
         save_sf = SMPC_SF & 1;
         measure();
@@ -1201,9 +1202,6 @@ static void screen_off(void)
         VREG(0x0E) = vregs[7];
         VREG(0x00) = vregs[0];                      /* (TVMD reads back: also after Z) */
     }
-    if (!(save_mvol & 0x000Fu))                     /* (read back as 0: games run at full volume) */
-        save_mvol |= 0x000Fu;
-    R16(0x25B00400u) = save_mvol;
     smpc_wait();                                    /* the debugger's last pad read over: its interrupts not passed */
     SCU_IST = ~(IST_SMPC & ~save_ist);              /* to the game (its handler would read the debugger's data, out of step) */
     screen_up = 0;
@@ -1804,7 +1802,7 @@ static void quit_to_desktop(void)
     for (s = 0; s < 32; s++)                        /* every SCSP slot keyed off */
         R16(0x25B00000u + (u32)s * 0x20) = (u16)(R16(0x25B00000u + (u32)s * 0x20) & ~0x1800u);
     R16(0x25B00000u) = (u16)(R16(0x25B00000u) | 0x1000u);   /* KYONEX: applied */
-    R16(0x25B00400u) = (u16)(R16(0x25B00400u) & ~0x000Fu);  /* and the volume off, as when stopped */
+    R16(0x25B00400u) = (u16)(R16(0x25B00400u) & ~0x000Fu);  /* and the volume off (the reset follows) */
     smpc_cmd(0x0D);                                 /* SYSRES: the SAROO starts the OS again */
     for (;;)
         ;
