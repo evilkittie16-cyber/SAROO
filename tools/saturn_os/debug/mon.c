@@ -64,6 +64,7 @@ typedef struct
     u32  sreg_rec, sreg_ram, sreg_guess;            /* the screen's registers: recorded, from the game's RAM, guessed */
     u16  guessed[16];                               /* the guessed ones' offsets */
     u16  left[16];                                  /* the ones the screen left alone (only for looks, not known) */
+    u32  vbi_traps, vbi_fulls, vbi_cut, vbi_offs, vbi_waited;  /* VBLANK handler: traps, full entries, handlers cut short, off spells, VBLANKs that waited */
 } snap_t;
 
 #define SNAP        ((volatile snap_t *)0x223BF000u)
@@ -431,7 +432,8 @@ static int  rec_bg = 1;                             /* and in the background the
 static int  rec_record;                             /* a replayed store may be recorded (background, not a late trap) */
 u32         mon_bg_on;                              /* vbi_entry (crt.S): channel B off while the VBLANK handler runs */
 u32         mon_vbi_save[2];                        /* the interrupted PC, SR, for vbi_exit */
-u32         mon_vbi[3];                             /* vbi_entry: in the VBLANK handler, frames, frames left with channel B off in it */
+u32         mon_vbi[5];                             /* vbi_entry: in the VBLANK handler, frames, frames left with channel B off in it,
+                                                       a VBLANK waiting for the handler to end, how many waited */
 int mon_rec_fast(const u32 *r, u32 pc);
 
 /* The background also traps the writes made in the game's VBLANK handler,
@@ -444,10 +446,12 @@ int mon_rec_fast(const u32 *r, u32 pc);
 #define VBI_CAP     24
 #define VBI_HEAVY   3
 #define VBI_OFF     64
-#define VBI_MAX     64                              /* (a handler slowed past a frame: the next VBLANK comes in it) */
-static u32  vbi_cur, vbi_n, vbi_last_heavy, vbi_nheavy, vbi_offs;
+#define VBI_MAX     48                              /* never more in one handler (slowed past a frame, the game's timing goes) */
+#define VBI_FULL    4                               /* nor more full entries (a new PC: searched, much slower) */
+static u32  vbi_cur, vbi_n, vbi_nfull, vbi_last_heavy, vbi_nheavy, vbi_offs;
+static u32  vbi_traps, vbi_fulls, vbi_cut;          /* (for DEBUG.LOG) */
 
-static int vbi_count(void)
+static int vbi_count(int full)
 {
     u32 fr = mon_vbi[1];
 
@@ -457,9 +461,23 @@ static int vbi_count(void)
     {
         vbi_cur = fr;
         vbi_n = 0;
+        vbi_nfull = 0;
+    }
+    vbi_traps++;
+    if (full)
+    {
+        vbi_fulls++;
+        if (++vbi_nfull == VBI_FULL)
+        {
+            vbi_cut++;
+            return 1;
+        }
     }
     if (++vbi_n == VBI_MAX)
-        return 1;                                   /* never more than this in one handler */
+    {
+        vbi_cut++;
+        return 1;
+    }
     if (vbi_n != VBI_CAP)
         return 0;
     if (fr - vbi_last_heavy > VBI_OFF + 8)          /* quiet a while: start counting again */
@@ -1063,7 +1081,7 @@ int mon_rec_fast(const u32 *r, u32 pc)
     rec_record = 0;
     nrec_writes++;
     R16(0xFFFFFF78u) = (u16)(brcr & ~0x00C0u);                  /* channel B's match flags cleared: armed again */
-    if (!rec_on && vbi_count())
+    if (!rec_on && vbi_count(0))
         R16(0xFFFFFF68u) = 0;                       /* BBRB: off for the rest of this VBLANK handler */
     return 1;
 }
@@ -1978,6 +1996,11 @@ static void snapshot(const frame_t *f)
             if (!sreg_on[i] && nl < 16)
                 s->left[nl++] = sregs[i][0];
     }
+    s->vbi_traps = vbi_traps;
+    s->vbi_fulls = vbi_fulls;
+    s->vbi_cut = vbi_cut;
+    s->vbi_offs = vbi_offs;
+    s->vbi_waited = mon_vbi[4];
     for (i = 0; i < 512; i++)                       /* 2 KB from 0x06000800 (the BIOS's interrupt code in RAM): BIOSINT.BIN */
         R32(0x223BF600u + (u32)i * 4) = R32(0x06000800u + (u32)i * 4);
     s->magic = SNAP_MAGIC;
@@ -2100,7 +2123,7 @@ void mon_main(frame_t *f)
         nrec_writes++;
         if (!(ubc_step && (brcr & 0x8000)))
         {
-            int off = !rec_on && vbi_count();
+            int off = !rec_on && vbi_count(1);
 
             ubc_apply();
             if (off && mon_bg_on)

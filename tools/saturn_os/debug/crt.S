@@ -224,9 +224,29 @@ _vbi_entry:
 	tst	r0, r0			! it unless mon.c turned it off for a while
 	bt	2f
 	mov.l	vbi_p, r1		! mon_vbi: [0] in the handler, [1] frames,
-	mov.l	@r1, r0			! [2] frames left with channel B off in it
-	tst	r0, r0			! (a VBLANK in the handler, slowed by the
-	bf	2f			! traps: run as it is, back into the first)
+	mov.l	@r1, r0			! [2] frames left with channel B off in it,
+	tst	r0, r0			! [3] one waiting, [4] how many waited
+	bt	6f
+	mov.l	@(12, r1), r0		! a VBLANK in the handler (slowed by the
+	tst	r0, r0			! traps): it waits, as it would at level 15,
+	bf	7f			! and vbi_exit runs it (a second: run, its
+	mov	#1, r0			! return left alone; the first may never end)
+	mov.l	r0, @(12, r1)
+	mov.l	@(16, r1), r0
+	add	#1, r0
+	mov.l	r0, @(16, r1)
+	mov.l	@r15+, r1
+	mov.l	@r15+, r0
+	rte
+	nop
+7:
+	mov	#0, r0
+	mov.l	r0, @(12, r1)
+	bra	2f
+	mov.l	r0, @r1
+6:
+	mov	#0, r0
+	mov.l	r0, @(12, r1)
 	mov	#1, r0
 	mov.l	r0, @r1			! (mon.c: a game that writes its registers
 	mov.l	@(4, r1), r0		! every frame); else its writes are trapped
@@ -288,6 +308,19 @@ _vbi_exit:
 	mov	#0x68, r0		! CPU, data, write
 	mov.w	r0, @r1
 3:
+	mov.l	vbi_p, r1		! a VBLANK came while it ran: now its turn,
+	mov.l	@(12, r1), r0		! as if it came now (at level 15, as an
+	tst	r0, r0			! interrupt would)
+	bt	5f
+	mov	#0, r0
+	mov.l	r0, @(12, r1)
+	stc	sr, r0
+	or	#0xF0, r0
+	ldc	r0, sr
+	mov.l	@r15+, r1
+	bra	_vbi_entry
+	mov.l	@r15+, r0
+5:
 	mov.l	@r15+, r1
 	mov.l	@r15+, r0
 	rte

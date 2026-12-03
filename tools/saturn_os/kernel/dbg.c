@@ -133,6 +133,9 @@ int dbg_last_stop(char *buf, int size)
                 p += jo_sprintf(p, " %03X", l[i]);
             p += jo_sprintf(p, "\r\n");
         }
+        /* after them: the traps in the game's VBLANK handler */
+        p += jo_sprintf(p, "VBLANK HANDLER: %u TRAPS (%u NEW PLACES), %u CUT SHORT, %u TIMES LEFT ALONE 64 FRAMES, %u VBLANKS WAITED\r\n",
+                        q[19], q[20], q[21], q[22], q[23]);
     }
     p += jo_sprintf(p, "VDP2 REGISTERS AS PUT BACK (READ, RECORDED, FROM RAM OR THE COPY)\r\n");
     {
