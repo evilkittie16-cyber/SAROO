@@ -266,6 +266,14 @@ enum { P_WHITE = 12, P_YELLOW, P_GREEN, P_RED };
 
 static u16  save_vram[SAVE_LEN / 2], save_cram[CRAM_LEN / 2];
 static u32  save_ist, save_sf;                      /* the SCU interrupts waiting at the stop, SMPC busy then */
+/* The game's sprites: their priorities (0F0-0F6) are written only if known,
+   and Metal Slug, which draws nearly everything with sprites over the text,
+   sets them once by DMA (guessed in 0.48: its sprites never came back). VDP1
+   RAM reads back, so its first command (where every drawing starts) gets the
+   END bit while the debugger is up: a game whose VDP1 draws each frame by
+   itself shows no sprites then. The word is put back exactly. */
+#define VDP1_CMD0   0x25C00000u
+static u16  save_cmd0;
 static u32  int_pc, int_sr;                         /* reset button: where the VBLANK interrupt came (mon_main) */
 #define SCU_IST     R32(0x25FE00A4u)                /* (written: a 0 bit clears it) */
 #define IST_SMPC    0x0180u                         /* System Manager, PAD: the debugger's pad reads raise them */
@@ -302,7 +310,7 @@ static void measure(void)                           /* the game's clock (BIOS) a
    else keeps the game's value, and only these are put back when it runs on.
    The third column: 1 = needed for the screen to show at all, written even
    if the game's value isn't known (then guessed from its copy in RAM);
-   (the sprites too: they can cover the text); 0 = only for looks (colour effects),
+   0 = only for looks (other layers, sprites, colour effects hidden),
    written only if the game's value is known, so it can be put back. BGON
    is last. */
 static const u16 sregs[][3] =
@@ -329,9 +337,8 @@ static const u16 sregs[][3] =
     { 0xE8, 0, 0 },                                 /* LNCLEN: no line colour */
     { 0xEA, 0, 0 },                                 /* SFPRMD */
     { 0xEC, 0, 0 },                                 /* CCCTL: no colour calculation */
-    { 0xF0, 0, 1 }, { 0xF2, 0, 1 }, { 0xF4, 0, 1 }, { 0xF6, 0, 1 },    /* sprite priorities 0: hidden. Needed: Metal Slug draws */
-                                                    /* nearly everything with sprites, over the text. It sets these (and 0E4, 0F8) */
-                                                    /* by DMA, so they're guessed, and it writes them again itself (0.46: fine) */
+    { 0xF0, 0, 0 }, { 0xF2, 0, 0 }, { 0xF4, 0, 0 }, { 0xF6, 0, 0 },    /* sprite priorities 0: hidden (only if known: guessed, */
+                                                    /* 0.48, Metal Slug's sprites never came back; see vdp1_off) */
     { 0xF8, 7, 1 },                                 /* PRINA: NBG0 at the top */
     { 0x110, 0, 0 },                                /* CLOFEN: no colour offset */
     { 0x20, 1, 1 },                                 /* BGON: NBG0 only */
@@ -1174,6 +1181,8 @@ static void screen_on(void)
         /* (the sound isn't muted: MVOL shares its register with MEM4MB, the
            sound RAM's size, and it doesn't read back; writing it back as
            read changed the sound CPU's memory under its program) */
+        save_cmd0 = R16(VDP1_CMD0);                 /* the game's sprites hidden: its command table ends at once */
+        R16(VDP1_CMD0) = (u16)(save_cmd0 | 0x8000u);
         save_ist = SCU_IST;
         save_sf = SMPC_SF & 1;
         measure();
@@ -1199,6 +1208,7 @@ static void screen_off(void)
     if (!screen_up)
         return;
     wait_vblank();
+    R16(VDP1_CMD0) = save_cmd0;
     for (i = 0; i < SAVE_LEN / 2; i++)
         R16(VRAM + SAVE_OFF + i * 2) = save_vram[i];
     for (i = 0; i < CRAM_LEN / 2; i++)

@@ -48,9 +48,11 @@ A store that copies a value from work RAM also tells where the game keeps it,
 so registers not written in those frames are read there at the stop. Its own
 screen changes up to 34 registers, and only those are put back when the game
 runs on: recorded, else from the game's RAM, else guessed from the copy. The
-ones only there for looks (colour effects) are changed only if the game's
-value is known. The sprites are always hidden (Metal Slug's covered the text;
-it sets their priorities by DMA and writes them again itself). The VDP2 view and DEBUG.LOG say how many of each. The game's VBLANK-IN handler runs at
+ones only there for looks (sprites, colour effects) are changed only if the
+game's value is known. The sprites are hidden through VDP1 instead (its RAM
+reads back): the first command of its table gets the END bit while the
+debugger is up, so a game whose VDP1 draws every frame by itself shows none.
+(0.48 set their priorities, guessed: Metal Slug's never came back.) The VDP2 view and DEBUG.LOG say how many of each. The game's VBLANK-IN handler runs at
 interrupt level 14 (the user break is level 15) so its writes can be
 trapped as they happen. Quitting stops the game's CD audio and sound CPU.
 
