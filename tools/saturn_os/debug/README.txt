@@ -38,12 +38,10 @@ the debugger records its writes to them, then stops at the start of its
 VBLANK handler. The user break controller's channel B traps each CPU write
 (not SCU DMA); the stores just before the trap get a breakpoint, and when
 one is reached the debugger takes the exact address and value and does the
-store itself. Only those are recorded then. The rest of the time it records in the
-background, so a scene's setup, written once, is known too (Metal Slug sets
-its screen up only in its VBLANK handler). A game whose VBLANK handler writes
-many registers every frame would be slowed enough to spoil its picture: after
-3 heavy handlers close together the handler isn't trapped for 64 frames
-(those writes come again after the reset button anyway). A trap that came as
+store itself. Only those are recorded. (It used to record in the background
+too, the whole time the game ran, but each trap costs time and Metal Slug's
+main loop missed frames: every other frame came out stretched, flickering,
+before any stop. It's off; rec_bg in mon.c turns it on.) A trap that came as
 the game unmasked interrupts isn't trusted. At a
 stop it also looks in work RAM for a copy of them (SGL games keep one).
 A store that copies a value from work RAM also tells where the game keeps it,

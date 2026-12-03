@@ -435,7 +435,11 @@ static u32  rec_win[(N_VREGS + 31) / 32];           /* recorded since the reset 
 static u32  src_of[N_VREGS];                        /* where in work RAM the game copies each one from (0: not seen) */
 static int  watch_on, ubc_step;                     /* (the user break controller's other uses) */
 static int  rec_on;                                 /* recording (a few frames after the reset button) */
-static int  rec_bg = 1;                             /* and in the background the rest of the time, outside VBLANK */
+static int  rec_bg = 0;                             /* and in the background the rest of the time: off. Its traps slowed
+                                                       Metal Slug's main loop enough that it missed frames (every other
+                                                       one stretched, flickering) before any stop; without it a stop
+                                                       still resumes cleanly (the frames after the reset button, the
+                                                       game's RAM, the zoom guess). 1: on again, with the VBLANK rules below */
 static int  rec_record;                             /* a replayed store may be recorded (background, not a late trap) */
 u32         mon_bg_on;                              /* vbi_entry (crt.S): channel B off while the VBLANK handler runs */
 u32         mon_vbi_save[2];                        /* the interrupted PC, SR, for vbi_exit */
