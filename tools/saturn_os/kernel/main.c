@@ -57,7 +57,7 @@
 #include "snd.h"
 #include "dbg.h"
 
-#define VERSION     "0.63"
+#define VERSION     "0.64"
 
 /* screen: 320 or 352 x 224 or 240 (Settings), text cells of 8 x 8: up to 44 x 30 */
 #define COLS_MAX    44
@@ -2550,6 +2550,60 @@ static int restore_desktop(void)
     return 1;
 }
 
+/* the way back from a game without a reset (the debugger's RETURN TO DESKTOP):
+   the kernel as it was loaded (its code, the initial data from PRISTINE), the
+   BIOS's RAM, the CPU's interrupt set-up and the SAROO's CS0 mode, as the OS
+   has them, kept in cart RAM (CS0, below the icon cache). The debugger puts
+   them back and jumps to the kernel's start; its clock change then resets the
+   VDPs, the SCU and the slave CPU, as after a reset. Layout of OSRET (words):
+   0 'OSRT', 1 image, 2 its address (0x06004000), 3 its bytes, 4 the BIOS RAM
+   copy (0x06000000, 16 KB), 5 SS_CTRL, 6 IPRA, 7 IPRB, 8-11 VCRA-VCRD,
+   12 VCRWDT, 13 VCRDIV, 14 VCRDMA0, 15 VCRDMA1, 16 TIER, 17 TCR, 18 TOCR,
+   19 CCR. Keep in step with os_return() in debug/mon.c. */
+#define OSRET_IMAGE 0x22010000u
+#define OSRET_BIOS  0x22080000u
+#define OSRET       ((volatile unsigned int *)0x22084000u)
+#define OSRET_MAGIC 0x4F535254u                     /* 'OSRT' */
+#define REG8(a)     (*(volatile unsigned char *)(a))
+#define REG16(a)    (*(volatile unsigned short *)(a))
+#define REG32(a)    (*(volatile unsigned int *)(a))
+
+static void save_os_return(void)
+{
+    unsigned int code = (unsigned int)_etext - 0x06004000u, data = (unsigned int)(_edata - _etext), i;
+    volatile unsigned char *img = (volatile unsigned char *)OSRET_IMAGE;
+
+    OSRET[0] = 0;
+    if (data > PRISTINE_MAX || code + data > OSRET_BIOS - OSRET_IMAGE)
+        return;
+    for (i = 0; i < code; i++)
+        img[i] = ((const unsigned char *)0x06004000u)[i];
+    for (i = 0; i < data; i++)
+        img[code + i] = PRISTINE[i];
+    for (i = 0; i < 0x4000u / 4; i++)
+        ((volatile unsigned int *)OSRET_BIOS)[i] = ((const volatile unsigned int *)0x06000000u)[i];
+    OSRET[1] = OSRET_IMAGE;
+    OSRET[2] = 0x06004000u;
+    OSRET[3] = code + data;
+    OSRET[4] = OSRET_BIOS;
+    OSRET[5] = REG16(0x25897004u);
+    OSRET[6] = REG16(0xFFFFFEE2u);
+    OSRET[7] = REG16(0xFFFFFE60u);
+    OSRET[8] = REG16(0xFFFFFE62u);
+    OSRET[9] = REG16(0xFFFFFE64u);
+    OSRET[10] = REG16(0xFFFFFE66u);
+    OSRET[11] = REG16(0xFFFFFE68u);
+    OSRET[12] = REG16(0xFFFFFEE4u);
+    OSRET[13] = REG32(0xFFFFFF0Cu);
+    OSRET[14] = REG32(0xFFFFFFA0u);
+    OSRET[15] = REG32(0xFFFFFFA8u);
+    OSRET[16] = REG8(0xFFFFFE10u);
+    OSRET[17] = REG8(0xFFFFFE16u);
+    OSRET[18] = REG8(0xFFFFFE17u);
+    OSRET[19] = REG8(0xFFFFFE92u);
+    OSRET[0] = OSRET_MAGIC;
+}
+
 static void boot_game(void)
 {
     wav_close();
@@ -2560,9 +2614,15 @@ static void boot_game(void)
     saroo_logf("Saturn OS %s: booting %s%s\n", VERSION, gname[gcur], set_debug && level >= 5 ? " with the debugger" : "");
     set_status("BOOTING...");
     if (set_debug && level >= 5)
+    {
+        save_os_return();                           /* RETURN TO DESKTOP comes straight back */
         dbg_install(gname[gcur], set_dbgstart);     /* the firmware calls it as the game starts */
+    }
     else
+    {
+        OSRET[0] = 0;
         dbg_clear();
+    }
     snd_off();                                      /* the 68000 off, as at power-on */
     if (cart_mb > 16)
         saroo_romctl(0);                            /* games see the cart as at power-on (AA24 off) */

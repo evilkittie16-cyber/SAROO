@@ -1922,6 +1922,70 @@ static void move(int d)                             /* the cursor d rows down (u
     }
 }
 
+/* RETURN TO DESKTOP without a reset: as it booted the game the OS left its
+   kernel (code and initial data), the BIOS's RAM, its interrupt set-up and the
+   SAROO's CS0 mode in cart RAM (OSRET, layout in kernel/main.c
+   save_os_return()). The game is stopped (slave CPU off, SCU and CPU DMA,
+   SCU DSP, watchdog), all that is put back and the kernel started at its
+   entry: its clock change resets the VDPs, the SCU and the slave CPU. Returns
+   only if there's no OSRET (an OS without it): then the reset as before. */
+#define OSRET ((volatile u32 *)0x22084000u)
+
+static void os_return(void)
+{
+    volatile u32 *b = OSRET;
+    u32 i, n;
+
+    if (b[0] != 0x4F535254u || b[2] != 0x06004000u || b[3] == 0 || b[3] > 0x70000u ||
+        b[1] < 0x22001000u || b[1] + b[3] > b[4] || b[4] + 0x4000u > 0x22084000u)
+        return;
+#ifdef __sh__                                       /* (not in the PC test) */
+    __asm__ volatile ("ldc %0, sr" : : "r" (0xF0) : "memory");
+#endif
+    smpc_cmd(0x03);                                /* SSHOFF: the game's slave CPU stopped */
+    R32(0x25FE00A0u) = 0x0000BFFFu;                 /* SCU: interrupts masked */
+    R32(0x25FE0010u) = 0;                           /* its DMA channels off */
+    R32(0x25FE0030u) = 0;
+    R32(0x25FE0050u) = 0;
+    R32(0x25FE0080u) = 0;                           /* its DSP stopped */
+    R32(0x25FE0098u) = 0;                           /* timer 1 off */
+    R32(0xFFFFFFB0u) = 0;                           /* CPU DMA: DMAOR, CHCR0/1 off */
+    R32(0xFFFFFF8Cu) = 0;
+    R32(0xFFFFFF9Cu) = 0;
+    R16(0xFFFFFE80u) = 0xA518u;                     /* watchdog stopped */
+    for (i = 0; i < 20000u; i++)                    /* an SCU DMA under way ends */
+        (void)R32(0x25FE007Cu);
+    R32(0x25FE00A4u) = 0;                           /* SCU: what was waiting cleared */
+    R16(0x25897004u) = (u16)((R16(0x25897004u) & ~0x3000u) | (b[5] & 0x3000u));   /* CS0 as the OS had it */
+    n = 0x4000u / 4;
+    for (i = 0; i < n; i++)
+        R32(0x06000000u + i * 4) = R32(b[4] + i * 4);
+    n = (b[3] + 3) / 4;
+    for (i = 0; i < n; i++)
+        R32(0x06004000u + i * 4) = R32(b[1] + i * 4);
+    R16(0xFFFFFEE2u) = (u16)b[6];                   /* the OS's interrupt priorities and vectors */
+    R16(0xFFFFFE60u) = (u16)b[7];
+    R16(0xFFFFFE62u) = (u16)b[8];
+    R16(0xFFFFFE64u) = (u16)b[9];
+    R16(0xFFFFFE66u) = (u16)b[10];
+    R16(0xFFFFFE68u) = (u16)b[11];
+    R16(0xFFFFFEE4u) = (u16)b[12];
+    R32(0xFFFFFF0Cu) = b[13];
+    R32(0xFFFFFFA0u) = b[14];
+    R32(0xFFFFFFA8u) = b[15];
+    R8(0xFFFFFE10u) = (u8)b[16];
+    R8(0xFFFFFE16u) = (u8)b[17];
+    R8(0xFFFFFE17u) = (u8)b[18];
+    R32(0x06000348u) = 0xFFFFFFFFu;                 /* the BIOS's SCU mask copy: all masked, as after a reset */
+    R32(0x223BFFF0u) = 0;                           /* not the OS's screen-switch restart */
+#ifdef __sh__
+    __asm__ volatile ("ldc %0, vbr" : : "r" (0x06000000u));
+#endif
+    R8(0xFFFFFE92u) = 0x10;                         /* cache purged (the kernel's code is new) */
+    R8(0xFFFFFE92u) = (u8)(b[19] & 0x0F) | 0x01;
+    ((void (*)(void))0x06004000u)();                /* the kernel's start: stack, .bss, main */
+}
+
 static void quit_to_desktop(void)
 {
     int s;
@@ -1929,6 +1993,7 @@ static void quit_to_desktop(void)
     bps_remove();
     rec_end();
     ubc_off();
+    st_cd_end();                                    /* a CD transfer left open ended (the OS's file calls need it) */
     /* the game's CD audio stopped: the drive (the SAROO's) goes on playing
        through a SYSRES, and was heard again once the OS set up the sound */
     R16(0x25890008u) = (u16)~0x0001u;               /* HIRQ: CMOK cleared */
@@ -1942,6 +2007,11 @@ static void quit_to_desktop(void)
     for (s = 0; s < 32; s++)                        /* every SCSP slot keyed off */
         R16(0x25B00000u + (u32)s * 0x20) = (u16)(R16(0x25B00000u + (u32)s * 0x20) & ~0x1800u);
     R16(0x25B00000u) = (u16)(R16(0x25B00000u) | 0x1000u);   /* KYONEX: applied */
+    for (s = 0; s < 0x400 / 2; s++)                 /* the slots cleared (their direct and effect sends too) */
+        R16(0x25B00000u + (u32)s * 2) = 0;
+    for (s = 0; s < 0x400 / 2; s++)                 /* and the game's DSP program (reverb) */
+        R16(0x25B00800u + (u32)s * 2) = 0;
+    os_return();                                    /* straight back to the OS, if it left the way */
     R16(0x25B00400u) = (u16)(R16(0x25B00400u) & ~0x000Fu);  /* and the volume off (the reset follows) */
     smpc_cmd(0x0D);                                 /* SYSRES: the SAROO starts the OS again */
     for (;;)

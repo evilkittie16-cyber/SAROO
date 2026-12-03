@@ -22,10 +22,16 @@ game's start" on, it also stops at the game's first instruction. A crash
   Y       CODE: back to the PC; MEMORY: the stack (R15)
   L, R    CODE / MEMORY view
   Z       force the picture on (320 or 352 x 224) if the screen stays black
-  START   twice: return to the desktop (a reset; the game's sound is
-          stopped). The OS reopens its desktop as it was when the game
-          booted (DESKTOP.CFG); without the debugger the reset button
-          does the same.
+  START   twice: return to the desktop, straight from the game, without
+          a console reset. As it booted the game the OS left its kernel,
+          the BIOS's RAM and its interrupt set-up in cart RAM (CS0
+          0x22010000-0x22084050); the debugger stops the game (slave
+          CPU, sound CPU, CD audio and transfers, DMA, SCU DSP), puts
+          those back and starts the kernel, whose clock change resets
+          the VDPs, the SCU and the slave CPU. The OS reopens its
+          desktop as it was (DESKTOP.CFG). An older OS without that
+          copy: a reset, as before. Without the debugger the reset
+          button resets, and the desktop comes back the same way.
 
 The game's sound isn't muted while it is stopped: the master volume shares
 its SCSP register with the sound RAM's size (MEM4MB) and doesn't read back,
