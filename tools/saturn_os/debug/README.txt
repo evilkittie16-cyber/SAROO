@@ -77,8 +77,9 @@ in the FIFO (a file call would drop it).
 
 Y twice loads the slot into the stopped game (same game only, checked by
 name), about 2 seconds; A then runs it. The slave and sound CPUs are
-switched off, the RAMs, VDP1/VDP2 RAM, colour RAM and SCSP registers (no
-key-on) written, the sound CPU started at a small routine at the end of
+switched off, the RAMs, VDP1/VDP2 RAM, colour RAM and sound RAM written (not the SCSP's registers: most don't read
+back, and writing back what was read silenced Metal Slug's sound effects;
+the game's driver set them up already), the sound CPU started at a small routine at the end of
 sound RAM that loads its registers and returns where it was caught, the
 master's interrupt set-up and FRT put back and its registers replaced. The
 VDP2 registers the state knows are written when the game runs on (TVMD only

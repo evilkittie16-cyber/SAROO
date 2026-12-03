@@ -22,7 +22,9 @@
  *         copy, 0 not), then TVSTAT, HCNT, VCNT
  *   SCUR  SCU: DSTA PPAF IST AIACK ASR0 ASR1 AREF RSEL VER, then the DSP's
  *         data RAM (4 x 64 longs; 0 if the DSP was running)
- *   SCSP  sound registers 0x000-0xFFF (MIDI input not read: it pops)
+ *   SCSP  sound registers 0x000-0xFFF as read (MIDI input not read: it pops);
+ *         most don't read back (the slots all read the same, the DSP and
+ *         the write-only common ones 0), so only SCIEB is loaded
  *   SNDR  sound RAM, 512 KB
  *   M68K  sound CPU: D0-D7 A0-A6 USP SSP SR PC, then 1 if captured
  *   SMPC  0x20100001-0x2010007F, the odd bytes (64)
@@ -577,17 +579,15 @@ static const char *st_load(frame_t *f, int n)
         st_vload = 1;
     }
 
-    /* the sound: registers (no key-on yet), RAM, then the sound CPU started where it was */
+    /* the sound: RAM, then the sound CPU started where it was. The SCSP's
+       registers stay as they are (the same game's driver set them up): they
+       don't read back (all 32 slots read the same words, the DSP and the
+       write-only common registers 0), and 0.53-0.54 writing back what was
+       read silenced Metal Slug's sound effects (no slot output level, the
+       DSP's ring buffer at 0). Only SCIEB, which reads back. */
     scsp = st_alloc(0x1000);
-    st_read("SCSP", 0, 0x1000, scsp);
-    for (i = 0; i < 0x400; i += 2)                  /* the 32 slots, KYONEX left out */
-        R16(SCSP + i) = (u16)(R16(scsp + i) & ((i & 0x1F) ? 0xFFFFu : 0xEFFFu));
-    for (i = 0x402; i < 0x430; i += 2)              /* common: not MEM4MB/MVOL (0x400), the MIDI ports, the */
-        if (i != 0x404 && i != 0x406 && i != 0x408 && (i < 0x412 || i > 0x416) &&    /* monitor, DMA, */
-            i != 0x420 && i != 0x422 && i != 0x42C && i != 0x42E)                     /* the interrupt requests */
-            R16(SCSP + i) = R16(scsp + i);
-    for (i = 0x700; i < 0xEE4; i += 2)              /* the DSP */
-        R16(SCSP + i) = R16(scsp + i);
+    if (st_read("SCSP", 0x41E, 2, scsp))
+        R16(SCSP + 0x41E) = R16(scsp);
     st_read("SNDR", 0, 0x80000, SND_RAM);
     m68k_ok = 0;
     sound = st_read("M68K", 0, 80, buf) && R32(buf + 76) == 1;
@@ -627,7 +627,6 @@ static const char *st_load(frame_t *f, int n)
     }
     else
         smpc_cmd(0x06);                             /* (not captured: its program starts again) */
-    R16(SCSP) = (u16)((R16(scsp) & 0xEFFFu) | 0x1000u);    /* KYONEX: the slots keyed as saved */
 
     /* the master CPU */
     if (st_read("CPUM", 0, sizeof(frame_t) + 0x200, buf))
