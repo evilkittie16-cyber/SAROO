@@ -330,6 +330,7 @@ static u32  int_pc, int_sr;                         /* reset button: where the V
 #define SCU_IST     R32(0x25FE00A4u)                /* (written: a 0 bit clears it) */
 #define IST_SMPC    0x0180u                         /* System Manager, PAD: the debugger's pad reads raise them */
 static int  screen_up, forced, x0;
+static int  hires, ddens;                           /* the game's mode (TVMD, VF2: 81C3 = 704 dots, double-density interlace) */
 static u32  clock, lines;
 
 static void wait_vblank(void)
@@ -425,6 +426,19 @@ static void screen_regs(void)
     }
     if (forced)
         VREG(0x00) = (u16)(0x8000u | (clock ? 1u : 0u));
+    else                                            /* the game's own mode: NBG0 doubled to fit it */
+    {
+        if (hires)                                  /* 640/704 dots: each dot twice (zoom 0.5) */
+        {
+            VREG(0x78) = 0;
+            VREG(0x7A) = 0x8000;
+        }
+        if (ddens)                                  /* double-density interlace (448/480 lines): each line twice */
+        {
+            VREG(0x7C) = 0;
+            VREG(0x7E) = 0x8000;
+        }
+    }
 }
 
 /* The VDP2 registers as read before the debugger's screen, and whether reads
@@ -1239,6 +1253,8 @@ static void screen_on(void)
         save_ist = SCU_IST;
         save_sf = SMPC_SF & 1;
         measure();
+        hires = (vregs[0] & 2) != 0;                /* HRESO 2, 3: 640, 704 dots (the columns as 320, 352: clock) */
+        ddens = ((vregs[0] >> 6) & 3) == 3 || lines > 300;  /* LSMD 3, or the line counter counting both fields */
         smpc_wait();
         SMPC_IREG(0) = 0x40;                        /* the game's own pad read, if one was going on: ended */
         screen_up = 1;

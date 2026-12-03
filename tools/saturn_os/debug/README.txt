@@ -28,7 +28,9 @@ The game's sound isn't muted while it is stopped: the master volume shares
 its SCSP register with the sound RAM's size (MEM4MB) and doesn't read back,
 and putting back what was read changed the sound CPU's memory under its
 program (games lost their sound, then waited for it when loading a level,
-and hung). The sound CPU plays on while the game is stopped. The debugger's screen uses
+and hung). The sound CPU plays on while the game is stopped. The screen shows in the
+game's own mode: in 640/704-dot modes and double-density interlace (Virtua
+Fighter 2) its layer is zoomed 2x to fit. The debugger's screen uses
 12 KB of VDP2 RAM and 128 bytes of colour RAM, saved and put back when the
 game runs on. TVMD isn't written back unless Z changed it (written back as
 read, Metal Slug's levels flickered: it may not read back after all). Most
