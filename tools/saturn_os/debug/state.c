@@ -502,11 +502,51 @@ static void st_onchip(u32 c)                        /* the master's interrupt se
     R8(0xFFFFFE10u) = R8(c + 0x10);                 /* TIER */
 }
 
+#define CD_HIRQ     R16(0x25890008u)
+#define CD_CR(n)    R16(0x25890018u + (n) * 4u)     /* CR1-CR4: n 0-3 */
+
+static int cd_cmd(u16 c1, u16 c2, u16 c3, u16 c4)   /* one CD block command (its answer not used) */
+{
+    u32 i;
+
+    for (i = 0; i < 2000000 && !(CD_HIRQ & 1); i++) /* CMOK: none going on */
+        ;
+    if (!(CD_HIRQ & 1))
+        return 0;
+    CD_HIRQ = 0xFFFEu;                              /* (writing 0 clears a bit) */
+    CD_CR(0) = c1;
+    CD_CR(1) = c2;
+    CD_CR(2) = c3;
+    CD_CR(3) = c4;
+    for (i = 0; i < 2000000 && !(CD_HIRQ & 1); i++)
+        ;
+    return (CD_HIRQ & 1) != 0;
+}
+
+/* The CD audio as the state had it: the saved CR1-CR4 are the drive's
+   periodic report (status 0x2X), PLAY (3) on an audio track (control bit 6
+   clear): played again from that FAD to the end of the track, repeated
+   (the game's own end and repeat count aren't known; a stage's music loops).
+   Else audio playing now is paused. Data reads aren't touched. Returns 1:
+   played, 2: paused, 0: nothing, -1: the CD block didn't take it. */
+static int st_cd(u32 cdbl)
+{
+    u16 c1 = R16(cdbl + 4), c2 = R16(cdbl + 6), c3 = R16(cdbl + 8), c4 = R16(cdbl + 10);
+    u16 n1 = CD_CR(0), n2 = CD_CR(1);
+
+    if ((c1 & 0x2F00u) == 0x2300u && !(c2 & 0x4000u) && (c2 & 0xFFu))
+        return cd_cmd((u16)(0x1080u | (c3 & 0x0Fu)), c4,             /* start: FAD (bit 23) */
+                      0x0F00u, (u16)((c2 & 0xFFu) << 8 | 0x63u)) ? 1 : -1;   /* repeat 15, end: track, index 99 */
+    if ((n1 & 0x0F00u) == 0x0300u && !(n2 & 0x4000u))
+        return cd_cmd(0x11FFu, 0xFFFFu, 0, 0) ? 2 : -1;              /* seek to 0xFFFFFF: pause */
+    return 0;
+}
+
 /* Loads slot n into the stopped game (f: its frame, replaced). Returns 0, or why not. */
 static const char *st_load(frame_t *f, int n)
 {
     u32 i, buf, scsp, mon_vbi_old, gvbi;
-    int sound, m68k_ok;
+    int sound, m68k_ok, cd;
     st_file_fn r = (st_file_fn)SAROO_FN(0x08);
 
     if (!saroo_ok())
@@ -627,6 +667,7 @@ static const char *st_load(frame_t *f, int n)
     }
     else
         smpc_cmd(0x06);                             /* (not captured: its program starts again) */
+    cd = st_read("CDBL", 0, 12, buf) ? st_cd(buf) : 0;     /* the CD audio */
 
     /* the master CPU */
     if (st_read("CPUM", 0, sizeof(frame_t) + 0x200, buf))
@@ -654,5 +695,7 @@ static const char *st_load(frame_t *f, int n)
         return "LOADED, BUT A SECTION FAILED TO READ";
     if (sound && !m68k_ok)
         return "LOADED, BUT THE SOUND CPU DIDN'T START";
+    if (cd < 0)
+        return "LOADED, BUT THE CD DIDN'T TAKE PLAY";
     return 0;
 }

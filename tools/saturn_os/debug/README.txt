@@ -87,7 +87,10 @@ if the state's mode is another). The debugger's vectors are put back over
 the loaded RAM (a state from another debugger build still loads). Not put
 back: the backup RAM (the game's saves stay), the SMPC, the CD block (the
 drive isn't where it was: a game reading the disc may need a moment or
-fail), the SCU DSP. The slave CPU is restarted from its boot (the game's own
+fail), the SCU DSP. CD audio is: if the state's drive report says it
+was playing an audio track, it's played again from there to the end of
+that track, repeating (the game's own end and repeat count aren't known);
+if not, audio playing now is paused. The slave CPU is restarted from its boot (the game's own
 slave entry in the loaded RAM).
 
 Breakpoints are an invalid instruction written over the game's code while it
