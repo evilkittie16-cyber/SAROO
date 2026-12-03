@@ -431,7 +431,43 @@ static int  rec_bg = 1;                             /* and in the background the
 static int  rec_record;                             /* a replayed store may be recorded (background, not a late trap) */
 u32         mon_bg_on;                              /* vbi_entry (crt.S): channel B off while the VBLANK handler runs */
 u32         mon_vbi_save[2];                        /* the interrupted PC, SR, for vbi_exit */
+u32         mon_vbi[3];                             /* vbi_entry: in the VBLANK handler, frames, frames left with channel B off in it */
 int mon_rec_fast(const u32 *r, u32 pc);
+
+/* The background also traps the writes made in the game's VBLANK handler,
+   where most games set up their screen (Metal Slug: only there, when a scene
+   changes). A game that copies many registers every frame would pay for it
+   every frame: a handler with VBI_CAP traps is heavy, and after VBI_HEAVY
+   heavy ones close together channel B is left off in the handler for
+   VBI_OFF frames (those games are caught in the frames after the reset
+   button anyway). 1: channel B off now, for the rest of this handler. */
+#define VBI_CAP     24
+#define VBI_HEAVY   3
+#define VBI_OFF     64
+static u32  vbi_cur, vbi_n, vbi_last_heavy, vbi_nheavy, vbi_offs;
+
+static int vbi_count(void)
+{
+    u32 fr = mon_vbi[1];
+
+    if (!mon_vbi[0])
+        return 0;
+    if (fr != vbi_cur)
+    {
+        vbi_cur = fr;
+        vbi_n = 0;
+    }
+    if (++vbi_n != VBI_CAP)
+        return 0;
+    if (fr - vbi_last_heavy > VBI_OFF + 8)          /* quiet a while: start counting again */
+        vbi_nheavy = 0;
+    vbi_last_heavy = fr;
+    if (++vbi_nheavy < VBI_HEAVY)
+        return 0;
+    mon_vbi[2] = VBI_OFF;
+    vbi_offs++;
+    return 1;
+}
 
 static void rec_put(u32 a, u16 v)
 {
@@ -1024,6 +1060,8 @@ int mon_rec_fast(const u32 *r, u32 pc)
     rec_record = 0;
     nrec_writes++;
     R16(0xFFFFFF78u) = (u16)(brcr & ~0x00C0u);                  /* channel B's match flags cleared: armed again */
+    if (!rec_on && vbi_count())
+        R16(0xFFFFFF68u) = 0;                       /* BBRB: off for the rest of this VBLANK handler */
     return 1;
 }
 
@@ -2059,7 +2097,11 @@ void mon_main(frame_t *f)
         nrec_writes++;
         if (!(ubc_step && (brcr & 0x8000)))
         {
+            int off = !rec_on && vbi_count();
+
             ubc_apply();
+            if (off && mon_bg_on)
+                BBRB = 0;                           /* the rest of this VBLANK handler */
             mon_busy = 0;
             return;
         }

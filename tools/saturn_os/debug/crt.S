@@ -219,13 +219,25 @@ _vbi_entry:
 	bra	_rec_stop_entry
 	nop
 1:
-	mov.l	bg_on_p, r0		! background recording: channel B off while
-	mov.l	@r0, r0			! the handler runs (its writes come again in
-	tst	r0, r0			! the frames after the reset button), on again
-	bt	2f			! at its rte, which goes to vbi_exit
+	mov.l	bg_on_p, r0		! background recording: the handler's rte
+	mov.l	@r0, r0			! goes to vbi_exit, and channel B is on in
+	tst	r0, r0			! it unless mon.c turned it off for a while
+	bt	2f
+	mov.l	vbi_p, r1		! mon_vbi: [0] in the handler, [1] frames,
+	mov	#1, r0			! [2] frames left with channel B off in it
+	mov.l	r0, @r1			! (mon.c: a game that writes its registers
+	mov.l	@(4, r1), r0		! every frame); else its writes are trapped
+	add	#1, r0
+	mov.l	r0, @(4, r1)
+	mov.l	@(8, r1), r0
+	tst	r0, r0
+	bt	4f
+	add	#-1, r0
+	mov.l	r0, @(8, r1)
 	mov.l	bbrb_p, r1
 	mov	#0, r0
 	mov.w	r0, @r1
+4:
 	mov.l	vbi_save_p, r1
 	mov.l	@(8, r15), r0		! the interrupted PC and SR, kept
 	mov.l	r0, @r1
@@ -262,6 +274,9 @@ _vbi_exit:
 	mov.l	r0, @(8, r15)
 	mov.l	@(4, r1), r0
 	mov.l	r0, @(12, r15)
+	mov.l	vbi_p, r1		! out of the handler
+	mov	#0, r0
+	mov.l	r0, @r1
 	mov.l	bg_on_p, r1
 	mov.l	@r1, r0
 	tst	r0, r0
@@ -278,6 +293,7 @@ _vbi_exit:
 	.align	2
 bg_on_p:	.long	_mon_bg_on
 vbi_save_p:	.long	_mon_vbi_save
+vbi_p:		.long	_mon_vbi
 vbi_exit_p:	.long	_vbi_exit
 bbrb_p:		.long	0xFFFFFF68
 game_vbi_p:	.long	_mon_game_vbi

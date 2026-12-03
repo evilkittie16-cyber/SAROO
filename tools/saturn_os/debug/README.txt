@@ -33,11 +33,12 @@ VBLANK handler. The user break controller's channel B traps each CPU write
 (not SCU DMA); the stores just before the trap get a breakpoint, and when
 one is reached the debugger takes the exact address and value and does the
 store itself. Only those are recorded then. The rest of the time it records in the
-background, except while the game's VBLANK handler runs (its writes, every
-frame, come again after the reset button; trapping them slowed games enough
-to spoil the picture): so a scene's setup, written once, is known too. A
-trap that came as the game unmasked interrupts isn't trusted.
-Recording all the time slowed games enough to spoil their picture. At a
+background, so a scene's setup, written once, is known too (Metal Slug sets
+its screen up only in its VBLANK handler). A game whose VBLANK handler writes
+many registers every frame would be slowed enough to spoil its picture: after
+3 heavy handlers close together the handler isn't trapped for 64 frames
+(those writes come again after the reset button anyway). A trap that came as
+the game unmasked interrupts isn't trusted. At a
 stop it also looks in work RAM for a copy of them (SGL games keep one).
 A store that copies a value from work RAM also tells where the game keeps it,
 so registers not written in those frames are read there at the stop. Its own
