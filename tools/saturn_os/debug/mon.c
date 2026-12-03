@@ -302,7 +302,7 @@ static void measure(void)                           /* the game's clock (BIOS) a
    else keeps the game's value, and only these are put back when it runs on.
    The third column: 1 = needed for the screen to show at all, written even
    if the game's value isn't known (then guessed from its copy in RAM);
-   0 = only for looks (other layers, sprites, colour effects hidden),
+   (the sprites too: they can cover the text); 0 = only for looks (colour effects),
    written only if the game's value is known, so it can be put back. BGON
    is last. */
 static const u16 sregs[][3] =
@@ -329,7 +329,9 @@ static const u16 sregs[][3] =
     { 0xE8, 0, 0 },                                 /* LNCLEN: no line colour */
     { 0xEA, 0, 0 },                                 /* SFPRMD */
     { 0xEC, 0, 0 },                                 /* CCCTL: no colour calculation */
-    { 0xF0, 0, 0 }, { 0xF2, 0, 0 }, { 0xF4, 0, 0 }, { 0xF6, 0, 0 },    /* sprite priorities 0: hidden */
+    { 0xF0, 0, 1 }, { 0xF2, 0, 1 }, { 0xF4, 0, 1 }, { 0xF6, 0, 1 },    /* sprite priorities 0: hidden. Needed: Metal Slug draws */
+                                                    /* nearly everything with sprites, over the text. It sets these (and 0E4, 0F8) */
+                                                    /* by DMA, so they're guessed, and it writes them again itself (0.46: fine) */
     { 0xF8, 7, 1 },                                 /* PRINA: NBG0 at the top */
     { 0x110, 0, 0 },                                /* CLOFEN: no colour offset */
     { 0x20, 1, 1 },                                 /* BGON: NBG0 only */
