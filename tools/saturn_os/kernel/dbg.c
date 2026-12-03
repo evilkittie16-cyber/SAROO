@@ -137,6 +137,14 @@ int dbg_last_stop(char *buf, int size)
         p += jo_sprintf(p, "VBLANK HANDLER: %u TRAPS (%u NEW PLACES), %u CUT SHORT, %u TIMES LEFT ALONE 64 FRAMES, %u VBLANKS WAITED\r\n",
                         q[19], q[20], q[21], q[22], q[23]);
         p += jo_sprintf(p, "AT THE STOP: SCU INTERRUPTS WAITING %08X, SMPC %s\r\n", q[24], q[25] ? "BUSY (THE GAME'S PAD READ)" : "IDLE");
+        if (q[26])                                  /* reset button: where the game was when its VBLANK came */
+        {
+            const volatile unsigned short *c = (const volatile unsigned short *)(q + 28);
+
+            p += jo_sprintf(p, "GAME WAS AT %08X (SR %08X) WHEN ITS VBLANK CAME, CODE FROM %08X:\r\n", q[26], q[27], q[26] - 16);
+            for (i = 0; i < 24; i++)
+                p += jo_sprintf(p, (i % 8 == 7) ? " %04X\r\n" : " %04X", c[i]);
+        }
     }
     p += jo_sprintf(p, "VDP2 REGISTERS AS PUT BACK (READ, RECORDED, FROM RAM OR THE COPY)\r\n");
     {

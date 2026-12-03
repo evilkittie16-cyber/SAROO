@@ -66,6 +66,8 @@ typedef struct
     u16  left[16];                                  /* the ones the screen left alone (only for looks, not known) */
     u32  vbi_traps, vbi_fulls, vbi_cut, vbi_offs, vbi_waited;  /* VBLANK handler: traps, full entries, handlers cut short, off spells, VBLANKs that waited */
     u32  ist, smpc_busy;                            /* at the stop: SCU interrupts waiting, SMPC busy (the game's pad read) */
+    u32  int_pc, int_sr;                            /* reset button: where the VBLANK interrupt came (the game's main loop) */
+    u16  int_code[24];                              /* the code there, from int_pc - 16 */
 } snap_t;
 
 #define SNAP        ((volatile snap_t *)0x223BF000u)
@@ -264,6 +266,7 @@ enum { P_WHITE = 12, P_YELLOW, P_GREEN, P_RED };
 
 static u16  save_vram[SAVE_LEN / 2], save_cram[CRAM_LEN / 2], save_mvol;
 static u32  save_ist, save_sf;                      /* the SCU interrupts waiting at the stop, SMPC busy then */
+static u32  int_pc, int_sr;                         /* reset button: where the VBLANK interrupt came (mon_main) */
 #define SCU_IST     R32(0x25FE00A4u)                /* (written: a 0 bit clears it) */
 #define IST_SMPC    0x0180u                         /* System Manager, PAD: the debugger's pad reads raise them */
 static int  screen_up, forced, x0;
@@ -2011,6 +2014,10 @@ static void snapshot(const frame_t *f)
     s->vbi_waited = mon_vbi[4];
     s->ist = save_ist;
     s->smpc_busy = save_sf;
+    s->int_pc = f->type == 13 ? int_pc : 0;
+    s->int_sr = int_sr;
+    for (i = 0; i < 24; i++)
+        s->int_code[i] = (f->type == 13 && readable(int_pc - 16 + (u32)i * 2) && !(int_pc & 1)) ? CODE(int_pc - 16 + (u32)i * 2) : 0;
     for (i = 0; i < 512; i++)                       /* 2 KB from 0x06000800 (the BIOS's interrupt code in RAM): BIOSINT.BIN */
         R32(0x223BF600u + (u32)i * 4) = R32(0x06000800u + (u32)i * 4);
     s->magic = SNAP_MAGIC;
@@ -2111,6 +2118,8 @@ void mon_main(frame_t *f)
     {
         u32 sp = f->r[15] - 8;                      /* stopped at the start of the game's VBLANK handler, as vbi_entry would have gone on */
 
+        int_pc = f->pc;
+        int_sr = f->sr;
         R32(sp) = f->pc;
         R32(sp + 4) = f->sr;
         f->r[15] = sp;
