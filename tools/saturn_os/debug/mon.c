@@ -1271,7 +1271,7 @@ static void screen_on(void)
 }
 
 static u8  st_vhow[N_VREGS];                        /* a state was loaded (st_load): how its VDP2 registers were known */
-static int st_vload, st_vtvmd;                      /* (all known written on run; TVMD if it's another mode) */
+static int st_vload, st_vtvmd, st_vn;                    /* (all known written on run; TVMD if it's another mode) */
 
 static void screen_off(void)
 {
@@ -2073,7 +2073,9 @@ static int ui(frame_t *f)
                 char *p = s_cpy(msg, "LOADED SLOT ");
 
                 *p++ = st_digit(cur);
-                s_cpy(p, ": A RUNS IT");
+                p = s_cpy(p, " (");
+                p = s_hex(p, (u32)st_vn, 2);
+                s_cpy(p, " VDP2 REGS): A RUNS");
             }
             dtop = (f->pc & ~1u) - 8;               /* the code view at the loaded PC */
         }

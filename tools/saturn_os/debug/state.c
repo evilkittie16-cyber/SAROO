@@ -559,13 +559,21 @@ static const char *st_load(frame_t *f, int n)
     {
         u16 tvmd = vregs[0];
 
-        for (i = 0; i < N_VREGS; i++)
-        {
-            st_vhow[i] = R8(buf + N_VREGS * 2 + i);
+        for (i = 0; i < N_VREGS; i++)               /* only the sure ones: recorded (2), the game's RAM (3), read back (1, */
+        {                                           /* RAMCTL, or all if they read back); not the copy's guesses (4: */
+            u8 how = R8(buf + N_VREGS * 2 + i);     /* Metal Slug's copy isn't one, and the picture went black) */
+
+            if (how == 1 && i != 7 && !(st_h->flags & STF_VREAD))
+                how = 0;                            /* (TVMD: below) */
+            st_vhow[i] = (u8)(how == 1 || how == 2 || how == 3 ? how : 0);
             if (st_vhow[i] && (i < 2 || i > 5))
                 vregs[i] = R16(buf + i * 2);
         }
-        st_vtvmd = st_vhow[0] && vregs[0] != tvmd;  /* TVMD only if the state's mode is another one */
+        for (st_vn = 0, i = 1; i < N_VREGS; i++)
+            st_vn += st_vhow[i] && (i < 2 || i > 5);
+        st_vtvmd = st_vhow[0] == 2 && vregs[0] != tvmd; /* TVMD: only recorded, and another mode */
+        if (st_vhow[0] != 2)
+            vregs[0] = tvmd;
         st_vload = 1;
     }
 
