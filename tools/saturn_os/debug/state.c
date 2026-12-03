@@ -509,6 +509,28 @@ static void st_onchip(u32 c)                        /* the master's interrupt se
     R8(0xFFFFFE16u) = R8(c + 0x16);                 /* TCR */
     R8(0xFFFFFE17u) = R8(c + 0x17);                 /* TOCR */
     R8(0xFFFFFE10u) = R8(c + 0x10);                 /* TIER */
+
+    /* the DMA controller: the reset button's NMI sets DMAOR's NMIF, which
+       halts its transfers, and Virtua Fighter 2 waits for channel 1 to end
+       (CHCR1 DE and not TE) before it clears that: after a load it froze.
+       Its channels as saved, but not started (DE off; TE can only be
+       cleared, so it's left), then DMAOR with NMIF/AE cleared (read, then 0). */
+    (void)R32(0xFFFFFFB0u);
+    R32(0xFFFFFFB0u) = 0;                           /* DMAOR: off */
+    for (i = 0; i < 2; i++)
+    {
+        u32 r = 0xFFFFFF80u + i * 0x10u, s = c + 0x180u + i * 0x10u;
+
+        (void)R32(r + 12);
+        R32(r + 12) = 0;                            /* CHCR: off (TE read, cleared) */
+        R32(r) = R32(s);                            /* SAR */
+        R32(r + 4) = R32(s + 4);                    /* DAR */
+        R32(r + 8) = R32(s + 8);                    /* TCR */
+        R32(r + 12) = R32(s + 12) & ~1u;            /* CHCR, DE off */
+    }
+    R8(0xFFFFFE71u) = R8(c + 0x71);                 /* DRCR0-1 */
+    R8(0xFFFFFE72u) = R8(c + 0x72);
+    R32(0xFFFFFFB0u) = R32(c + 0x1B0) & ~6u;        /* DMAOR as saved, no NMIF/AE */
 }
 
 #define CD_HIRQ     R16(0x25890008u)

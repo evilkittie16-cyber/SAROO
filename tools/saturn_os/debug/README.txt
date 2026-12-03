@@ -84,7 +84,9 @@ switched off, the RAMs, VDP1/VDP2 RAM, colour RAM and sound RAM written (not the
 back, and writing back what was read silenced Metal Slug's sound effects;
 the game's driver set them up already), the sound CPU started at a small routine at the end of
 sound RAM that loads its registers and returns where it was caught, the
-master's interrupt set-up and FRT put back and its registers replaced. The
+master's interrupt set-up, FRT and DMA controller (channels not
+started, DMAOR's NMI flag cleared: Virtua Fighter 2 froze waiting for a
+transfer the NMI had halted) put back and its registers replaced. The
 VDP2 registers the state knows are written when the game runs on (TVMD only
 if the state's mode is another). The debugger's vectors are put back over
 the loaded RAM (a state from another debugger build still loads). Not put
