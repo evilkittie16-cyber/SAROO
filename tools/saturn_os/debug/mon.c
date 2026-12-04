@@ -1611,18 +1611,92 @@ static void screen_off(void)
    never reached the debugger. Not while CD data waits in the FIFO (a file
    call would drop it): counted, and said in the next one. */
 #define DL_NOTES    32
-static u32  dl_on, dl_frames, dl_notes, dl_beat, dl_skipped;
+static u32  dl_on, dl_frames, dl_notes, dl_beat;
 static const u16 dl_wait[3] = { 1, 29, 270 };     /* VBLANKs: notes at 1, 30 and 300 */
-static u32  dl_cdpc[16], dl_ncd;                   /* the places the CD block was accessed from, noted */
-static u32  dl_cdn, dl_cdlast;                      /* CD block accesses since the load, the last one's place */
-static u32  dl_buf[4];                              /* the CD block's Get Buffer Size answer before the load (CR1-CR4) */
+static u32  dl_cdn, dl_cdlast;                      /* CD block writes since the load, the last one's place */
+
+/* The game's CD commands since the load (0.87): its CR1-CR4 writes, the
+   values decoded from the store behind each trap (rec_decode). Kept in
+   the save scratch area, unused while the game runs; written to saroo.log
+   only at the reset button or a crash. 0.86's Metal Slug stopped 58 s
+   after a desktop load in its CD library, asking for sectors that never
+   came (Get Sector Number: 0). 0.85 noted the CD block's accesses as they
+   came, and a note between the game's CR writes froze the console. */
+#define CDR         ((volatile u32 *)0x223BE000u)   /* [0] commands; then 128 of VBLANK, CR1<<16|CR2, CR3<<16|CR4 */
+#define CDR_N       128
+static u32  cdr_cr[2];
+
+static void cd_put(u32 t, u32 a, u32 b)
+{
+    volatile u32 *e = CDR + 1 + (CDR[0] % CDR_N) * 3;
+
+    e[0] = t;
+    e[1] = a;
+    e[2] = b;
+    CDR[0]++;
+}
+
+/* Metal Slug's CD library writes the command with interrupts masked (SR
+   0xF0), so the trap is held until it unmasks them (trap_late), the
+   command done and its registers gone: then the answer (CR1-CR4 as read
+   now) is kept instead, marked A in the dump (C: a command decoded). */
+static void cd_rec(const frame_t *f)
+{
+    memo_t d;
+    u32 a, v, s, k;
+
+    for (k = 1; k <= 6; k++)
+    {
+        s = f->pc - k * 2;
+        if (!rec_decode(s, CODE(s), s + 2, f->pc, f->pc, f->pc, &d))
+            continue;
+        a = (d.base < 16 ? f->r[(int)d.base] : f->gbr) - (u32)d.delta + d.x + (d.xreg >= 0 ? f->r[0] : 0u);
+        v = f->r[(int)d.vreg] & 0xFFFFu;
+        a = (a & 0x1FFFFFFFu) - 0x05890018u;        /* CR1-CR4: 0, 4, 8, 12 */
+        if (a == 0)
+            cdr_cr[0] = v << 16;
+        else if (a == 4)
+            cdr_cr[0] |= v;
+        else if (a == 8)
+            cdr_cr[1] = v << 16;
+        else if (a == 12)                           /* CR4: the command goes */
+            cd_put(mon_frames - dl_frames, cdr_cr[0], cdr_cr[1] | v);
+        return;
+    }
+    cd_put((mon_frames - dl_frames) | 0x80000000u, (u32)CD_CR(0) << 16 | CD_CR(1), (u32)CD_CR(2) << 16 | CD_CR(3));
+}
+
+static void cd_dump(st_file_fn w)                   /* the commands kept, to saroo.log */
+{
+    char *b = (char *)ST_BUF, *p = b;
+    u32 n = CDR[0], i, j;
+
+    p = s_cpy(p, "DEBUGGER: CD COMMANDS SINCE THE DESKTOP LOAD ");
+    p = s_dec(p, (s32)n);
+    p = s_cpy(p, ", THE LAST ONES (C COMMAND / A ANSWER, VBLANK, CR1 CR2 CR3 CR4):\r\n");
+    for (i = n > CDR_N ? n - CDR_N : 0; i < n; i++)
+    {
+        volatile u32 *e = CDR + 1 + (i % CDR_N) * 3;
+
+        p = s_cpy(p, e[0] >> 31 ? " A " : " C ");
+        p = s_dec(p, (s32)(e[0] & 0x7FFFFFFFu));
+        for (j = 0; j < 4; j++)
+        {
+            *p++ = ' ';
+            p = s_hex(p, (j & 1 ? e[1 + j / 2] : e[1 + j / 2] >> 16) & 0xFFFFu, 4);
+        }
+        *p++ = '\r';
+        *p++ = '\n';
+    }
+    w("/SAROO/saroo.log", -2, (int)(p - b), b);
+}
 static u32  auto_wait;                              /* VBLANKs the load waited for a quiet CD drive (see cd_quiet) */
 
-/* force: a note even with CD data waiting in the FIFO (0.82's notes stopped
+/* Written even with CD data waiting in the FIFO (0.82's notes stopped
    after the game's first CD read, the reset button's too: the SAROO refuses
    a file call with a transfer open). The transfer is ended first, as the
    game's own End Data Transfer would, and the note says so. */
-static void dl_note(const frame_t *f, const char *what, int force)
+static void dl_note(const frame_t *f, const char *what)
 {
     static char line[320];
     st_file_fn w = (st_file_fn)SAROO_FN(0x0C);
@@ -1633,11 +1707,6 @@ static void dl_note(const frame_t *f, const char *what, int force)
     if (dl_notes >= DL_NOTES || !saroo_ok())
         return;
     fifo = st_fifo();
-    if (fifo && !force)
-    {
-        dl_skipped++;
-        return;
-    }
     p = s_cpy(p, "DEBUGGER: ");
     for (i = 0; i < 31 && HDR->game[i]; i++)
         *p++ = HDR->game[i];
@@ -1669,26 +1738,15 @@ static void dl_note(const frame_t *f, const char *what, int force)
     }
     p = s_cpy(p, " FIFO ");
     p = s_dec(p, (s32)fifo);
-    p = s_cpy(p, ", CD ACCESSES ");
+    p = s_cpy(p, ", CD WRITES ");
     p = s_dec(p, (s32)dl_cdn);
     p = s_cpy(p, " LAST AT ");
     p = s_hex(p, dl_cdlast, 8);
     if (dl_notes == 0)
     {
-        p = s_cpy(p, ", CD BUFFER BEFORE THE LOAD (GET BUFFER SIZE CR1-4)");
-        for (i = 0; i < 4; i++)
-        {
-            *p++ = ' ';
-            p = s_hex(p, dl_buf[i], 4);
-        }
         p = s_cpy(p, ", WAITED ");
         p = s_dec(p, (s32)auto_wait);
         p = s_cpy(p, " VBLANKS FOR A QUIET CD DRIVE, BUFFERS EMPTIED");
-    }
-    if (dl_skipped)
-    {
-        p = s_cpy(p, ", NOTES NOT WRITTEN (CD DATA WAITING) ");
-        p = s_dec(p, (s32)dl_skipped);
     }
     if (fifo)
         p = s_cpy(p, ", ITS CD TRANSFER ENDED FOR THIS NOTE");
@@ -1698,6 +1756,8 @@ static void dl_note(const frame_t *f, const char *what, int force)
     if (fifo)
         st_cd_end();
     w("/SAROO/saroo.log", -2, (int)(p - line), line);
+    if (f->type < 12)                               /* the reset button, a crash */
+        cd_dump(w);
 }
 
 /* The game's VBLANK handler next, as vbi_entry would have gone on (a frame
@@ -2013,12 +2073,12 @@ static void ubc_apply(void)
         BAMRB = 0x200001FFu;                        /* 0x05F8/0x25F8, the first 0x200 bytes */
         BBRB = 0x0068;
     }
-    else if (dl_cd && !rec_on)                      /* or: after a desktop load, CPU reads and writes of the CD block
+    else if (dl_cd && !rec_on)                      /* or: after a desktop load, CPU writes to the CD block
                                                        (0x25890000 registers, 0x25818000 data: one mask) */
     {
         BARB = 0x25890000u;
         BAMRB = 0x2008FFFFu;
-        BBRB = 0x006C;
+        BBRB = 0x0068;
     }
     else if (auto_slot && auto_vec)                 /* or: a load from the desktop waiting, the game setting its own
                                                        VBLANK vector (vbi_entry counts the frames: hooked again) */
@@ -2860,19 +2920,11 @@ void mon_main(frame_t *f)
     ubc_off();
     vbi_hook(f->vbr);
     if (f->type == 12 && dl_cd && !rec_on && !watch_on && !(ubc_step && (brcr & 0x8000)))
-    {                                               /* after a desktop load: a CD block access (or one right after
-                                                       another, no flag), noted if from a new place */
-        u32 k;
-
+    {                                               /* after a desktop load: a CD block write (or one right after
+                                                       another, no flag), a command kept (cd_rec) */
         dl_cdn++;
         dl_cdlast = f->pc;
-        for (k = 0; k < dl_ncd && dl_cdpc[k] != f->pc; k++)
-            ;
-        if (k == dl_ncd && dl_ncd < 16)
-        {
-            dl_cdpc[dl_ncd++] = f->pc;
-            dl_note(f, "CD BLOCK ACCESS", 0);
-        }
+        cd_rec(f);
         ubc_apply();
         mon_busy = 0;
         return;
@@ -2892,14 +2944,13 @@ void mon_main(frame_t *f)
                                             "ADDRESS ERROR", "DMA ADDRESS ERROR", "RESET BUTTON" };
 
         dl_note(f, f->type == 13 ? (rec_on ? "STOPPING AFTER THE RESET BUTTON'S FRAMES" : "RUNNING, VBLANK CAME")
-                                 : (f->type < 12 && ex[f->type]) ? ex[f->type] : "EXCEPTION", 1);
+                                 : (f->type < 12 && ex[f->type]) ? ex[f->type] : "EXCEPTION");
         if (f->type == 13 && !rec_on && dl_beat)    /* only a note: on, into the game's VBLANK handler (as type 13 below) */
         {
             vbi_into(f);
             mon_rec_frames = dl_beat < 3 ? dl_wait[dl_beat] : 0;
-            if (++dl_beat > 3)                      /* the last (300): the CD block watch ends too. Left on, */
-                dl_beat = dl_cd = 0;                /* 0.85's Metal Slug froze minutes later, the console and */
-                                                    /* reset button too: a note came between the game's CR writes */
+            if (++dl_beat > 3)
+                dl_beat = 0;
             ubc_apply();
             mon_busy = 0;
             return;
@@ -3056,14 +3107,7 @@ void mon_main(frame_t *f)
         draw(f);
         st_fifo_ok = 1;
         st_cd_end();                                /* (the game's CD transfer: the file calls refuse it open) */
-        {
-            int i;
-
-            if (cd_cmd(0x5000u, 0, 0, 0))           /* Get Buffer Size: the boot's sectors still held? (the first note) */
-                for (i = 0; i < 4; i++)
-                    dl_buf[i] = CD_CR(i);
-            cd_cmd(0x4804u, 0, 0xFF00u, 0);         /* Reset Selector: every partition emptied (filters kept) */
-        }
+        cd_cmd(0x4804u, 0, 0xFF00u, 0);             /* Reset Selector: every partition emptied (filters kept) */
         sj_res = 0;
         e = st_load(f, n);
         st_fifo_ok = 0;
@@ -3073,11 +3117,10 @@ void mon_main(frame_t *f)
             dl_on = 1;                              /* notes in saroo.log for a while (see dl_note) */
             dl_frames = mon_frames;
             dl_notes = 0;
-            dl_skipped = 0;
             dl_beat = 1;
             mon_rec_frames = dl_wait[0];
-            dl_cd = 1;                              /* and the CD block's accesses watched, the first 16 places noted */
-            dl_ncd = 0;
+            dl_cd = 1;                              /* and the game's CD commands kept (cd_rec) */
+            CDR[0] = 0;
             dl_cdn = 0;
             dl_cdlast = 0;
             screen_off();

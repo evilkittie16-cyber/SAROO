@@ -126,9 +126,15 @@ frame later, the reset button too. The buffers are emptied (Reset Selector)
 before the load. For a while after a desktop load saroo.log gets notes
 (where the game was at 1, 30 and 300 VBLANKs, the reset button, crashes,
 the first 16 places the CD block is accessed from, the CD block's state).
-The CD block watch ends at the 300 note: left on (0.85), a note came
-between the game's command register writes and Metal Slug froze minutes
-later, the reset button too.
+0.85 noted the CD block's accesses as they came, for good, and Metal
+Slug froze minutes after the load, the reset button too (0.86, with the
+watch ended at 300 VBLANKs: the reset button worked; the game sat in its
+CD library asking for sectors that never came). Since 0.87 the watch
+stays on for writes only and never writes the card: each command (CR1-CR4,
+decoded from the store) is kept in the save scratch area (0x223BE000, the
+last 128), or, when the trap was held while the game masked interrupts
+(Metal Slug's CD library does), the drive's answer read then. They go to
+saroo.log with the reset button's note (or a crash's).
 
 Trap cost (0.77, a measurement): the plan is to record every write to the
 registers that can't be read back (VDP2, VDP1, the SCU) from the game's
