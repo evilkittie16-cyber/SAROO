@@ -10,7 +10,10 @@ address errors). The header is cleared then, so only that one game gets it.
 
 In a game
 ---------
-The reset button stops the game (instead of resetting). With "stop at the
+The reset button stops the game (instead of resetting). Its NMI also halts
+the CPU's DMA (DMAOR NMIF); the debugger clears that at once, so a transfer
+under way goes on (Virtua Fighter 2 hung waiting for one in the frames run
+after the button, and every stop showed that wait instead of the game). With "stop at the
 game's start" on, it also stops at the game's first instruction. A crash
 (illegal instruction, address error) stops in the debugger too.
 

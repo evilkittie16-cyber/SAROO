@@ -2384,6 +2384,17 @@ void mon_main(frame_t *f)
     int was_tmp, was_bp;
 
     mon_busy = 1;
+    {
+        /* The reset button's NMI sets DMAOR's NMIF, which halts the CPU's
+           DMA: a transfer under way stopped where it was, and a game that
+           waits for it (Virtua Fighter 2, in its VBLANK handler and its main
+           loop) hung in the frames run after the button, and stopped there
+           every time. NMIF cleared (read as 1, then 0): the transfer goes on. */
+        u32 d = R32(0xFFFFFFB0u);
+
+        if (d & 2u)
+            R32(0xFFFFFFB0u) = d & ~2u;
+    }
     ubc_off();
     vbi_hook(f->vbr);
     if (f->type == 4 && rec_on)                     /* a store breakpoint: recorded, done, and on */
