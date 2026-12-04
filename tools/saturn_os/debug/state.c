@@ -685,10 +685,12 @@ static u32 pc_lit(u32 a)
    hand-over (the mailbox's address, then a constant function in high work
    RAM, then the 0x21000000 write that signals the slave) and by a return
    address into that function on the slave's stack (it was running it when
-   saved). Given back the same way. 1: given, 0: none found, -1: not taken. */
+   saved). Looked for before SSHON: the slave starting up pushes over the
+   top of its stack (0.69 looked after it, and a second load found nothing).
+   Given back the same way after SSHON. */
 static u32 sj_res, sj_func, sj_mbox, sj_tries;     /* for DEBUG.LOG: 0 no load yet, 1 none found, 2 given, 3 not taken */
 
-static int slave_job(void)
+static void slave_find(void)                        /* sets sj_func (0: none) and sj_mbox */
 {
     u32 entry = R32(0x26000250u), mbox = 0, func = 0, a, b, lit, k;
     int nf = 0;
@@ -697,14 +699,14 @@ static int slave_job(void)
     sj_func = sj_mbox = sj_tries = 0;
 
     if ((entry & 0x07F00000u) != 0x06000000u)
-        return 0;
+        return;
     entry |= 0x20000000u;
     for (a = entry; a < entry + 0x40 && !mbox; a += 2)   /* the idle loop: tst #$80 (ICF), then the mailbox */
         if (R16(a) == 0xC880u)
             for (k = 1; k <= 4 && !mbox; k++)
                 mbox = pc_lit(a + 2 * k);
     if (!mbox)
-        return 0;
+        return;
     for (a = 0x26000000u; a < 0x260FFFF0u; a += 2)
     {
         if (!(lit = pc_lit(a)) || !SAME_RAM(lit, mbox))
@@ -734,11 +736,17 @@ static int slave_job(void)
         func = lit;
         nf++;
     }
-    sj_func = func;
     sj_mbox = mbox;
-    if (nf != 1)
+    sj_func = nf == 1 ? func : 0;
+}
+
+static int slave_give(void)                         /* 1: given, 0: none found, -1: not taken */
+{
+    u32 mbox, func = sj_func, k;
+
+    if (!func)
         return 0;
-    mbox = (mbox & 0x07FFFFFFu) | 0x20000000u;
+    mbox = (sj_mbox & 0x07FFFFFFu) | 0x20000000u;
     for (k = 0; k < 2; k++)                         /* a job the state had waiting goes first */
     {
         u32 t;
@@ -971,8 +979,9 @@ static const char *st_load(frame_t *f, int n)
         mon_game_vbi = gvbi;                        /* the game's VBLANK handler, through this debugger's hook */
         R32(f->vbr + 0x100) = (u32)vbi_entry;
     }
+    slave_find();                                   /* before the slave's start-up writes over its stack */
     smpc_cmd(0x02);                                 /* SSHON: the slave starts at the game's slave entry, cache clear */
-    if (slave_job() < 0)
+    if (slave_give() < 0)
         return "LOADED, BUT THE SLAVE CPU DIDN'T TAKE ITS JOB";
     if (st_err)
         return "LOADED, BUT A SECTION FAILED TO READ";
