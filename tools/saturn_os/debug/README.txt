@@ -130,10 +130,12 @@ it waits in its idle loop for a job, so a job the game gave it once that
 never ends is given again: found by the game's own hand-over (the slave's
 mailbox, a fixed function, the 0x21000000 signal) and a return address into
 it on the slave's stack (looked at before the restart, which writes over
-it). Not taken, the slave is switched off and on again (twice at most):
-an SMPC command sent while a pad read was still going can be lost, and a
-lost SSHOFF left the slave busy with its old job. Pad reads are ended
-first now. DEBUG.LOG tells what the last load did. Virtua Fighter 2 starts the slave's command-list
+it). It isn't handed over through the mailbox: after some loads the slave
+sat in its idle loop and never saw the game's signal (0x21000000). The
+slave's entry points at a small routine in cart RAM while it starts, which
+puts the game's entry back and jumps into the job; if it hasn't run, the
+slave is switched off and on again (twice at most; pad reads are ended
+before each SMPC command). DEBUG.LOG tells what the last load did. Virtua Fighter 2 starts the slave's command-list
 loop at boot and waits each frame for it; without it a loaded state froze.
 
 Breakpoints are an invalid instruction written over the game's code while it

@@ -688,7 +688,7 @@ static u32 pc_lit(u32 a)
    saved). Looked for before SSHON: the slave starting up pushes over the
    top of its stack (0.69 looked after it, and a second load found nothing).
    Given back the same way after SSHON. */
-static u32 sj_res, sj_func, sj_mbox, sj_tries;     /* for DEBUG.LOG: 0 no load yet, 1 none found, 2 given, 3 not taken */
+static u32 sj_res, sj_func, sj_mbox, sj_tries;     /* for DEBUG.LOG: 0 no load yet, 1 none found, 2 started, 3 not */
 
 static void slave_find(void)                        /* sets sj_func (0: none) and sj_mbox */
 {
@@ -754,48 +754,64 @@ static void smpc_idle(void)
     }
 }
 
-static u32 slave_signal(u32 mbox)                   /* signal until the mailbox is taken: the tries (200: not) */
+/* The job is started without the mailbox: 0.69-0.72 put it there and
+   signalled the slave (0x21000000, its FRT input capture) as the game does,
+   but after some loads the slave sat in its idle loop and never saw the
+   signal (200 of them, two restarts: DEBUG.LOG). Now the slave's entry
+   (0x06000250) points at this routine in cart RAM while it starts: it puts
+   the game's entry back, sets the flag, masks interrupts as the idle loop
+   does, and jumps into the job. */
+static u32 sj_tramp[10];
+
+static void slave_prep(void)                        /* before SSHON */
 {
-    u32 t;
-
-    for (t = 0; t < 200 && R32(mbox); t++)          /* the slave may still be starting */
-    {
-        volatile u32 w;
-
-        R16(0x21000000u) = 0xFFFFu;
-        for (w = 0; w < 20000; w++)
-            ;
-    }
-    return t;
+    if (!sj_func)
+        return;
+    sj_tramp[0] = 0xE0F0400Eu;                      /* mov #-16,r0; ldc r0,sr */
+    sj_tramp[1] = 0xD103D204u;                      /* mov.l @(0x14),r1 (0x26000250); mov.l @(0x18),r2 (the entry) */
+    sj_tramp[2] = 0x2122D104u;                      /* mov.l r2,@r1; mov.l @(0x1C),r1 (the flag) */
+    sj_tramp[3] = 0x2112D004u;                      /* mov.l r1,@r1; mov.l @(0x20),r0 (the job) */
+    sj_tramp[4] = 0x402B0009u;                      /* jmp @r0; nop */
+    sj_tramp[5] = 0x26000250u;
+    sj_tramp[6] = R32(0x26000250u);
+    sj_tramp[7] = (u32)&sj_tramp[9] | 0x20000000u;
+    sj_tramp[8] = sj_func;
+    sj_tramp[9] = 0;
+    R32(0x26000250u) = (u32)sj_tramp | 0x20000000u;
 }
 
-static int slave_give(void)                         /* 1: given, 0: none found, -1: not taken */
+static int slave_give(void)                         /* after SSHON. 1: started, 0: none found, -1: not */
 {
-    u32 mbox, func = sj_func, r, t;
+    u32 r, t, entry = sj_tramp[6];
+    volatile u32 *flag = (volatile u32 *)((u32)&sj_tramp[9] | 0x20000000u);
 
-    if (!func)
+    if (!sj_func)
         return 0;
-    mbox = (sj_mbox & 0x07FFFFFFu) | 0x20000000u;
-    if (R32(mbox))                                  /* a job the state had waiting goes first */
-        sj_tries = slave_signal(mbox) << 12;
-    R32(mbox) = func;                               /* (dropped if it wasn't taken) */
     for (r = 0; r < 3; r++)
     {
-        if (r)                                      /* not taken: the slave off and on again */
+        if (r)                                      /* not started: the slave off and on again */
         {
             smpc_idle();
             smpc_cmd(0x03);
+            R32(0x26000250u) = (u32)sj_tramp | 0x20000000u;
             smpc_idle();
             smpc_cmd(0x02);
         }
-        t = slave_signal(mbox);
-        sj_tries = (sj_tries & 0x00FFF000u) | r << 24 | t;
-        if (!R32(mbox))
+        for (t = 0; t < 200 && !*flag; t++)
+        {
+            volatile u32 w;
+
+            for (w = 0; w < 20000; w++)
+                ;
+        }
+        sj_tries = r << 24 | t;
+        if (*flag)
         {
             sj_res = 2;
             return 1;
         }
     }
+    R32(0x26000250u) = entry;                       /* the game's entry back */
     sj_res = 3;
     return -1;
 }
@@ -1010,10 +1026,11 @@ static const char *st_load(frame_t *f, int n)
         R32(f->vbr + 0x100) = (u32)vbi_entry;
     }
     slave_find();                                   /* before the slave's start-up writes over its stack */
+    slave_prep();
     smpc_idle();
     smpc_cmd(0x02);                                /* SSHON: the slave starts at the game's slave entry, cache clear */
     if (slave_give() < 0)
-        return "LOADED, BUT THE SLAVE CPU DIDN'T TAKE ITS JOB";
+        return "LOADED, BUT THE SLAVE CPU DIDN'T START ITS JOB";
     if (st_err)
         return "LOADED, BUT A SECTION FAILED TO READ";
     if (sound && !m68k_ok)
