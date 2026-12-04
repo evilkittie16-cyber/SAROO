@@ -1176,9 +1176,11 @@ static u32  ms_hist[8];
 static u32  ms_pc[MEAS_PCS], ms_cnt[MEAS_PCS];
 static int  ms_started;
 
+static u32  dl_cd;                                  /* after a desktop load: CD block accesses still to note (see dl_note) */
+
 static int meas_on(void)
 {
-    return MEAS && !watch_on && !rec_on && !ubc_step && !(auto_slot && auto_vec);
+    return MEAS && !watch_on && !rec_on && !ubc_step && !(auto_slot && auto_vec) && !dl_cd;
 }
 
 static u32 frc(void)                                /* the FRT's counter (upper byte first: it latches the lower) */
@@ -1433,6 +1435,8 @@ int mon_rec_fast(const u32 *r, u32 pc)
                                                        came after that one's flags were cleared: Metal Slug's VDP1
                                                        set-up, stores two instructions apart, stopped the game) */
         return (ms_skip && (brcr & 0x8000)) ? meas_skip_end(brcr) : meas_trap(r, pc, brcr);
+    if (dl_cd && !rec_on)
+        return 0;                                   /* (a CD block access: noted by mon_main) */
     if (mon_busy || !(rec_on || rec_bg) || watch_on || ubc_step || !(brcr & 0x0080) || (pc & 1) || (nrec_writes & 63) == 63)
         return 0;
     if (!(pc >= 0x06000000u && pc < 0x06100000u) && !(pc >= 0x00200000u && pc < 0x00300000u) &&
@@ -1606,13 +1610,14 @@ static void screen_off(void)
    a crash). No note: those VBLANKs never came, or the reset button's NMI
    never reached the debugger. Not while CD data waits in the FIFO (a file
    call would drop it): counted, and said in the next one. */
-#define DL_NOTES    12
+#define DL_NOTES    32
 static u32  dl_on, dl_frames, dl_notes, dl_beat, dl_skipped;
-static const u16 dl_wait[3] = { 30, 60, 210 };
+static const u16 dl_wait[3] = { 1, 29, 270 };     /* VBLANKs: notes at 1, 30 and 300 */
+static u32  dl_cdpc[16], dl_ncd;                   /* the places the CD block was accessed from, noted */
 
 static void dl_note(const frame_t *f, const char *what)
 {
-    static char line[160];
+    static char line[256];
     st_file_fn w = (st_file_fn)SAROO_FN(0x0C);
     char *p = line;
     int i;
@@ -1642,6 +1647,12 @@ static void dl_note(const frame_t *f, const char *what)
     p = s_hex(p, SMPC_SF, 2);
     p = s_cpy(p, ", SCU IST ");
     p = s_hex(p, R32(0x25FE00A4u), 8);
+    p = s_cpy(p, ", R0-R5");
+    for (i = 0; i < 6; i++)
+    {
+        *p++ = ' ';
+        p = s_hex(p, f->r[i], 8);
+    }
     if (dl_skipped)
     {
         p = s_cpy(p, ", NOT WRITTEN BEFORE (CD DATA WAITING) ");
@@ -1932,6 +1943,13 @@ static void ubc_apply(void)
         BARB = 0x25F80000u;
         BAMRB = 0x200001FFu;                        /* 0x05F8/0x25F8, the first 0x200 bytes */
         BBRB = 0x0068;
+    }
+    else if (dl_cd && !rec_on)                      /* or: after a desktop load, CPU reads and writes of the CD block
+                                                       (0x25890000 registers, 0x25818000 data: one mask) */
+    {
+        BARB = 0x25890000u;
+        BAMRB = 0x2008FFFFu;
+        BBRB = 0x006C;
     }
     else if (auto_slot && auto_vec)                 /* or: a load from the desktop waiting, the game setting its own
                                                        VBLANK vector (vbi_entry counts the frames: hooked again) */
@@ -2772,6 +2790,23 @@ void mon_main(frame_t *f)
     }
     ubc_off();
     vbi_hook(f->vbr);
+    if (f->type == 12 && dl_cd && !rec_on && !watch_on && !(ubc_step && (brcr & 0x8000)))
+    {                                               /* after a desktop load: a CD block access (or one right after
+                                                       another, no flag), noted if from a new place */
+        u32 k;
+
+        for (k = 0; k < dl_ncd && dl_cdpc[k] != f->pc; k++)
+            ;
+        if (k == dl_ncd)
+        {
+            dl_cdpc[dl_ncd++] = f->pc;
+            dl_note(f, "CD BLOCK ACCESS");
+            dl_cd--;
+        }
+        ubc_apply();
+        mon_busy = 0;
+        return;
+    }
     if (dl_on && f->type != 12)                     /* after a load from the desktop: a note in saroo.log */
     {
         static const char *const ex[12] = { 0, 0, 0, 0, "ILLEGAL INSTRUCTION", 0, "SLOT ILLEGAL INSTRUCTION", 0, 0,
@@ -2959,6 +2994,8 @@ void mon_main(frame_t *f)
             dl_skipped = 0;
             dl_beat = 1;
             mon_rec_frames = dl_wait[0];
+            dl_cd = 16;                             /* and the first 16 places the CD block is accessed from */
+            dl_ncd = 0;
             screen_off();
             bps_insert();
             ubc_apply();
