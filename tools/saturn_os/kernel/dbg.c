@@ -176,7 +176,8 @@ int dbg_last_stop(char *buf, int size)
             {
                 p += jo_sprintf(p, "FRAMES %u (FIRST TRAP AT %u OF %u), TRAPS %u: VDP2 %u, SCU %u, VDP1 %u, BLOCK NOT KNOWN %u\r\n",
                                 n, m[1], m[0], tr, m[2], m[3], m[4], m[5]);
-                p += jo_sprintf(p, "PER FRAME: AVERAGE %u.%02u, MOST %u (FRAME %u)\r\n", avg / 100, avg % 100, m[6], m[7]);
+                p += jo_sprintf(p, "PER FRAME: AVERAGE %u.%02u, MOST %u (FRAME %u); %u TRAPS CAME RIGHT AFTER ANOTHER (NO MATCH FLAG)\r\n",
+                                avg / 100, avg % 100, m[6], m[7], m[86]);
                 p += jo_sprintf(p, "FRAMES BY TRAPS: NONE %u, 1-7 %u, 8-15 %u, 16-31 %u, 32-63 %u, 64-127 %u, 128-255 %u, 256+ %u\r\n",
                                 n > m[11] ? n - m[11] : 0, m[15], m[16], m[17], m[18], m[19], m[20], m[21]);
                 p += jo_sprintf(p, "TIME IN THE COUNTING CODE: %u FRT TICKS IN ALL, MOST IN ONE FRAME %u (CLOCK/%u: ABOUT %u US OF A 16683 US FRAME;\r\n"

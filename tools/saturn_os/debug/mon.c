@@ -77,7 +77,7 @@ typedef struct
                                                        VDP2 SCU VDP1 not known, most in a frame, its frame, most ticks
                                                        in a frame, ticks, TCR, frames with traps, places not kept, on now,
                                                        then 8 counts of frames by traps (0, 1-7, 8-15 ... 256+), 32 places
-                                                       (PC), their traps (block in bits 30-31), 2 spare */
+                                                       (PC), their traps (block in bits 30-31), traps without a match flag, spare */
 } snap_t;
 
 #define SNAP        ((volatile snap_t *)0x223BF000u)
@@ -1169,7 +1169,7 @@ static void rec_end(void)
 #define MEAS_PCS    32
 u32         mon_frames;                             /* VBLANK-INs (vbi_entry) */
 static u32  ms_first, ms_cur, ms_n, ms_t;           /* the first trap's frame; the current frame, its traps, its ticks */
-static u32  ms_tot[4], ms_max, ms_max_at, ms_tmax, ms_ticks, ms_busy, ms_other;
+static u32  ms_tot[4], ms_max, ms_max_at, ms_tmax, ms_ticks, ms_busy, ms_other, ms_dbl;
 static u32  ms_hist[8];
 static u32  ms_pc[MEAS_PCS], ms_cnt[MEAS_PCS];
 static int  ms_started;
@@ -1208,7 +1208,7 @@ static void ms_frame_end(void)
     ms_t = 0;
 }
 
-static int meas_class(const u32 *r, u32 pc)         /* 0 VDP2, 1 SCU, 3 not known */
+static int meas_class(const u32 *r, u32 pc)         /* 0 VDP2, 1 SCU, 2 VDP1, 3 not known */
 {
     int k;
 
@@ -1253,6 +1253,8 @@ static int meas_class(const u32 *r, u32 pc)         /* 0 VDP2, 1 SCU, 3 not know
             return 0;
         if (b == 0x05FE0000u)
             return 1;
+        if (b == 0x05D00000u)
+            return 2;
     }
     return 3;
 }
@@ -1273,6 +1275,8 @@ static int meas_trap(const u32 *r, u32 pc, u16 brcr)
         ms_frame_end();
         ms_cur = f;
     }
+    if (!(brcr & 0x8080))
+        ms_dbl++;                                   /* (its flags cleared by the last one's trap) */
     c = (brcr & 0x8000) ? 2 : meas_class(r, pc);
     ms_tot[c]++;
     ms_n++;
@@ -1317,6 +1321,7 @@ static void meas_snap(volatile u32 *m)
         m[22 + i] = ms_pc[i];
         m[54 + i] = ms_cnt[i];
     }
+    m[86] = ms_dbl;
 }
 
 /* From ubr_entry (crt.S), before anything else: a trap for a VDP2 register
@@ -1328,7 +1333,9 @@ int mon_rec_fast(const u32 *r, u32 pc)
     memo_t *d;
     u16 brcr = R16(0xFFFFFF78u);                    /* BRCR */
 
-    if (!mon_busy && meas_on() && (brcr & 0x8080))
+    if (!mon_busy && meas_on())                     /* (no match flag: a second write right after the last, whose trap
+                                                       came after that one's flags were cleared: Metal Slug's VDP1
+                                                       set-up, stores two instructions apart, stopped the game) */
         return meas_trap(r, pc, brcr);
     if (mon_busy || !(rec_on || rec_bg) || watch_on || ubc_step || !(brcr & 0x0080) || (pc & 1) || (nrec_writes & 63) == 63)
         return 0;
@@ -2618,7 +2625,7 @@ void mon_main(frame_t *f)
         mon_busy = 0;
         return;
     }
-    if (f->type == 12 && meas_on() && (brcr & 0x8080))
+    if (f->type == 12 && meas_on())
     {                                               /* (a trap count trap the fast path didn't take: on) */
         ubc_apply();
         mon_busy = 0;
