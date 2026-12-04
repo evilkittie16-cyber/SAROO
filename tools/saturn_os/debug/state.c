@@ -275,15 +275,32 @@ static int saroo_ok(void)
     return R16(0x25807000u) == 0x5253u && SAROO_FN(0x40) == 0x53523035u;
 }
 
+/* A file call fails now and then (the CD FIFO hand-shake with the SAROO's
+   MCU timing out: "LOAD FAILED (READ ERROR): STATE MIXED" on a state that
+   loads the next time). Each is tried 3 times. An append is written at the
+   offset it would land on, so a retried one can't land twice. */
+#define ST_TRIES 3
+static u32 st_wpos;                                 /* the file's length so far (st_save) */
+
 static int st_write(int off, const void *src, u32 len)    /* off -1: create; -2: append */
 {
     st_file_fn w = (st_file_fn)SAROO_FN(0x0C);
+    int k;
 
     if (st_err)
         return 0;
-    if (w(st_name, off, (int)len, (void *)src) != (int)len)
-        st_err = 1;
-    return !st_err;
+    if (off == -1)
+        st_wpos = 0;
+    else if (off == -2)
+        off = (int)st_wpos;
+    for (k = 0; k < ST_TRIES; k++)
+        if (w(st_name, off, (int)len, (void *)src) == (int)len)
+        {
+            st_wpos += len;
+            return 1;
+        }
+    st_err = 1;
+    return 0;
 }
 
 static u32 st_alloc(u32 n)                          /* in ST_BUF, cache-through, long-aligned */
@@ -537,15 +554,18 @@ static int st_read(const char *id, u32 from, u32 len, u32 dst)     /* len bytes 
 {
     st_file_fn r = (st_file_fn)SAROO_FN(0x08);
     const st_sec_t *s = st_find(id);
+    int k;
 
     if (st_err || !s || from + len > s->size)
     {
         st_err = 1;
         return 0;
     }
-    if (r(st_name, (int)(s->off + from), (int)len, (void *)dst) != (int)len)
-        st_err = 1;
-    return !st_err;
+    for (k = 0; k < ST_TRIES; k++)
+        if (r(st_name, (int)(s->off + from), (int)len, (void *)dst) == (int)len)
+            return 1;
+    st_err = 1;
+    return 0;
 }
 
 static void st_onchip(u32 c)                        /* the master's interrupt set-up and FRT, as saved (c: its 0x200 bytes) */
@@ -831,7 +851,9 @@ static const char *st_load(frame_t *f, int n)
     st_err = 0;
     st_bump = ST_BUF;
     st_h = (st_head_t *)st_alloc(sizeof(st_head_t));
-    if (r(st_name, 0, sizeof(st_head_t), st_h) != (int)sizeof(st_head_t) || R32(st_h->magic) != 0x53415453u ||
+    for (i = 0; i < ST_TRIES && r(st_name, 0, sizeof(st_head_t), st_h) != (int)sizeof(st_head_t); i++)
+        ;
+    if (i == ST_TRIES || R32(st_h->magic) != 0x53415453u ||
         st_h->version != 1)
         return "NO STATE IN THAT SLOT";
     for (i = 0; i < 31 && (HDR->game[i] || st_h->game[i]); i++)

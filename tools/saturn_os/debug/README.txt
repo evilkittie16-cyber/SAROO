@@ -98,6 +98,11 @@ SAROO's file calls refuse to run with one open) and saves (Virtua Fighter 2 keep
 a game's own End Data Transfer drops what's left too). Loading says so
 on its first Y.
 
+The SAROO's file calls fail now and then (a load once stopped half way:
+"READ ERROR: STATE MIXED"), so each read and write is tried 3 times; the
+parts of a save are written at their offsets, so a retried one can't land
+twice.
+
 Y twice loads the slot into the stopped game (same game only, checked by
 name), about 2 seconds; A then runs it. The slave and sound CPUs are
 switched off, the RAMs, VDP1/VDP2 RAM, colour RAM, sound RAM and the SCSP registers that read back written (the
