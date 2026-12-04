@@ -150,6 +150,17 @@ int dbg_last_stop(char *buf, int size)
         p += jo_sprintf(p, "CPU DMA 1: SAR %08X DAR %08X TCR %08X CHCR %08X\r\n", q[44], q[45], q[46], q[47]);
         p += jo_sprintf(p, "DMAOR %08X (NMIF %u, AE %u), SCU DSTA %08X, SCU DSP PPAF %08X\r\n",
                         q[48], (q[48] >> 1) & 1, (q[48] >> 2) & 1, q[49], q[50]);
+        /* after them: the last state load's slave job, the slave's mailbox and stack at the stop */
+        {
+            static const char *const res[4] = { "NO LOAD THIS GAME", "NONE FOUND", "GIVEN", "NOT TAKEN" };
+
+            p += jo_sprintf(p, "SLAVE JOB AT THE LAST LOAD: %s, FUNCTION %08X, MAILBOX %08X, TRIES %u+%u; MAILBOX NOW %08X\r\n",
+                            res[q[51] & 3], q[52], q[53], q[54] & 0xFFFF, q[54] >> 16, q[55]);
+            p += jo_sprintf(p, "SLAVE STACK 06000FC0:");
+            for (i = 0; i < 16; i++)
+                p += jo_sprintf(p, (i == 8) ? "\r\n                     %08X" : " %08X", q[59 + i]);
+            p += jo_sprintf(p, "\r\n");
+        }
     }
     p += jo_sprintf(p, "VDP2 REGISTERS AS PUT BACK (READ, RECORDED, FROM RAM OR THE COPY)\r\n");
     {

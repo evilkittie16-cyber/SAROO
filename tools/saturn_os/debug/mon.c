@@ -69,6 +69,8 @@ typedef struct
     u32  int_pc, int_sr;                            /* reset button: where the VBLANK interrupt came (the game's main loop) */
     u16  int_code[24];                              /* the code there, from int_pc - 16 */
     u32  dmac[11];                                  /* at the stop: CPU DMA SAR0 DAR0 TCR0 CHCR0 SAR1 DAR1 TCR1 CHCR1 DMAOR, SCU DSTA PPAF */
+    u32  slave[24];                                 /* the last load's slave job: result, function, mailbox, tries;
+                                                       at the stop: the mailbox, 3 spare, the slave's stack 0x06000FC0-0x06000FFF */
 } snap_t;
 
 #define SNAP        ((volatile snap_t *)0x223BF000u)
@@ -2305,6 +2307,13 @@ static void snapshot(const frame_t *f)
     s->dmac[8] = R32(0xFFFFFFB0u);                  /* DMAOR (NMIF: the reset button) */
     s->dmac[9] = R32(0x25FE007Cu);                  /* SCU DSTA: its DMA and DSP DMA busy */
     s->dmac[10] = R32(0x25FE0080u);                 /* SCU PPAF: its DSP running */
+    s->slave[0] = sj_res;                           /* the slave after a load (Virtua Fighter 2 froze waiting for it) */
+    s->slave[1] = sj_func;
+    s->slave[2] = sj_mbox;
+    s->slave[3] = sj_tries;
+    s->slave[4] = sj_mbox ? R32((sj_mbox & 0x07FFFFFFu) | 0x20000000u) : 0;
+    for (i = 0; i < 16; i++)
+        s->slave[8 + i] = R32(0x26000FC0u + (u32)i * 4);
     for (i = 0; i < 512; i++)                       /* 2 KB from 0x06000800 (the BIOS's interrupt code in RAM): BIOSINT.BIN */
         R32(0x223BF600u + (u32)i * 4) = R32(0x06000800u + (u32)i * 4);
     s->magic = SNAP_MAGIC;

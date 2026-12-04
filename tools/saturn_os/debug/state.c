@@ -686,10 +686,15 @@ static u32 pc_lit(u32 a)
    RAM, then the 0x21000000 write that signals the slave) and by a return
    address into that function on the slave's stack (it was running it when
    saved). Given back the same way. 1: given, 0: none found, -1: not taken. */
+static u32 sj_res, sj_func, sj_mbox, sj_tries;     /* for DEBUG.LOG: 0 no load yet, 1 none found, 2 given, 3 not taken */
+
 static int slave_job(void)
 {
     u32 entry = R32(0x26000250u), mbox = 0, func = 0, a, b, lit, k;
     int nf = 0;
+
+    sj_res = 1;
+    sj_func = sj_mbox = sj_tries = 0;
 
     if ((entry & 0x07F00000u) != 0x06000000u)
         return 0;
@@ -729,6 +734,8 @@ static int slave_job(void)
         func = lit;
         nf++;
     }
+    sj_func = func;
+    sj_mbox = mbox;
     if (nf != 1)
         return 0;
     mbox = (mbox & 0x07FFFFFFu) | 0x20000000u;
@@ -746,9 +753,14 @@ static int slave_job(void)
             for (w = 0; w < 20000; w++)
                 ;
         }
+        sj_tries += t << (k * 16);
         if (R32(mbox))
+        {
+            sj_res = 3;
             return -1;
+        }
     }
+    sj_res = 2;
     return 1;
 }
 
