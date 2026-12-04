@@ -665,6 +665,93 @@ static int sddrv_cdlev(void)
 }
 
 /* Loads slot n into the stopped game (f: its frame, replaced). Returns 0, or why not. */
+/* The literal a "mov.l @(disp,PC),Rn" at a loads, 0 if it isn't one. */
+static u32 pc_lit(u32 a)
+{
+    u16 op = R16(a);
+
+    if ((op & 0xF000u) != 0xD000u)
+        return 0;
+    return R32((((a + 4) & ~3u) + (op & 0xFFu) * 4) | 0x20000000u);
+}
+
+#define SAME_RAM(x, y) (((x) & 0x07FFFFFFu) == ((y) & 0x07FFFFFFu))
+
+/* The slave restarted at its entry waits in its idle loop for a job: SGL's
+   polls the FRT's input capture and calls what its mailbox holds. A job the
+   game gave it once that never returns is lost then: Virtua Fighter 2 starts
+   the slave's command-list loop (0605AC94) at boot and waits each frame for
+   it to catch up, so a loaded state froze there. Found by the game's own
+   hand-over (the mailbox's address, then a constant function in high work
+   RAM, then the 0x21000000 write that signals the slave) and by a return
+   address into that function on the slave's stack (it was running it when
+   saved). Given back the same way. 1: given, 0: none found, -1: not taken. */
+static int slave_job(void)
+{
+    u32 entry = R32(0x26000250u), mbox = 0, func = 0, a, b, lit, k;
+    int nf = 0;
+
+    if ((entry & 0x07F00000u) != 0x06000000u)
+        return 0;
+    entry |= 0x20000000u;
+    for (a = entry; a < entry + 0x40 && !mbox; a += 2)   /* the idle loop: tst #$80 (ICF), then the mailbox */
+        if (R16(a) == 0xC880u)
+            for (k = 1; k <= 4 && !mbox; k++)
+                mbox = pc_lit(a + 2 * k);
+    if (!mbox)
+        return 0;
+    for (a = 0x26000000u; a < 0x260FFFF0u; a += 2)
+    {
+        if (!(lit = pc_lit(a)) || !SAME_RAM(lit, mbox))
+            continue;
+        for (k = 1, lit = 0; k <= 3 && !lit; k++)
+        {
+            lit = pc_lit(a + 2 * k);
+            if ((lit & 0xFFF00001u) != 0x06000000u)
+                lit = 0;
+        }
+        if (!lit)
+            continue;
+        for (b = a + 2 * k; b < a + 16; b += 2)      /* then the signal */
+            if (pc_lit(b) == 0x21000000u)
+                break;
+        if (b >= a + 16)
+            continue;
+        for (b = 0x26000800u; b < 0x26001000u; b += 4)   /* the slave's stack: in it when saved? */
+        {
+            u32 r = R32(b);
+
+            if (r > lit && r < lit + 0x400)
+                break;
+        }
+        if (b >= 0x26001000u || lit == func)
+            continue;
+        func = lit;
+        nf++;
+    }
+    if (nf != 1)
+        return 0;
+    mbox = (mbox & 0x07FFFFFFu) | 0x20000000u;
+    for (k = 0; k < 2; k++)                         /* a job the state had waiting goes first */
+    {
+        u32 t;
+
+        if (k)
+            R32(mbox) = func;
+        for (t = 0; t < 200 && R32(mbox); t++)      /* the slave may still be starting */
+        {
+            volatile u32 w;
+
+            R16(0x21000000u) = 0xFFFFu;
+            for (w = 0; w < 20000; w++)
+                ;
+        }
+        if (R32(mbox))
+            return -1;
+    }
+    return 1;
+}
+
 static const char *st_load(frame_t *f, int n)
 {
     u32 i, buf, scsp, mon_vbi_old, gvbi;
@@ -873,6 +960,8 @@ static const char *st_load(frame_t *f, int n)
         R32(f->vbr + 0x100) = (u32)vbi_entry;
     }
     smpc_cmd(0x02);                                 /* SSHON: the slave starts at the game's slave entry, cache clear */
+    if (slave_job() < 0)
+        return "LOADED, BUT THE SLAVE CPU DIDN'T TAKE ITS JOB";
     if (st_err)
         return "LOADED, BUT A SECTION FAILED TO READ";
     if (sound && !m68k_ok)
