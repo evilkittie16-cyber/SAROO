@@ -1616,6 +1616,7 @@ static const u16 dl_wait[3] = { 1, 29, 270 };     /* VBLANKs: notes at 1, 30 and
 static u32  dl_cdpc[16], dl_ncd;                   /* the places the CD block was accessed from, noted */
 static u32  dl_cdn, dl_cdlast;                      /* CD block accesses since the load, the last one's place */
 static u32  dl_buf[4];                              /* the CD block's Get Buffer Size answer before the load (CR1-CR4) */
+static u32  auto_wait;                              /* VBLANKs the load waited for a quiet CD drive (see cd_quiet) */
 
 /* force: a note even with CD data waiting in the FIFO (0.82's notes stopped
    after the game's first CD read, the reset button's too: the SAROO refuses
@@ -1680,6 +1681,9 @@ static void dl_note(const frame_t *f, const char *what, int force)
             *p++ = ' ';
             p = s_hex(p, dl_buf[i], 4);
         }
+        p = s_cpy(p, ", WAITED ");
+        p = s_dec(p, (s32)auto_wait);
+        p = s_cpy(p, " VBLANKS FOR A QUIET CD DRIVE, BUFFERS EMPTIED");
     }
     if (dl_skipped)
     {
@@ -1694,6 +1698,38 @@ static void dl_note(const frame_t *f, const char *what, int force)
     if (fifo)
         st_cd_end();
     w("/SAROO/saroo.log", -2, (int)(p - line), line);
+}
+
+/* The game's VBLANK handler next, as vbi_entry would have gone on (a frame
+   for its rte built below the interrupt's, I=14), when a type 13 stop from
+   vbi_entry was only a note or a check. */
+static void vbi_into(frame_t *f)
+{
+    u32 sp = f->r[15] - 8;
+
+    R32(sp) = f->pc;
+    R32(sp + 4) = f->sr;
+    f->r[15] = sp;
+    f->pc = mon_game_vbi;
+    f->sr = (f->sr & 0x0Fu) | 0xE0u;
+}
+
+/* A load from the desktop waits for a quiet CD drive. At 300 VBLANKs Metal
+   Slug's boot was still reading the disc (10 sectors held in the CD block's
+   buffers): its level loaded over that froze the whole console a frame
+   later, the reset button too, every time; its loads in the game, over a
+   quiet drive, work. Quiet: the drive's periodic report (no command
+   answer in CR1-CR4) says pause, standby or playing an audio track, and
+   nothing waits in the FIFO. At most AUTO_WAIT more VBLANKs, then it loads
+   anyway. The buffers are emptied before the load (Reset Selector). */
+#define AUTO_WAIT   1800                            /* 30 seconds (auto_wait: with the notes) */
+
+static int cd_quiet(void)
+{
+    u16 c1 = CD_CR(0), s = (u16)((c1 >> 8) & 0x0Fu);
+
+    return (CD_HIRQ & 1) && (c1 & 0xF000u) == 0x2000u && !st_fifo() &&
+           (s == 1 || s == 2 || (s == 3 && !(CD_CR(1) & 0x4000u)));
 }
 
 static void put(int c, int r, const char *s, int pal)
@@ -2841,6 +2877,15 @@ void mon_main(frame_t *f)
         mon_busy = 0;
         return;
     }
+    if (f->type == 13 && auto_slot && !rec_on && auto_wait < AUTO_WAIT && !cd_quiet())
+    {                                               /* a load from the desktop: the CD drive still busy, the next VBLANK */
+        auto_wait++;
+        vbi_into(f);
+        mon_rec_frames = 1;
+        ubc_apply();
+        mon_busy = 0;
+        return;
+    }
     if (dl_on && f->type != 12)                     /* after a load from the desktop: a note in saroo.log */
     {
         static const char *const ex[12] = { 0, 0, 0, 0, "ILLEGAL INSTRUCTION", 0, "SLOT ILLEGAL INSTRUCTION", 0, 0,
@@ -2850,13 +2895,7 @@ void mon_main(frame_t *f)
                                  : (f->type < 12 && ex[f->type]) ? ex[f->type] : "EXCEPTION", 1);
         if (f->type == 13 && !rec_on && dl_beat)    /* only a note: on, into the game's VBLANK handler (as type 13 below) */
         {
-            u32 sp = f->r[15] - 8;
-
-            R32(sp) = f->pc;
-            R32(sp + 4) = f->sr;
-            f->r[15] = sp;
-            f->pc = mon_game_vbi;
-            f->sr = (f->sr & 0x0Fu) | 0xE0u;
+            vbi_into(f);
             mon_rec_frames = dl_beat < 3 ? dl_wait[dl_beat] : 0;
             if (++dl_beat > 3)
                 dl_beat = 0;
@@ -3022,6 +3061,7 @@ void mon_main(frame_t *f)
             if (cd_cmd(0x5000u, 0, 0, 0))           /* Get Buffer Size: the boot's sectors still held? (the first note) */
                 for (i = 0; i < 4; i++)
                     dl_buf[i] = CD_CR(i);
+            cd_cmd(0x4804u, 0, 0xFF00u, 0);         /* Reset Selector: every partition emptied (filters kept) */
         }
         sj_res = 0;
         e = st_load(f, n);

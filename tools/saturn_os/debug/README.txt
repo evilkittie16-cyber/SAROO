@@ -114,6 +114,14 @@ SLOT n FROM THE DESKTOP, loads the slot and runs on (an error stays on the
 STATE view). A game that sets its own VBLANK vector instead of the BIOS's
 would lose the count: channel B watches that vector until the load and the
 debugger hooks it again. The reset button before the load cancels it.
+After the 300 it waits (up to 30 seconds more) for a quiet CD drive: its
+periodic report says pause, standby or an audio track playing, nothing in
+the FIFO. Metal Slug at 300 was still reading the disc (10 sectors in the
+CD block's buffers), and its level loaded over that froze the console a
+frame later, the reset button too. The buffers are emptied (Reset Selector)
+before the load. For a while after a desktop load saroo.log gets notes
+(where the game was at 1, 30 and 300 VBLANKs, the reset button, crashes,
+the first 16 places the CD block is accessed from, the CD block's state).
 
 Trap cost (0.77, a measurement): the plan is to record every write to the
 registers that can't be read back (VDP2, VDP1, the SCU) from the game's
