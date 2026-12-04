@@ -1381,7 +1381,11 @@ static int meas_trap(const u32 *r, u32 pc, u16 brcr)
         brcr |= 0x0400;
     }
     R16(0xFFFFFF78u) = (u16)brcr;
-    k = ((frc() - t0) & 0xFFFFu) << (cks == 1 ? 2 : cks == 2 ? 4 : 0);    /* in clock/8 ticks */
+    k = (frc() - t0) & 0xFFFFu;
+    if (k >= 0x1000u)
+        k = 0;                                      /* (the counter cleared by a compare match meanwhile: Metal Slug's
+                                                       busiest frame came out at 17 ms) */
+    k <<= cks == 1 ? 2 : cks == 2 ? 4 : 0;          /* in clock/8 ticks */
     ms_t += k;
     ms_ticks += k;
     return 1;

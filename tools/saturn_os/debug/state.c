@@ -1095,6 +1095,10 @@ static const char *st_load(frame_t *f, int n)
     slave_prep();
     smpc_idle();
     smpc_cmd(0x02);                                /* SSHON: the slave starts at the game's slave entry, cache clear */
+    smpc_idle();
+    smpc_cmd(0x19);                                 /* RESENAB: the SMPC isn't loaded, and a game that switched the
+                                                       reset button off (loaded from the desktop in Metal Slug's boot:
+                                                       black, and reset did nothing) would keep it off */
     if (slave_give() < 0)
         return "LOADED, BUT THE SLAVE CPU DIDN'T START ITS JOB";
     if (st_err)
