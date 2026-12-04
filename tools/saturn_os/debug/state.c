@@ -740,36 +740,64 @@ static void slave_find(void)                        /* sets sj_func (0: none) an
     sj_func = nf == 1 ? func : 0;
 }
 
+/* The SMPC idle before a command: a pad read (the game's, or this
+   debugger's) with more data to come is ended. A command sent while it was
+   busy can be lost: a lost SSHOFF leaves the slave running the job it had,
+   so it never looks at its mailbox (0.71: "DIDN'T TAKE ITS JOB"). */
+static void smpc_idle(void)
+{
+    smpc_wait();
+    if (R8(0x20100061u) & 0x20)                     /* SR: more peripheral data */
+    {
+        SMPC_IREG(0) = 0x40;                        /* break */
+        smpc_wait();
+    }
+}
+
+static u32 slave_signal(u32 mbox)                   /* signal until the mailbox is taken: the tries (200: not) */
+{
+    u32 t;
+
+    for (t = 0; t < 200 && R32(mbox); t++)          /* the slave may still be starting */
+    {
+        volatile u32 w;
+
+        R16(0x21000000u) = 0xFFFFu;
+        for (w = 0; w < 20000; w++)
+            ;
+    }
+    return t;
+}
+
 static int slave_give(void)                         /* 1: given, 0: none found, -1: not taken */
 {
-    u32 mbox, func = sj_func, k;
+    u32 mbox, func = sj_func, r, t;
 
     if (!func)
         return 0;
     mbox = (sj_mbox & 0x07FFFFFFu) | 0x20000000u;
-    for (k = 0; k < 2; k++)                         /* a job the state had waiting goes first */
+    if (R32(mbox))                                  /* a job the state had waiting goes first */
+        sj_tries = slave_signal(mbox) << 12;
+    R32(mbox) = func;                               /* (dropped if it wasn't taken) */
+    for (r = 0; r < 3; r++)
     {
-        u32 t;
-
-        if (k)
-            R32(mbox) = func;
-        for (t = 0; t < 200 && R32(mbox); t++)      /* the slave may still be starting */
+        if (r)                                      /* not taken: the slave off and on again */
         {
-            volatile u32 w;
-
-            R16(0x21000000u) = 0xFFFFu;
-            for (w = 0; w < 20000; w++)
-                ;
+            smpc_idle();
+            smpc_cmd(0x03);
+            smpc_idle();
+            smpc_cmd(0x02);
         }
-        sj_tries += t << (k * 16);
-        if (R32(mbox))
+        t = slave_signal(mbox);
+        sj_tries = (sj_tries & 0x00FFF000u) | r << 24 | t;
+        if (!R32(mbox))
         {
-            sj_res = 3;
-            return -1;
+            sj_res = 2;
+            return 1;
         }
     }
-    sj_res = 2;
-    return 1;
+    sj_res = 3;
+    return -1;
 }
 
 static const char *st_load(frame_t *f, int n)
@@ -804,7 +832,9 @@ static const char *st_load(frame_t *f, int n)
        2's slave went on with its cache full of the code it had: loading its
        menu over a fight blacked the screen and even the reset button died.
        (0.58's freeze was the DMA controller, not this.) */
+    smpc_idle();
     smpc_cmd(0x03);                                 /* SSHOFF: the slave CPU */
+    smpc_idle();
     smpc_cmd(0x07);                                 /* SNDOFF: the sound CPU */
 
     st_read("HWRM", 0, 0x100000, 0x26000000u);      /* (cache-through: purged below) */
@@ -980,7 +1010,8 @@ static const char *st_load(frame_t *f, int n)
         R32(f->vbr + 0x100) = (u32)vbi_entry;
     }
     slave_find();                                   /* before the slave's start-up writes over its stack */
-    smpc_cmd(0x02);                                 /* SSHON: the slave starts at the game's slave entry, cache clear */
+    smpc_idle();
+    smpc_cmd(0x02);                                /* SSHON: the slave starts at the game's slave entry, cache clear */
     if (slave_give() < 0)
         return "LOADED, BUT THE SLAVE CPU DIDN'T TAKE ITS JOB";
     if (st_err)

@@ -154,8 +154,8 @@ int dbg_last_stop(char *buf, int size)
         {
             static const char *const res[4] = { "NO LOAD THIS GAME", "NONE FOUND", "GIVEN", "NOT TAKEN" };
 
-            p += jo_sprintf(p, "SLAVE JOB AT THE LAST LOAD: %s, FUNCTION %08X, MAILBOX %08X, TRIES %u+%u; MAILBOX NOW %08X\r\n",
-                            res[q[51] & 3], q[52], q[53], q[54] & 0xFFFF, q[54] >> 16, q[55]);
+            p += jo_sprintf(p, "SLAVE JOB AT THE LAST LOAD: %s, FUNCTION %08X, MAILBOX %08X, SIGNALS %u (OF 200), SLAVE RESTARTED %u MORE TIMES, %u FOR A JOB WAITING; MAILBOX NOW %08X\r\n",
+                            res[q[51] & 3], q[52], q[53], q[54] & 0xFFF, q[54] >> 24, (q[54] >> 12) & 0xFFF, q[55]);
             p += jo_sprintf(p, "SLAVE STACK 06000FC0:");
             for (i = 0; i < 16; i++)
                 p += jo_sprintf(p, (i == 8) ? "\r\n                     %08X" : " %08X", q[59 + i]);
