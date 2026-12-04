@@ -1614,22 +1614,29 @@ static void screen_off(void)
 static u32  dl_on, dl_frames, dl_notes, dl_beat, dl_skipped;
 static const u16 dl_wait[3] = { 1, 29, 270 };     /* VBLANKs: notes at 1, 30 and 300 */
 static u32  dl_cdpc[16], dl_ncd;                   /* the places the CD block was accessed from, noted */
+static u32  dl_cdn, dl_cdlast;                      /* CD block accesses since the load, the last one's place */
+static u32  dl_buf[4];                              /* the CD block's Get Buffer Size answer before the load (CR1-CR4) */
 
-static void dl_note(const frame_t *f, const char *what)
+/* force: a note even with CD data waiting in the FIFO (0.82's notes stopped
+   after the game's first CD read, the reset button's too: the SAROO refuses
+   a file call with a transfer open). The transfer is ended first, as the
+   game's own End Data Transfer would, and the note says so. */
+static void dl_note(const frame_t *f, const char *what, int force)
 {
-    static char line[256];
+    static char line[320];
     st_file_fn w = (st_file_fn)SAROO_FN(0x0C);
     char *p = line;
+    u32 fifo;
     int i;
 
     if (dl_notes >= DL_NOTES || !saroo_ok())
         return;
-    if (st_fifo())
+    fifo = st_fifo();
+    if (fifo && !force)
     {
         dl_skipped++;
         return;
     }
-    dl_notes++;
     p = s_cpy(p, "DEBUGGER: ");
     for (i = 0; i < 31 && HDR->game[i]; i++)
         *p++ = HDR->game[i];
@@ -1643,23 +1650,49 @@ static void dl_note(const frame_t *f, const char *what)
     p = s_hex(p, f->sr, 8);
     p = s_cpy(p, " PR ");
     p = s_hex(p, f->pr, 8);
-    p = s_cpy(p, ", SMPC SF ");
-    p = s_hex(p, SMPC_SF, 2);
-    p = s_cpy(p, ", SCU IST ");
-    p = s_hex(p, R32(0x25FE00A4u), 8);
     p = s_cpy(p, ", R0-R5");
     for (i = 0; i < 6; i++)
     {
         *p++ = ' ';
         p = s_hex(p, f->r[i], 8);
     }
+    p = s_cpy(p, ", SCU IST ");
+    p = s_hex(p, R32(0x25FE00A4u), 8);
+    p = s_cpy(p, ", CD HIRQ ");
+    p = s_hex(p, CD_HIRQ, 4);
+    p = s_cpy(p, " CR1-4");
+    for (i = 0; i < 4; i++)
+    {
+        *p++ = ' ';
+        p = s_hex(p, CD_CR(i), 4);
+    }
+    p = s_cpy(p, " FIFO ");
+    p = s_dec(p, (s32)fifo);
+    p = s_cpy(p, ", CD ACCESSES ");
+    p = s_dec(p, (s32)dl_cdn);
+    p = s_cpy(p, " LAST AT ");
+    p = s_hex(p, dl_cdlast, 8);
+    if (dl_notes == 0)
+    {
+        p = s_cpy(p, ", CD BUFFER BEFORE THE LOAD (GET BUFFER SIZE CR1-4)");
+        for (i = 0; i < 4; i++)
+        {
+            *p++ = ' ';
+            p = s_hex(p, dl_buf[i], 4);
+        }
+    }
     if (dl_skipped)
     {
-        p = s_cpy(p, ", NOT WRITTEN BEFORE (CD DATA WAITING) ");
+        p = s_cpy(p, ", NOTES NOT WRITTEN (CD DATA WAITING) ");
         p = s_dec(p, (s32)dl_skipped);
     }
+    if (fifo)
+        p = s_cpy(p, ", ITS CD TRANSFER ENDED FOR THIS NOTE");
     *p++ = '\r';
     *p++ = '\n';
+    dl_notes++;
+    if (fifo)
+        st_cd_end();
     w("/SAROO/saroo.log", -2, (int)(p - line), line);
 }
 
@@ -2795,13 +2828,14 @@ void mon_main(frame_t *f)
                                                        another, no flag), noted if from a new place */
         u32 k;
 
+        dl_cdn++;
+        dl_cdlast = f->pc;
         for (k = 0; k < dl_ncd && dl_cdpc[k] != f->pc; k++)
             ;
-        if (k == dl_ncd)
+        if (k == dl_ncd && dl_ncd < 16)
         {
             dl_cdpc[dl_ncd++] = f->pc;
-            dl_note(f, "CD BLOCK ACCESS");
-            dl_cd--;
+            dl_note(f, "CD BLOCK ACCESS", 0);
         }
         ubc_apply();
         mon_busy = 0;
@@ -2813,7 +2847,7 @@ void mon_main(frame_t *f)
                                             "ADDRESS ERROR", "DMA ADDRESS ERROR", "RESET BUTTON" };
 
         dl_note(f, f->type == 13 ? (rec_on ? "STOPPING AFTER THE RESET BUTTON'S FRAMES" : "RUNNING, VBLANK CAME")
-                                 : (f->type < 12 && ex[f->type]) ? ex[f->type] : "EXCEPTION");
+                                 : (f->type < 12 && ex[f->type]) ? ex[f->type] : "EXCEPTION", 1);
         if (f->type == 13 && !rec_on && dl_beat)    /* only a note: on, into the game's VBLANK handler (as type 13 below) */
         {
             u32 sp = f->r[15] - 8;
@@ -2982,6 +3016,13 @@ void mon_main(frame_t *f)
         draw(f);
         st_fifo_ok = 1;
         st_cd_end();                                /* (the game's CD transfer: the file calls refuse it open) */
+        {
+            int i;
+
+            if (cd_cmd(0x5000u, 0, 0, 0))           /* Get Buffer Size: the boot's sectors still held? (the first note) */
+                for (i = 0; i < 4; i++)
+                    dl_buf[i] = CD_CR(i);
+        }
         sj_res = 0;
         e = st_load(f, n);
         st_fifo_ok = 0;
@@ -2994,8 +3035,10 @@ void mon_main(frame_t *f)
             dl_skipped = 0;
             dl_beat = 1;
             mon_rec_frames = dl_wait[0];
-            dl_cd = 16;                             /* and the first 16 places the CD block is accessed from */
+            dl_cd = 1;                              /* and the CD block's accesses watched, the first 16 places noted */
             dl_ncd = 0;
+            dl_cdn = 0;
+            dl_cdlast = 0;
             screen_off();
             bps_insert();
             ubc_apply();
