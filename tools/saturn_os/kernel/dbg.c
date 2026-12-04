@@ -145,6 +145,11 @@ int dbg_last_stop(char *buf, int size)
             for (i = 0; i < 24; i++)
                 p += jo_sprintf(p, (i % 8 == 7) ? " %04X\r\n" : " %04X", c[i]);
         }
+        /* after the code (12 words): the CPU's DMA channels, DMAOR, the SCU's DSTA and PPAF */
+        p += jo_sprintf(p, "CPU DMA 0: SAR %08X DAR %08X TCR %08X CHCR %08X\r\n", q[40], q[41], q[42], q[43]);
+        p += jo_sprintf(p, "CPU DMA 1: SAR %08X DAR %08X TCR %08X CHCR %08X\r\n", q[44], q[45], q[46], q[47]);
+        p += jo_sprintf(p, "DMAOR %08X (NMIF %u, AE %u), SCU DSTA %08X, SCU DSP PPAF %08X\r\n",
+                        q[48], (q[48] >> 1) & 1, (q[48] >> 2) & 1, q[49], q[50]);
     }
     p += jo_sprintf(p, "VDP2 REGISTERS AS PUT BACK (READ, RECORDED, FROM RAM OR THE COPY)\r\n");
     {

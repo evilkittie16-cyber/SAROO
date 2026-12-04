@@ -68,6 +68,7 @@ typedef struct
     u32  ist, smpc_busy;                            /* at the stop: SCU interrupts waiting, SMPC busy (the game's pad read) */
     u32  int_pc, int_sr;                            /* reset button: where the VBLANK interrupt came (the game's main loop) */
     u16  int_code[24];                              /* the code there, from int_pc - 16 */
+    u32  dmac[11];                                  /* at the stop: CPU DMA SAR0 DAR0 TCR0 CHCR0 SAR1 DAR1 TCR1 CHCR1 DMAOR, SCU DSTA PPAF */
 } snap_t;
 
 #define SNAP        ((volatile snap_t *)0x223BF000u)
@@ -2299,6 +2300,11 @@ static void snapshot(const frame_t *f)
     s->int_sr = int_sr;
     for (i = 0; i < 24; i++)
         s->int_code[i] = (f->type == 13 && readable(int_pc - 16 + (u32)i * 2) && !(int_pc & 1)) ? CODE(int_pc - 16 + (u32)i * 2) : 0;
+    for (i = 0; i < 8; i++)                         /* the CPU's DMA channels (a game waiting for one: Virtua Fighter 2 after a load) */
+        s->dmac[i] = R32(0xFFFFFF80u + (u32)i * 4); /* SAR0 DAR0 TCR0 CHCR0, then channel 1 at 0xFFFFFF90 */
+    s->dmac[8] = R32(0xFFFFFFB0u);                  /* DMAOR (NMIF: the reset button) */
+    s->dmac[9] = R32(0x25FE007Cu);                  /* SCU DSTA: its DMA and DSP DMA busy */
+    s->dmac[10] = R32(0x25FE0080u);                 /* SCU PPAF: its DSP running */
     for (i = 0; i < 512; i++)                       /* 2 KB from 0x06000800 (the BIOS's interrupt code in RAM): BIOSINT.BIN */
         R32(0x223BF600u + (u32)i * 4) = R32(0x06000800u + (u32)i * 4);
     s->magic = SNAP_MAGIC;
