@@ -1596,6 +1596,62 @@ static void screen_off(void)
 
 #include "state.c"                                  /* save states (the STATE view) */
 
+/* After a load from the desktop Metal Slug showed its picture for a moment,
+   went black, and neither the reset button nor START did anything; switched
+   off, the last stop in cart RAM was gone. So for a while after such a load
+   the debugger leaves notes in /SAROO/saroo.log, which survives: where the
+   game was at 30, 90 and 300 VBLANKs after it (vbi_entry counts them as it
+   counts the frames after the reset button; the game's VBLANK handler runs
+   after the note), and every exception that reaches it (the reset button,
+   a crash). No note: those VBLANKs never came, or the reset button's NMI
+   never reached the debugger. Not while CD data waits in the FIFO (a file
+   call would drop it): counted, and said in the next one. */
+#define DL_NOTES    12
+static u32  dl_on, dl_frames, dl_notes, dl_beat, dl_skipped;
+static const u16 dl_wait[3] = { 30, 60, 210 };
+
+static void dl_note(const frame_t *f, const char *what)
+{
+    static char line[160];
+    st_file_fn w = (st_file_fn)SAROO_FN(0x0C);
+    char *p = line;
+    int i;
+
+    if (dl_notes >= DL_NOTES || !saroo_ok())
+        return;
+    if (st_fifo())
+    {
+        dl_skipped++;
+        return;
+    }
+    dl_notes++;
+    p = s_cpy(p, "DEBUGGER: ");
+    for (i = 0; i < 31 && HDR->game[i]; i++)
+        *p++ = HDR->game[i];
+    p = s_cpy(p, " AFTER THE DESKTOP LOAD, ");
+    p = s_dec(p, (s32)(mon_frames - dl_frames));
+    p = s_cpy(p, " VBLANKS: ");
+    p = s_cpy(p, what);
+    p = s_cpy(p, " AT ");
+    p = s_hex(p, f->pc, 8);
+    p = s_cpy(p, " SR ");
+    p = s_hex(p, f->sr, 8);
+    p = s_cpy(p, " PR ");
+    p = s_hex(p, f->pr, 8);
+    p = s_cpy(p, ", SMPC SF ");
+    p = s_hex(p, SMPC_SF, 2);
+    p = s_cpy(p, ", SCU IST ");
+    p = s_hex(p, R32(0x25FE00A4u), 8);
+    if (dl_skipped)
+    {
+        p = s_cpy(p, ", NOT WRITTEN BEFORE (CD DATA WAITING) ");
+        p = s_dec(p, (s32)dl_skipped);
+    }
+    *p++ = '\r';
+    *p++ = '\n';
+    w("/SAROO/saroo.log", -2, (int)(p - line), line);
+}
+
 static void put(int c, int r, const char *s, int pal)
 {
     volatile u16 *m = (volatile u16 *)(VRAM + MAP_OFF) + r * 64 + c + x0;
@@ -2716,6 +2772,30 @@ void mon_main(frame_t *f)
     }
     ubc_off();
     vbi_hook(f->vbr);
+    if (dl_on && f->type != 12)                     /* after a load from the desktop: a note in saroo.log */
+    {
+        static const char *const ex[12] = { 0, 0, 0, 0, "ILLEGAL INSTRUCTION", 0, "SLOT ILLEGAL INSTRUCTION", 0, 0,
+                                            "ADDRESS ERROR", "DMA ADDRESS ERROR", "RESET BUTTON" };
+
+        dl_note(f, f->type == 13 ? (rec_on ? "STOPPING AFTER THE RESET BUTTON'S FRAMES" : "RUNNING, VBLANK CAME")
+                                 : (f->type < 12 && ex[f->type]) ? ex[f->type] : "EXCEPTION");
+        if (f->type == 13 && !rec_on && dl_beat)    /* only a note: on, into the game's VBLANK handler (as type 13 below) */
+        {
+            u32 sp = f->r[15] - 8;
+
+            R32(sp) = f->pc;
+            R32(sp + 4) = f->sr;
+            f->r[15] = sp;
+            f->pc = mon_game_vbi;
+            f->sr = (f->sr & 0x0Fu) | 0xE0u;
+            mon_rec_frames = dl_beat < 3 ? dl_wait[dl_beat] : 0;
+            if (++dl_beat > 3)
+                dl_beat = 0;
+            ubc_apply();
+            mon_busy = 0;
+            return;
+        }
+    }
     if (f->type == 12 && auto_slot && !watch_on && !rec_on && !ubc_step && (brcr & 0x0080))
     {                                               /* the game set its VBLANK vector: hooked again above, on */
         ubc_apply();
@@ -2873,6 +2953,12 @@ void mon_main(frame_t *f)
         st_note("DESKTOP LOAD S", n, e);
         if (!e)
         {
+            dl_on = 1;                              /* notes in saroo.log for a while (see dl_note) */
+            dl_frames = mon_frames;
+            dl_notes = 0;
+            dl_skipped = 0;
+            dl_beat = 1;
+            mon_rec_frames = dl_wait[0];
             screen_off();
             bps_insert();
             ubc_apply();
