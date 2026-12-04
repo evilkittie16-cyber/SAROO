@@ -859,7 +859,7 @@ static void st_note(const char *what, int n, const char *msg)
     p = s_cpy(p, msg ? msg : "OK");
     p = s_cpy(p, ", RETRIES ");
     p = s_dec(p, (s32)st_retries);
-    if (what[0] == 'L')
+    if (what[0] == 'L' || what[0] == 'D')           /* a load (from the debugger or the desktop) */
     {
         static const char *const res[4] = { "-", "NONE FOUND", "STARTED", "DIDN'T START" };
 

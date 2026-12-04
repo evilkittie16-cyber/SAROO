@@ -57,7 +57,7 @@
 #include "snd.h"
 #include "dbg.h"
 
-#define VERSION     "0.75"
+#define VERSION     "0.76"
 
 /* screen: 320 or 352 x 224 or 240 (Settings), text cells of 8 x 8: up to 44 x 30 */
 #define COLS_MAX    44
@@ -1235,7 +1235,7 @@ static const char  *menu_items[N_MENUS][MENU_ITEMS] =
     { "ABOUT...", "SAROO MENU...", 0 },
     { "HARD DISK", "GAMES", "CD DRIVE", "SETTINGS", "CLOSE ALL", 0 },
     { "OPEN", "DELETE...", "NEW DIR", "PARENT", 0 },
-    { dbg_item[0], dbg_item[1], "DEBUG SETTINGS...", "LAST STOP...", 0 },
+    { dbg_item[0], dbg_item[1], "DEBUG SETTINGS...", "LAST STOP...", "LOAD STATE...", 0 },
 };
 static int          menu_open = -1;
 
@@ -1282,7 +1282,10 @@ static void draw_menu(void)
    lines and one or two buttons; while it is open nothing else takes clicks
    (B, C or its close box: the second button) */
 
-enum { REQ_NONE, REQ_DELETE, REQ_SAROO, REQ_SCREEN, REQ_ABOUT };
+enum { REQ_NONE, REQ_DELETE, REQ_SAROO, REQ_SCREEN, REQ_ABOUT, REQ_LOADST };
+static unsigned char st_have[4];                    /* REQ_LOADST: the game's save state slots with a file */
+static void load_state_req(void);
+static void load_state_slot(int i);
 static int          req_kind;
 static char         req_title[24], req_line[3][40], req_ok[12], req_cancel[12];
 
@@ -1335,7 +1338,15 @@ static void draw_req(void)
     put(W_REQ, p->c + 2, p->r, p->title, front() == W_REQ ? T_WHITE : T_BLACK);
     for (i = 0; i < 3; i++)
         put(W_REQ, p->c + 2, p->r + 2 + i, cut(req_line[i], p->cw - 4), T_BLACK);
-    gad_button(W_REQ, p->c + 1, p->r + p->ch - 2, req_ok, HIT_REQ, 0);
+    if (req_kind == REQ_LOADST)                     /* a button per slot (HIT_REQ + 2 + slot): only the saved ones answer */
+    {
+        static const char *const sn[4] = { "S1", "S2", "S3", "S4" };
+
+        for (i = 0; i < 4; i++)
+            gad_button(W_REQ, p->c + 1 + i * 5, p->r + p->ch - 2, sn[i], HIT_REQ + 2 + i, 0);
+    }
+    else
+        gad_button(W_REQ, p->c + 1, p->r + p->ch - 2, req_ok, HIT_REQ, 0);
     if (req_cancel[0])
         gad_button(W_REQ, p->c + p->cw - 3 - jo_strlen(req_cancel), p->r + p->ch - 2, req_cancel, HIT_REQ + 1, 0);
 }
@@ -2350,6 +2361,8 @@ static void menu_action(int m, int i)
             set_tab = 3;
             open_icon(I_SET);
         }
+        else if (i == 4)
+            load_state_req();
         else if (mounted && f_stat("/DEBUG.LOG", 0) == FR_OK)
             open_text("/DEBUG.LOG");
         else
@@ -2604,19 +2617,26 @@ static void save_os_return(void)
     OSRET[0] = OSRET_MAGIC;
 }
 
-static void boot_game(void)
+/* load_slot 1-4: the debugger (on for this boot even if it's off) loads that
+   save state once the game has set itself up (its CD drive, its screen) */
+static void boot_game(int load_slot)
 {
+    int dbg = (set_debug || load_slot) && level >= 5;
+
     wav_close();
     midi_close();
     mod_close();
     save_desktop();                                 /* (the player's window is still open: it comes back stopped) */
     save_state(1);
-    saroo_logf("Saturn OS %s: booting %s%s\n", VERSION, gname[gcur], set_debug && level >= 5 ? " with the debugger" : "");
+    if (load_slot)
+        saroo_logf("Saturn OS %s: booting %s with the debugger, loading state S%d\n", VERSION, gname[gcur], load_slot);
+    else
+        saroo_logf("Saturn OS %s: booting %s%s\n", VERSION, gname[gcur], dbg ? " with the debugger" : "");
     set_status("BOOTING...");
-    if (set_debug && level >= 5)
+    if (dbg)
     {
         save_os_return();                           /* RETURN TO DESKTOP comes straight back */
-        dbg_install(gname[gcur], set_dbgstart);     /* the firmware calls it as the game starts */
+        dbg_install(gname[gcur], set_dbgstart, load_slot);  /* the firmware calls it as the game starts */
     }
     else
     {
@@ -2635,6 +2655,76 @@ static void boot_game(void)
     if (mounted)
         f_unlink(DESKTOP_CFG);                      /* still here: nothing to come back to */
     set_status("BOOT FAILED");
+}
+
+/* Stage 3 of the save states: DEBUG, LOAD STATE... boots the game selected
+   in the Games drawer with the debugger, which loads the slot once the game
+   is set up. The files are on the SD card (/STATE/<game>.S1-S4, through the
+   SAROO's file calls), named as the debugger names them (state.c). */
+static void state_name(char *d, int slot)
+{
+    char *p = d, *s;
+    int i;
+
+    p += jo_sprintf(p, "/STATE/");
+    s = p;
+    for (i = 0; i < 31 && gname[gcur][i]; i++)      /* (the debugger gets the first 31) */
+    {
+        char c = gname[gcur][i];
+
+        if (c < 0x20 || c > 0x7E || c == '\\' || c == '/' || c == ':' || c == '*' || c == '?' || c == '"' ||
+            c == '<' || c == '>' || c == '|')
+            c = '_';
+        *p++ = c;
+    }
+    while (p > s && (p[-1] == ' ' || p[-1] == '.'))
+        p--;
+    if (p == s)
+        p += jo_sprintf(p, "GAME");
+    jo_sprintf(p, ".S%d", slot + 1);
+}
+
+static void load_state_req(void)
+{
+    static unsigned int head[4];
+    char name[64], l2[40], l3[40];
+    int i, any = 0;
+
+    if (level < 5)
+    {
+        set_status("THE DEBUGGER NEEDS SAROO API LEVEL 5");
+        return;
+    }
+    if (!win[W_GAMES].open || ngames <= 0 || gcur < 0 || gcur >= ngames)
+    {
+        set_status("OPEN GAMES AND SELECT A GAME FIRST");
+        return;
+    }
+    for (i = 0; i < 4; i++)
+    {
+        state_name(name, i);
+        st_have[i] = saroo_read_file(name, 0, 16, head) == 16 && head[0] == 0x53415453u;   /* "SATS" */
+        any |= st_have[i];
+    }
+    if (!any)
+    {
+        set_status("NO SAVE STATES FOR THAT GAME");
+        return;
+    }
+    jo_sprintf(l2, "S1 %s   S2 %s", st_have[0] ? "SAVED" : "EMPTY", st_have[1] ? "SAVED" : "EMPTY");
+    jo_sprintf(l3, "S3 %s   S4 %s", st_have[2] ? "SAVED" : "EMPTY", st_have[3] ? "SAVED" : "EMPTY");
+    req_open(REQ_LOADST, "LOAD STATE", cut(gname[gcur], 34), l2, l3, "S1   S2   S3   S4", "CANCEL");
+}
+
+static void load_state_slot(int i)
+{
+    if (!st_have[i])
+    {
+        set_status("THAT SLOT IS EMPTY");
+        return;
+    }
+    req_close();
+    boot_game(i + 1);
 }
 
 /* starts the OS again in place, in the screen mode just saved: the pixel clock
@@ -2972,6 +3062,8 @@ static void step(void)
             snd_click();
         if (h == HIT_REQ || h == HIT_REQ + 1)
             req_answer(h == HIT_REQ);
+        else if (req_kind == REQ_LOADST && h >= HIT_REQ + 2 && h < HIT_REQ + 6)
+            load_state_slot(h - HIT_REQ - 2);
         else if (h == HIT_CLOSE + W_REQ)
             req_answer(0);
         else if (h == HIT_TITLE + W_REQ)
@@ -3071,7 +3163,7 @@ static void step(void)
     {
         gcur = h - HIT_GAME;
         if (twice)
-            boot_game();
+            boot_game(0);
     }
     else if (h >= HIT_SET && h < HIT_SET + 24)
     {

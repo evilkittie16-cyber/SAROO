@@ -21,7 +21,7 @@
 #define SNAP_BASE   0x223BF000u
 #define SNAP_MAGIC  0x534E4150u                     /* 'SNAP' */
 
-void dbg_install(const char *game, int break_at_start)
+void dbg_install(const char *game, int break_at_start, int load_slot)
 {
     volatile unsigned int *dst = (volatile unsigned int *)DBG_BASE;
     const unsigned int *src = (const unsigned int *)dbgmon_bin;
@@ -31,7 +31,8 @@ void dbg_install(const char *game, int break_at_start)
     dst[0] = 0;
     for (i = 1; i < (DBGMON_SIZE + 3) / 4; i++)
         dst[i] = src[i];
-    dst[3] = break_at_start ? 1u : 0u;              /* flags */
+    dst[3] = (break_at_start ? 1u : 0u) |           /* flags: 1 break at start, bits 8-11 slot to load (1-4) */
+             ((load_slot >= 1 && load_slot <= 4) ? (unsigned int)load_slot << 8 : 0u);
     for (i = 0; i < 31 && game[i]; i++)
         name[i] = game[i];
     for (; i < 32; i++)

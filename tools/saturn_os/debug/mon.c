@@ -46,6 +46,8 @@ typedef struct
 
 #define HDR         ((volatile header_t *)0x22360000u)
 #define FLAG_START  1
+#define FLAG_LOAD(f) (((f) >> 8) & 15u)             /* slot + 1 to load once the game is set up (the OS's Games drawer) */
+#define AUTO_FRAMES 300                             /* VBLANKs from the game's first one: its CD and screen set up */
 
 /* the last stop, for the OS (DEBUG.LOG at its next start) */
 typedef struct
@@ -512,6 +514,7 @@ static u32  nrec_writes;                            /* traps taken */
 static u32  rec_win[(N_VREGS + 31) / 32];           /* recorded since the reset button was last pressed */
 static u32  src_of[N_VREGS];                        /* where in work RAM the game copies each one from (0: not seen) */
 static int  watch_on, ubc_step;                     /* (the user break controller's other uses) */
+static u32  auto_slot, auto_vec;                    /* a load from the desktop waiting: slot + 1; the VBLANK vector watched */
 static int  rec_on;                                 /* recording (a few frames after the reset button) */
 static int  rec_bg = 0;                             /* and in the background the rest of the time: off. Its traps slowed
                                                        Metal Slug's main loop enough that it missed frames (every other
@@ -1586,6 +1589,13 @@ static void ubc_apply(void)
         BAMRB = 0x200001FFu;                        /* 0x05F8/0x25F8, the first 0x200 bytes */
         BBRB = 0x0068;
     }
+    else if (auto_slot && auto_vec)                 /* or: a load from the desktop waiting, the game setting its own
+                                                       VBLANK vector (vbi_entry counts the frames: hooked again) */
+    {
+        BARB = auto_vec;
+        BAMRB = 0x20000003u;
+        BBRB = 0x0068;
+    }
     else
         BBRB = 0;
     mon_bg_on = !watch_on && !rec_on && rec_bg;     /* (vbi_entry turns it off for the VBLANK handler, vbi_exit on) */
@@ -2357,6 +2367,14 @@ void mon_install(u32 vbr)
     vbi_hook(vbr);                                  /* from the start: games set their screen up in their first VBLANKs
                                                        (Metal Slug: PRINA, SCRCTL, never again; at level 15 their traps
                                                        came after the handler, too late) */
+    auto_slot = FLAG_LOAD(HDR->flags);
+    if (auto_slot > ST_SLOTS)
+        auto_slot = 0;
+    if (auto_slot)                                  /* a load from the desktop: vbi_entry counts the frames, then a stop (type 13) */
+    {
+        auto_vec = vbr + 0x100;
+        mon_rec_frames = AUTO_FRAMES;
+    }
     ubc_apply();
 }
 
@@ -2409,6 +2427,14 @@ void mon_main(frame_t *f)
     }
     ubc_off();
     vbi_hook(f->vbr);
+    if (f->type == 12 && auto_slot && !watch_on && !rec_on && !ubc_step && (brcr & 0x0080))
+    {                                               /* the game set its VBLANK vector: hooked again above, on */
+        ubc_apply();
+        mon_busy = 0;
+        return;
+    }
+    if (f->type == 11 && auto_slot)                 /* the reset button before the load from the desktop: no load */
+        auto_slot = 0;
     if (f->type == 4 && rec_on)                     /* a store breakpoint: recorded, done, and on */
     {
         int i = sbp_find(f->pc);
@@ -2483,7 +2509,9 @@ void mon_main(frame_t *f)
         return;
     }
     rec_end();                                      /* stopping: no more recording, the store breakpoints out */
-    if (f->type == 11 || f->type == 13)
+    if (f->type == 13 && auto_slot)
+        why = "LOAD FROM THE DESKTOP";
+    else if (f->type == 11 || f->type == 13)
         why = "RESET BUTTON";
     else if (f->type == 4 && was_tmp)
         why = "STEP";
@@ -2529,6 +2557,36 @@ void mon_main(frame_t *f)
         cur = (int)((f->pc - dtop) / 2);
     if (!mtop)
         mtop = f->r[15] & ~7u;
+    if (f->type == 13 && auto_slot)                 /* the load from the desktop: the game is set up, the slot loaded, run on */
+    {
+        const char *e;
+        int n = (int)auto_slot - 1;
+        char *p;
+
+        auto_slot = 0;
+        view = 3;                                   /* (a failure is shown there) */
+        cur = n;
+        p = s_cpy(msg, "LOADING SLOT ");
+        *p++ = st_digit(n);
+        s_cpy(p, " FROM THE DESKTOP...");
+        draw(f);
+        st_fifo_ok = 1;
+        st_cd_end();                                /* (the game's CD transfer: the file calls refuse it open) */
+        sj_res = 0;
+        e = st_load(f, n);
+        st_fifo_ok = 0;
+        st_note("DESKTOP LOAD S", n, e);
+        if (!e)
+        {
+            screen_off();
+            bps_insert();
+            ubc_apply();
+            mon_busy = 0;
+            return;
+        }
+        s_cpy(msg, e);
+        dtop = (f->pc & ~1u) - 8;
+    }
     if (ui(f) == A_STEP)
         step_arm(f, M_STEP);                        /* the screen stays up */
     else

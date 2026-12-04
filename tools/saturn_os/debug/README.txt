@@ -104,6 +104,17 @@ parts of a save are written at their offsets, so a retried one can't land
 twice. Each save and load also leaves a line in /SAROO/saroo.log (the
 result, the retries, the slave's job), which survives switching off.
 
+Loading from the desktop: select the game in the Games drawer, then DEBUG,
+LOAD STATE... lists its slots; a slot boots the game with the debugger (on
+for that boot even if it's off) and the slot in the header's flags (bits
+8-11, slot + 1). The game first sets itself up (its CD drive, its screen):
+vbi_entry counts 300 of its VBLANKs (about 5 seconds), as it counts the
+frames after the reset button, then the debugger stops it, shows LOADING
+SLOT n FROM THE DESKTOP, loads the slot and runs on (an error stays on the
+STATE view). A game that sets its own VBLANK vector instead of the BIOS's
+would lose the count: channel B watches that vector until the load and the
+debugger hooks it again. The reset button before the load cancels it.
+
 A game hung with interrupts masked never reaches the VBLANK the reset
 button's recording waits for: press reset again and it stops at once.
 
