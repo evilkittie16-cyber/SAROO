@@ -88,8 +88,12 @@ back the 0s they read, which switched off Virtua Fighter 2's timer
 interrupts: no sound, matches never loaded. Now only a driver with no
 interrupt on is caught that way. The SCSP's DSP program is paused meanwhile:
 Virtua Fighter 2's DSP ring buffer is at the end of sound RAM and wrote over
-the routine),the SMPC, the CD block's registers, the backup RAM
-and the master CPU with its on-chip registers. Not the slave CPU (it keeps
+the routine),the SMPC, the CD block's registers, the backup RAM,
+the RAM cart if the SAROO gives the game one (its ID read at 0x24FFFFFF: 1 MB
+as two 512 KB banks, or 4 MB; loaded back only if the game has the same
+cart then. Metal Slug uses the 1 MB one: loaded from the desktop without it,
+over a fresh boot, it froze the whole console a frame later; its loads in
+the game had the cart as it was) and the master CPU with its on-chip registers. Not the slave CPU (it keeps
 running), nor the registers that can't be read back. The file layout is
 described at the top of state.c. Refused while the game has CD data waiting
 in the FIFO (a file call would drop it): the word count is shown and

@@ -360,12 +360,24 @@ static u32 vreg_how(u32 k)                          /* VD2R: how register k is k
     return 0;
 }
 
+/* The RAM cart the SAROO gives the game (its ID at the top of CS1, read
+   only: never written there), in MB: 1, 4, or 0 (none). Metal Slug uses
+   the 1 MB one; a state without it, loaded from the desktop over a fresh
+   boot, froze the whole console a frame later (its loads in the game kept
+   the cart as it was). Saved as CRT0/CRT1 (the two 512 KB banks) or CRT4. */
+static int cart_mb(void)
+{
+    u8 id = R8(0x24FFFFFFu);
+
+    return id == 0x5A ? 1 : id == 0x5C ? 4 : 0;
+}
+
 /* Saves the stopped game to slot n. Returns 0, or why not (a message). */
 static const char *st_save(const frame_t *f, int n)
 {
     u32 cpum, vd1r, vd1h, vd2r, cram, scur, scsp, vec, m68r, smpc, cdbl, bram;
     u32 i;
-    int fb2 = fb_swapped, sound;
+    int fb2 = fb_swapped, sound, cart = cart_mb();
 
     if (!saroo_ok())
         return "NO SAROO FILE CALLS";
@@ -484,6 +496,13 @@ static const char *st_save(const frame_t *f, int n)
     st_sec("CDBL", 12, 0x05890008u);
     st_sec("BRAM", 0x8000, 0x00180001u);
     st_sec("DBGI", sizeof(snap_t), 0x003BF000u);
+    if (cart == 1)
+    {
+        st_sec("CRT0", 0x80000, 0x02400000u);
+        st_sec("CRT1", 0x80000, 0x02600000u);
+    }
+    else if (cart == 4)
+        st_sec("CRT4", 0x400000, 0x02400000u);
 
     /* written in that order */
     st_write(-1, st_h, sizeof(st_head_t));
@@ -521,6 +540,13 @@ static const char *st_save(const frame_t *f, int n)
     st_write(-2, (void *)cdbl, 12);
     st_write(-2, (void *)bram, 0x8000);
     st_write(-2, (const void *)SNAP, sizeof(snap_t));
+    if (cart == 1)
+    {
+        st_write(-2, (void *)0x22400000u, 0x80000);
+        st_write(-2, (void *)0x22600000u, 0x80000);
+    }
+    else if (cart == 4)
+        st_write(-2, (void *)0x22400000u, 0x400000);
     m68k_release();
     if (st_err)
         return "SAVE FAILED: IS THERE A /STATE FOLDER?";
@@ -921,6 +947,13 @@ static const char *st_load(frame_t *f, int n)
 
     st_read("HWRM", 0, 0x100000, 0x26000000u);      /* (cache-through: purged below) */
     st_read("LWRM", 0, 0x100000, 0x20200000u);
+    if (st_find("CRT0") && cart_mb() == 1)          /* the RAM cart, if the state and the game both have it */
+    {
+        st_read("CRT0", 0, 0x80000, 0x22400000u);
+        st_read("CRT1", 0, 0x80000, 0x22600000u);
+    }
+    else if (st_find("CRT4") && cart_mb() == 4)
+        st_read("CRT4", 0, 0x400000, 0x22400000u);
     st_read("VD1V", 0, 0x80000, 0x25C00000u);
     save_cmd0 = R16(VDP1_CMD0);                     /* put back on run; hidden while the debugger is up */
     R16(VDP1_CMD0) = (u16)(save_cmd0 | 0x8000u);
