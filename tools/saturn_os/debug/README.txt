@@ -126,6 +126,15 @@ break unit has another use (a watch, the frames after the reset button, a
 step in ROM, a load from the desktop waiting). DEBUG.LOG's TRAP COST part:
 frames, traps by block, per frame (average, most, how many frames by
 count), the time, and the 32 busiest places. MEAS in mon.c turns it off.
+Metal Slug (0.78) copies its VDP2 register buffer into the registers every
+frame in its VBLANK handler, about 96 words in one loop: a trap each, about
+25 us, and its VDP1 frame buffer change after them came too late (a broken
+line, leftovers of the last frame). So a trap in a short loop (a backward
+bt/bf, no other branch, a store to the watched registers) turns channel B
+off and channel A traps after the loop's exit instruction, where channel B
+comes on again: two traps a copy. A second trap with no match flag (it came
+after the last one cleared them) is counted, not a stop. The time is summed
+in clock/8 ticks whatever the game sets the FRT to.
 
 A game hung with interrupts masked never reaches the VBLANK the reset
 button's recording waits for: press reset again and it stops at once.

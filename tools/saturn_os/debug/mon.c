@@ -73,11 +73,13 @@ typedef struct
     u32  dmac[11];                                  /* at the stop: CPU DMA SAR0 DAR0 TCR0 CHCR0 SAR1 DAR1 TCR1 CHCR1 DMAOR, SCU DSTA PPAF */
     u32  slave[24];                                 /* the last load's slave job: result, function, mailbox, tries;
                                                        at the stop: the mailbox, 3 spare, the slave's stack 0x06000FC0-0x06000FFF */
-    u32  meas[88];                                  /* the trap count (see meas_trap): frames, first trap's frame, traps
+    u32  meas[92];                                 /* the trap count (see meas_trap): frames, first trap's frame, traps
                                                        VDP2 SCU VDP1 not known, most in a frame, its frame, most ticks
                                                        in a frame, ticks, TCR, frames with traps, places not kept, on now,
                                                        then 8 counts of frames by traps (0, 1-7, 8-15 ... 256+), 32 places
-                                                       (PC), their traps (block in bits 30-31), traps without a match flag, spare */
+                                                       (PC), their traps (block in bits 30-31), traps without a match flag, copy
+                                                       loops skipped, their ends seen, the exit waited for at the stop, 2 spare;
+                                                       ticks in clock/8 ticks */
 } snap_t;
 
 #define SNAP        ((volatile snap_t *)0x223BF000u)
@@ -1208,61 +1210,134 @@ static void ms_frame_end(void)
     ms_t = 0;
 }
 
+static int store_class(u16 o, const u32 *r)         /* a store's block from its base register: 0 VDP2, 1 SCU, 2 VDP1,
+                                                       3 elsewhere; -1: not a store */
+{
+    u32 b;
+
+    switch (o >> 12)
+    {
+    case 0x2:                                       /* mov.x Rm,@Rn / @-Rn */
+        if ((o & 15) == 3 || (o & 15) > 6)
+            return -1;
+        b = r[(o >> 8) & 15];
+        break;
+    case 0x0:                                       /* mov.x Rm,@(R0,Rn) */
+        if ((o & 15) < 4 || (o & 15) > 6)
+            return -1;
+        b = r[(o >> 8) & 15];
+        break;
+    case 0x1:                                       /* mov.l Rm,@(disp,Rn) */
+        b = r[(o >> 8) & 15];
+        break;
+    case 0x8:                                       /* mov.b/w R0,@(disp,Rn) */
+        if (o & 0x0E00)
+            return -1;
+        b = r[(o >> 4) & 15];
+        break;
+    case 0xC:                                       /* mov.x R0,@(disp,GBR) */
+        if ((o & 0x0F00) > 0x0200)
+            return -1;
+        b = r[16];
+        break;
+    default:
+        return -1;
+    }
+    b &= 0x0FFF0000u;
+    if (b == 0x05F80000u)
+        return 0;
+    if (b == 0x05FE0000u)
+        return 1;
+    if (b == 0x05D00000u)
+        return 2;
+    return 3;
+}
+
 static int meas_class(const u32 *r, u32 pc)         /* 0 VDP2, 1 SCU, 2 VDP1, 3 not known */
 {
-    int k;
+    int k, c;
 
     for (k = 1; k <= 6; k++)
     {
-        u32 a = pc - (u32)k * 2, b;
-        u16 o;
+        u32 a = pc - (u32)k * 2;
 
         if (a >= 0xFFFFFE00u || !readable(a))
             break;
-        o = CODE(a);
-        switch (o >> 12)
-        {
-        case 0x2:                                   /* mov.x Rm,@Rn / @-Rn */
-            if ((o & 15) == 3 || (o & 15) > 6)
-                continue;
-            b = r[(o >> 8) & 15];
-            break;
-        case 0x0:                                   /* mov.x Rm,@(R0,Rn) */
-            if ((o & 15) < 4 || (o & 15) > 6)
-                continue;
-            b = r[(o >> 8) & 15];
-            break;
-        case 0x1:                                   /* mov.l Rm,@(disp,Rn) */
-            b = r[(o >> 8) & 15];
-            break;
-        case 0x8:                                   /* mov.b/w R0,@(disp,Rn) */
-            if (o & 0x0E00)
-                continue;
-            b = r[(o >> 4) & 15];
-            break;
-        case 0xC:                                   /* mov.x R0,@(disp,GBR) */
-            if ((o & 0x0F00) > 0x0200)
-                continue;
-            b = r[16];
-            break;
-        default:
-            continue;
-        }
-        b &= 0x0FFF0000u;
-        if (b == 0x05F80000u)
-            return 0;
-        if (b == 0x05FE0000u)
-            return 1;
-        if (b == 0x05D00000u)
-            return 2;
+        c = store_class(CODE(a), r);
+        if (c >= 0 && c < 3)
+            return c;
     }
     return 3;
 }
 
+/* A copy loop (Metal Slug's VDP2 registers, 96 words every frame from its
+   buffer in work RAM, in its VBLANK handler: each a trap, its frame buffer
+   change came too late and the picture broke): the trap lands in a short
+   loop, closed by a backward bt/bf (/s), with no other branch in it and a
+   store to the watched registers. Channel B goes off and channel A traps
+   after the loop's exit instruction, where channel B comes on again: two
+   traps instead of one a word. The exit (0: not such a loop); *cls: the
+   store's block. Work RAM only (the code is read). */
+#define LOOP_MAX    24                              /* instructions, at most, in the loop */
+static u32  ms_skip, ms_skips, ms_skip_ends;        /* the loop's exit being waited for; loops skipped, their ends seen */
+
+static u32 loop_exit(const u32 *r, u32 pc, int *cls)
+{
+    u32 b;
+
+    if ((pc & 1) || (!(pc >= 0x06000000u && pc < 0x06100000u) && !(pc >= 0x26000000u && pc < 0x26100000u) &&
+                     !(pc >= 0x00200000u && pc < 0x00300000u) && !(pc >= 0x20200000u && pc < 0x20300000u)))
+        return 0;
+    for (b = pc - 2; b < pc + 2 * LOOP_MAX; b += 2)
+    {
+        u16 o = CODE(b);
+
+        if ((o & 0xF900) == 0x8900)                 /* bt, bf, bt/s, bf/s */
+        {
+            s32 d = (s32)(signed char)(o & 0xFF);
+            u32 t = b + 4 + (u32)(d * 2), e = b + ((o & 0x0400) ? 4u : 2u), a;
+            int c = -1, x;
+
+            if (d >= 0 || t > pc || b - t > 2u * LOOP_MAX || pc >= e)
+                return 0;
+            for (a = t; a < e; a += 2)
+            {
+                u16 q = CODE(a);
+
+                if (a != b && (delayed_branch(q) || (q & 0xF900) == 0x8900 || q == 0x001B))
+                    return 0;                       /* another way out (or sleep) */
+                x = store_class(q, r);
+                if (x >= 0 && x < 3)
+                    c = x;
+            }
+            if (c < 0)
+                return 0;
+            *cls = c;
+            return e;
+        }
+        if (delayed_branch(o) || o == 0x001B)
+            return 0;
+    }
+    return 0;
+}
+
+static int meas_skip_end(u16 brcr)                  /* after the loop: channel A on VDP1's registers again, channel B on */
+{
+    ms_skip = 0;
+    ms_skip_ends++;
+    R32(0xFFFFFF40u) = 0x25D00000u;                 /* BARA, BAMRA, BBRA */
+    R32(0xFFFFFF44u) = 0x2000001Fu;
+    R16(0xFFFFFF48u) = 0x0068;
+    R16(0xFFFFFF68u) = 0x0068;                      /* BBRB */
+    R16(0xFFFFFF78u) = (u16)(brcr & ~0xC4C0u);      /* flags cleared, channel A before the instruction again */
+    return 1;
+}
+
 static int meas_trap(const u32 *r, u32 pc, u16 brcr)
 {
-    u32 t0 = frc(), f = mon_frames, k;
-    int c, i;
+    u32 t0 = frc(), f = mon_frames, k, e;
+    u32 cks = R8(0xFFFFFE16u) & 3;                  /* TCR: the FRT's clock, which the game may change (Metal Slug: /8, then /128) */
+    int c, i, lc = 3;
 
     if (!ms_started)
     {
@@ -1278,6 +1353,9 @@ static int meas_trap(const u32 *r, u32 pc, u16 brcr)
     if (!(brcr & 0x8080))
         ms_dbl++;                                   /* (its flags cleared by the last one's trap) */
     c = (brcr & 0x8000) ? 2 : meas_class(r, pc);
+    e = (brcr & 0x8000) ? 0 : loop_exit(r, pc, &lc);
+    if (e && c == 3)
+        c = lc;
     ms_tot[c]++;
     ms_n++;
     for (i = 0; i < MEAS_PCS && ms_pc[i] && ms_pc[i] != pc; i++)
@@ -1291,8 +1369,19 @@ static int meas_trap(const u32 *r, u32 pc, u16 brcr)
         ms_pc[i] = pc;
         ms_cnt[i] = 1 | (u32)c << 30;
     }
-    R16(0xFFFFFF78u) = (u16)(brcr & ~0xC0C0u);      /* both channels' match flags cleared: armed again */
-    k = (frc() - t0) & 0xFFFFu;
+    brcr &= ~0xC0C0u;                               /* both channels' match flags cleared: armed again */
+    if (e)                                          /* a copy loop: skipped to its exit */
+    {
+        ms_skip = e;
+        ms_skips++;
+        R16(0xFFFFFF68u) = 0;                       /* BBRB: channel B off */
+        R32(0xFFFFFF40u) = e;                       /* channel A: after the exit instruction is fetched */
+        R32(0xFFFFFF44u) = 0;
+        R16(0xFFFFFF48u) = 0x0054;
+        brcr |= 0x0400;
+    }
+    R16(0xFFFFFF78u) = (u16)brcr;
+    k = ((frc() - t0) & 0xFFFFu) << (cks == 1 ? 2 : cks == 2 ? 4 : 0);    /* in clock/8 ticks */
     ms_t += k;
     ms_ticks += k;
     return 1;
@@ -1322,6 +1411,9 @@ static void meas_snap(volatile u32 *m)
         m[54 + i] = ms_cnt[i];
     }
     m[86] = ms_dbl;
+    m[87] = ms_skips;
+    m[88] = ms_skip_ends;
+    m[89] = ms_skip;
 }
 
 /* From ubr_entry (crt.S), before anything else: a trap for a VDP2 register
@@ -1336,7 +1428,7 @@ int mon_rec_fast(const u32 *r, u32 pc)
     if (!mon_busy && meas_on())                     /* (no match flag: a second write right after the last, whose trap
                                                        came after that one's flags were cleared: Metal Slug's VDP1
                                                        set-up, stores two instructions apart, stopped the game) */
-        return meas_trap(r, pc, brcr);
+        return (ms_skip && (brcr & 0x8000)) ? meas_skip_end(brcr) : meas_trap(r, pc, brcr);
     if (mon_busy || !(rec_on || rec_bg) || watch_on || ubc_step || !(brcr & 0x0080) || (pc & 1) || (nrec_writes & 63) == 63)
         return 0;
     if (!(pc >= 0x06000000u && pc < 0x06100000u) && !(pc >= 0x00200000u && pc < 0x00300000u) &&
@@ -1756,6 +1848,7 @@ static void ubc_apply(void)
     }
     else if (meas_on())                             /* or: the trap count, any CPU write to VDP1's registers */
     {
+        ms_skip = 0;                                /* (a copy loop being skipped: forgotten, channel B on) */
         BARA = 0x25D00000u;
         BAMRA = 0x2000001Fu;
         BBRA = 0x0068;
