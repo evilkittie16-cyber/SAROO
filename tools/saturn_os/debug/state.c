@@ -281,6 +281,7 @@ static int saroo_ok(void)
    offset it would land on, so a retried one can't land twice. */
 #define ST_TRIES 3
 static u32 st_wpos;                                 /* the file's length so far (st_save) */
+static u32 st_retries;                              /* failed file calls tried again (this save or load) */
 
 static int st_write(int off, const void *src, u32 len)    /* off -1: create; -2: append */
 {
@@ -293,7 +294,7 @@ static int st_write(int off, const void *src, u32 len)    /* off -1: create; -2:
         st_wpos = 0;
     else if (off == -2)
         off = (int)st_wpos;
-    for (k = 0; k < ST_TRIES; k++)
+    for (k = 0; k < ST_TRIES; k++, st_retries++)
         if (w(st_name, off, (int)len, (void *)src) == (int)len)
         {
             st_wpos += len;
@@ -373,6 +374,7 @@ static const char *st_save(const frame_t *f, int n)
     st_fifo_ok = 0;
     st_make_name(n);
     st_err = 0;
+    st_retries = 0;
     st_bump = ST_BUF;
     st_h = (st_head_t *)st_alloc(sizeof(st_head_t));
     memset(st_h, 0, sizeof(st_head_t));
@@ -561,7 +563,7 @@ static int st_read(const char *id, u32 from, u32 len, u32 dst)     /* len bytes 
         st_err = 1;
         return 0;
     }
-    for (k = 0; k < ST_TRIES; k++)
+    for (k = 0; k < ST_TRIES; k++, st_retries++)
         if (r(st_name, (int)(s->off + from), (int)len, (void *)dst) == (int)len)
             return 1;
     st_err = 1;
@@ -836,6 +838,47 @@ static int slave_give(void)                         /* after SSHON. 1: started, 
     return -1;
 }
 
+/* One line in /SAROO/saroo.log after each save and load: the debugger's own
+   record at 0x223BF000 is gone if the console has to be switched off (a
+   game that hung after a load, the reset button dead too). */
+static void st_note(const char *what, int n, const char *msg)
+{
+    static char line[192];
+    st_file_fn w = (st_file_fn)SAROO_FN(0x0C);
+    char *p = s_cpy(line, "DEBUGGER: ");
+    int i;
+
+    if (!saroo_ok())
+        return;
+    for (i = 0; i < 31 && HDR->game[i]; i++)
+        *p++ = HDR->game[i];
+    *p++ = ' ';
+    p = s_cpy(p, what);
+    *p++ = st_digit(n);
+    p = s_cpy(p, ": ");
+    p = s_cpy(p, msg ? msg : "OK");
+    p = s_cpy(p, ", RETRIES ");
+    p = s_dec(p, (s32)st_retries);
+    if (what[0] == 'L')
+    {
+        static const char *const res[4] = { "-", "NONE FOUND", "STARTED", "DIDN'T START" };
+
+        p = s_cpy(p, ", SLAVE JOB ");
+        p = s_cpy(p, res[sj_res & 3]);
+        if (sj_res >= 2)
+        {
+            p = s_cpy(p, " (WAITED ");
+            p = s_dec(p, (s32)(sj_tries & 0xFFFu));
+            p = s_cpy(p, ", RESTARTS ");
+            p = s_dec(p, (s32)(sj_tries >> 24));
+            *p++ = ')';
+        }
+    }
+    *p++ = '\r';
+    *p++ = '\n';
+    w("/SAROO/saroo.log", -2, (int)(p - line), line);
+}
+
 static const char *st_load(frame_t *f, int n)
 {
     u32 i, buf, scsp, mon_vbi_old, gvbi;
@@ -849,6 +892,7 @@ static const char *st_load(frame_t *f, int n)
     st_fifo_ok = 0;
     st_make_name(n);
     st_err = 0;
+    st_retries = 0;
     st_bump = ST_BUF;
     st_h = (st_head_t *)st_alloc(sizeof(st_head_t));
     for (i = 0; i < ST_TRIES && r(st_name, 0, sizeof(st_head_t), st_h) != (int)sizeof(st_head_t); i++)

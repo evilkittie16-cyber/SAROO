@@ -101,7 +101,11 @@ on its first Y.
 The SAROO's file calls fail now and then (a load once stopped half way:
 "READ ERROR: STATE MIXED"), so each read and write is tried 3 times; the
 parts of a save are written at their offsets, so a retried one can't land
-twice.
+twice. Each save and load also leaves a line in /SAROO/saroo.log (the
+result, the retries, the slave's job), which survives switching off.
+
+A game hung with interrupts masked never reaches the VBLANK the reset
+button's recording waits for: press reset again and it stops at once.
 
 Y twice loads the slot into the stopped game (same game only, checked by
 name), about 2 seconds; A then runs it. The slave and sound CPUs are

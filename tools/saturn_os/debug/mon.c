@@ -2127,6 +2127,7 @@ static int ui(frame_t *f)
             draw(f);
             e = st_save(f, cur);
             st_fifo_ok = 0;
+            st_note("SAVE S", cur, e);
             if (e)
                 s_cpy(msg, e);
             else
@@ -2161,8 +2162,10 @@ static int ui(frame_t *f)
             st_cd_end();
             s_cpy(msg, "LOADING... (ABOUT 2 SECONDS)");
             draw(f);
+            sj_res = 0;
             e = st_load(f, cur);
             st_fifo_ok = 0;
+            st_note("LOAD S", cur, e);
             if (e)
                 s_cpy(msg, e);
             else
