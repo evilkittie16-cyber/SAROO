@@ -873,6 +873,7 @@ static void st_note(const char *what, int n, const char *msg)
     st_file_fn w = (st_file_fn)SAROO_FN(0x0C);
     char *p = s_cpy(line, "DEBUGGER: ");
     int i;
+    u32 k;
 
     if (!saroo_ok())
         return;
@@ -900,6 +901,20 @@ static void st_note(const char *what, int n, const char *msg)
             *p++ = ')';
         }
     }
+    /* The CD block's buffer (0.88, a test): Metal Slug froze after its
+       loads, in game and from the desktop, where the helicopter comes:
+       asking for sectors in a partition while CD audio played, as if read
+       there before. Not saved: is anything held there when it saves? */
+    p = s_cpy(p, ", CD BUFFER: FREE ");
+    p = s_dec(p, cd_cmd(0x5000u, 0, 0, 0) ? (s32)CD_CR(1) : -1);
+    for (k = 0; k < 24 && p < line + 170; k++)
+        if (cd_cmd(0x5100u, 0, (u16)(k << 8), 0) && CD_CR(3))
+        {
+            p = s_cpy(p, ", PARTITION ");
+            p = s_dec(p, (s32)k);
+            *p++ = ' ';
+            p = s_dec(p, (s32)CD_CR(3));
+        }
     *p++ = '\r';
     *p++ = '\n';
     w("/SAROO/saroo.log", -2, (int)(p - line), line);
