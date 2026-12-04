@@ -739,6 +739,42 @@ static const char *st_load(frame_t *f, int n)
             if (st_vhow[i] && (i < 2 || i > 5))
                 vregs[i] = R16(buf + i * 2);
         }
+        /* The copy's values too (4), if the copy is the game's real one: it
+           agrees with every register the state knows for sure (recorded,
+           from RAM or read back), and there are at least 2. Virtua Fighter
+           2's (SGL, 060FFCC0) does (TVMD, RAMCTL), and loaded over its menu
+           it needs them: the menu's VRAM cycle patterns stayed, and its
+           fight froze writing VRAM by CPU DMA (channel 1 stuck after 64
+           bytes). Metal Slug's (06028590) isn't one: it differs from the
+           recorded ones from 0x028 on. */
+        {
+            u32 vc = 0, agree = 0, differ = 0;
+
+            if (st_read("DBGI", (u32)((u32)&((snap_t *)0)->vcopy), 4, buf + 0x800) && (vc = R32(buf + 0x800)) != 0 &&
+                ((vc >=0x06000000u && vc < 0x060FFEE0u) || (vc >= 0x00200000u && vc < 0x002FFEE0u)) && !(vc & 1))
+            {
+                vc |= 0x20000000u;                  /* (cache-through: the RAM just loaded) */
+                for (i = 0; i < N_VREGS; i++)
+                {
+                    u8 how = R8(buf + N_VREGS * 2 + i);
+
+                    if ((how == 1 || how == 2 || how == 3) && (i < 2 || i > 5))
+                    {
+                        if (R16(vc + i * 2) == R16(buf + i * 2))
+                            agree++;
+                        else
+                            differ++;
+                    }
+                }
+                if (!differ && agree >= 2)
+                    for (i = 1; i < N_VREGS; i++)
+                        if (R8(buf + N_VREGS * 2 + i) == 4 && !st_vhow[i] && i > 5)
+                        {
+                            st_vhow[i] = 4;
+                            vregs[i] = R16(buf + i * 2);
+                        }
+            }
+        }
         for (st_vn = 0, i = 1; i < N_VREGS; i++)
             st_vn += st_vhow[i] && (i < 2 || i > 5);
         st_vtvmd = st_vhow[0] == 2 && vregs[0] != tvmd; /* TVMD: only recorded, and another mode */

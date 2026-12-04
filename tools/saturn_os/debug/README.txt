@@ -105,7 +105,12 @@ master's interrupt set-up, FRT and DMA controller (channels not
 started, DMAOR's NMI flag cleared: Virtua Fighter 2 froze waiting for a
 transfer the NMI had halted) put back and its registers replaced. The
 VDP2 registers the state knows are written when the game runs on (TVMD only
-if the state's mode is another). The debugger's vectors are put back over
+if the state's mode is another). Those it has only from the game's own copy
+in RAM are written too if that copy agrees with every register the state
+knows for sure (at least two): Virtua Fighter 2's does, and its fight loaded
+over its menu froze with the menu's VRAM cycle patterns (its CPU DMA into
+VRAM stuck); Metal Slug's copy differs from its recorded registers, and
+loading it turned the picture black. The debugger's vectors are put back over
 the loaded RAM (a state from another debugger build still loads). Not put
 back: the backup RAM (the game's saves stay), the SMPC, the CD block (the
 drive isn't where it was: a game reading the disc may need a moment or
