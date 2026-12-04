@@ -2897,8 +2897,9 @@ void mon_main(frame_t *f)
         {
             vbi_into(f);
             mon_rec_frames = dl_beat < 3 ? dl_wait[dl_beat] : 0;
-            if (++dl_beat > 3)
-                dl_beat = 0;
+            if (++dl_beat > 3)                      /* the last (300): the CD block watch ends too. Left on, */
+                dl_beat = dl_cd = 0;                /* 0.85's Metal Slug froze minutes later, the console and */
+                                                    /* reset button too: a note came between the game's CR writes */
             ubc_apply();
             mon_busy = 0;
             return;

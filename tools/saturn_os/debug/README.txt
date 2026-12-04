@@ -126,6 +126,9 @@ frame later, the reset button too. The buffers are emptied (Reset Selector)
 before the load. For a while after a desktop load saroo.log gets notes
 (where the game was at 1, 30 and 300 VBLANKs, the reset button, crashes,
 the first 16 places the CD block is accessed from, the CD block's state).
+The CD block watch ends at the 300 note: left on (0.85), a note came
+between the game's command register writes and Metal Slug froze minutes
+later, the reset button too.
 
 Trap cost (0.77, a measurement): the plan is to record every write to the
 registers that can't be read back (VDP2, VDP1, the SCU) from the game's
