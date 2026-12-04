@@ -73,6 +73,11 @@ typedef struct
     u32  dmac[11];                                  /* at the stop: CPU DMA SAR0 DAR0 TCR0 CHCR0 SAR1 DAR1 TCR1 CHCR1 DMAOR, SCU DSTA PPAF */
     u32  slave[24];                                 /* the last load's slave job: result, function, mailbox, tries;
                                                        at the stop: the mailbox, 3 spare, the slave's stack 0x06000FC0-0x06000FFF */
+    u32  meas[88];                                  /* the trap count (see meas_trap): frames, first trap's frame, traps
+                                                       VDP2 SCU VDP1 not known, most in a frame, its frame, most ticks
+                                                       in a frame, ticks, TCR, frames with traps, places not kept, on now,
+                                                       then 8 counts of frames by traps (0, 1-7, 8-15 ... 256+), 32 places
+                                                       (PC), their traps (block in bits 30-31), 2 spare */
 } snap_t;
 
 #define SNAP        ((volatile snap_t *)0x223BF000u)
@@ -1149,6 +1154,171 @@ static void rec_end(void)
     sbps_remove();
 }
 
+/* Phase A of recording every write to the registers that can't be read
+   back, from the game's start: what would it cost? Channel B traps every
+   CPU write to the VDP2 and SCU registers (one mask: 0x25F8-0x25FE, the
+   first 0x200 bytes), channel A to VDP1's. Each trap is only counted (by
+   block, by frame, by place) and timed with the FRT, then the game goes on.
+   Paused while the user break controller has another use (a watch, the
+   frames after the reset button, a step in ROM, a load from the desktop
+   waiting). The block is the base register of a store just before the trap
+   (VDP2 0x25F8, SCU 0x25FE); channel A's are VDP1's. */
+#ifndef MEAS
+#define MEAS        1                               /* (0: off; the PC test of the recording) */
+#endif
+#define MEAS_PCS    32
+u32         mon_frames;                             /* VBLANK-INs (vbi_entry) */
+static u32  ms_first, ms_cur, ms_n, ms_t;           /* the first trap's frame; the current frame, its traps, its ticks */
+static u32  ms_tot[4], ms_max, ms_max_at, ms_tmax, ms_ticks, ms_busy, ms_other;
+static u32  ms_hist[8];
+static u32  ms_pc[MEAS_PCS], ms_cnt[MEAS_PCS];
+static int  ms_started;
+
+static int meas_on(void)
+{
+    return MEAS && !watch_on && !rec_on && !ubc_step && !(auto_slot && auto_vec);
+}
+
+static u32 frc(void)                                /* the FRT's counter (upper byte first: it latches the lower) */
+{
+    u32 h = R8(0xFFFFFE12u);
+
+    return (h << 8) | R8(0xFFFFFE13u);
+}
+
+static void ms_frame_end(void)
+{
+    u32 n = ms_n;
+    int b;
+
+    if (!n)
+        return;
+    ms_busy++;
+    if (n > ms_max)
+    {
+        ms_max = n;
+        ms_max_at = ms_cur;
+    }
+    if (ms_t > ms_tmax)
+        ms_tmax = ms_t;
+    for (b = 1; b < 7 && n >= (1u << (b + 2)); b++)
+        ;
+    ms_hist[b]++;
+    ms_n = 0;
+    ms_t = 0;
+}
+
+static int meas_class(const u32 *r, u32 pc)         /* 0 VDP2, 1 SCU, 3 not known */
+{
+    int k;
+
+    for (k = 1; k <= 6; k++)
+    {
+        u32 a = pc - (u32)k * 2, b;
+        u16 o;
+
+        if (a >= 0xFFFFFE00u || !readable(a))
+            break;
+        o = CODE(a);
+        switch (o >> 12)
+        {
+        case 0x2:                                   /* mov.x Rm,@Rn / @-Rn */
+            if ((o & 15) == 3 || (o & 15) > 6)
+                continue;
+            b = r[(o >> 8) & 15];
+            break;
+        case 0x0:                                   /* mov.x Rm,@(R0,Rn) */
+            if ((o & 15) < 4 || (o & 15) > 6)
+                continue;
+            b = r[(o >> 8) & 15];
+            break;
+        case 0x1:                                   /* mov.l Rm,@(disp,Rn) */
+            b = r[(o >> 8) & 15];
+            break;
+        case 0x8:                                   /* mov.b/w R0,@(disp,Rn) */
+            if (o & 0x0E00)
+                continue;
+            b = r[(o >> 4) & 15];
+            break;
+        case 0xC:                                   /* mov.x R0,@(disp,GBR) */
+            if ((o & 0x0F00) > 0x0200)
+                continue;
+            b = r[16];
+            break;
+        default:
+            continue;
+        }
+        b &= 0x0FFF0000u;
+        if (b == 0x05F80000u)
+            return 0;
+        if (b == 0x05FE0000u)
+            return 1;
+    }
+    return 3;
+}
+
+static int meas_trap(const u32 *r, u32 pc, u16 brcr)
+{
+    u32 t0 = frc(), f = mon_frames, k;
+    int c, i;
+
+    if (!ms_started)
+    {
+        ms_started = 1;
+        ms_first = f;
+        ms_cur = f;
+    }
+    if (f != ms_cur)
+    {
+        ms_frame_end();
+        ms_cur = f;
+    }
+    c = (brcr & 0x8000) ? 2 : meas_class(r, pc);
+    ms_tot[c]++;
+    ms_n++;
+    for (i = 0; i < MEAS_PCS && ms_pc[i] && ms_pc[i] != pc; i++)
+        ;
+    if (i == MEAS_PCS)
+        ms_other++;
+    else if (ms_pc[i])
+        ms_cnt[i]++;
+    else
+    {
+        ms_pc[i] = pc;
+        ms_cnt[i] = 1 | (u32)c << 30;
+    }
+    R16(0xFFFFFF78u) = (u16)(brcr & ~0xC0C0u);      /* both channels' match flags cleared: armed again */
+    k = (frc() - t0) & 0xFFFFu;
+    ms_t += k;
+    ms_ticks += k;
+    return 1;
+}
+
+static void meas_snap(volatile u32 *m)
+{
+    int i;
+
+    m[0] = mon_frames;
+    m[1] = ms_first;
+    for (i = 0; i < 4; i++)
+        m[2 + i] = ms_tot[i];
+    m[6] = ms_max;
+    m[7] = ms_max_at;
+    m[8] = ms_tmax;
+    m[9] = ms_ticks;
+    m[10] = R8(0xFFFFFE16u);                        /* TCR: the FRT's clock */
+    m[11] = ms_busy;
+    m[12] = ms_other;
+    m[13] = (u32)meas_on() | (u32)ms_started << 1;
+    for (i = 0; i < 8; i++)
+        m[14 + i] = ms_hist[i];
+    for (i = 0; i < MEAS_PCS; i++)
+    {
+        m[22 + i] = ms_pc[i];
+        m[54 + i] = ms_cnt[i];
+    }
+}
+
 /* From ubr_entry (crt.S), before anything else: a trap for a VDP2 register
    write at a PC seen before is handled here, on the game's stack, without
    the debugger's full entry. r: the game's r0-r15, then GBR. 0: take the
@@ -1158,6 +1328,8 @@ int mon_rec_fast(const u32 *r, u32 pc)
     memo_t *d;
     u16 brcr = R16(0xFFFFFF78u);                    /* BRCR */
 
+    if (!mon_busy && meas_on() && (brcr & 0x8080))
+        return meas_trap(r, pc, brcr);
     if (mon_busy || !(rec_on || rec_bg) || watch_on || ubc_step || !(brcr & 0x0080) || (pc & 1) || (nrec_writes & 63) == 63)
         return 0;
     if (!(pc >= 0x06000000u && pc < 0x06100000u) && !(pc >= 0x00200000u && pc < 0x00300000u) &&
@@ -1575,9 +1747,21 @@ static void ubc_apply(void)
         BBRA = 0x0054;                              /* CPU, instruction fetch, read */
         brcr |= 0x0400;
     }
+    else if (meas_on())                             /* or: the trap count, any CPU write to VDP1's registers */
+    {
+        BARA = 0x25D00000u;
+        BAMRA = 0x2000001Fu;
+        BBRA = 0x0068;
+    }
     else
         BBRA = 0;
-    if (watch_on)                                   /* channel B: a CPU write in the 8 bytes at watch */
+    if (meas_on())                                  /* channel B: the trap count, VDP2's and the SCU's registers */
+    {
+        BARB = 0x25F80000u;
+        BAMRB = 0x200601FFu;                        /* 0x25F8, 0x25FA, 0x25FC, 0x25FE (and 0x05..), the first 0x200 bytes */
+        BBRB = 0x0068;
+    }
+    else if (watch_on)                              /* channel B: a CPU write in the 8 bytes at watch */
     {
         BARB = watch;
         BAMRB = 7;
@@ -2324,7 +2508,8 @@ static void snapshot(const frame_t *f)
     s->slave[1] = sj_func;
     s->slave[2] = sj_mbox;
     s->slave[3] = sj_tries;
-    s->slave[4] = sj_mbox ? R32((sj_mbox & 0x07FFFFFFu) | 0x20000000u) : 0;
+    meas_snap(s->meas);
+    s->slave[4] = sj_mbox ?R32((sj_mbox & 0x07FFFFFFu) | 0x20000000u) : 0;
     for (i = 0; i < 16; i++)
         s->slave[8 + i] = R32(0x26000FC0u + (u32)i * 4);
     for (i = 0; i < 512; i++)                       /* 2 KB from 0x06000800 (the BIOS's interrupt code in RAM): BIOSINT.BIN */
@@ -2429,6 +2614,12 @@ void mon_main(frame_t *f)
     vbi_hook(f->vbr);
     if (f->type == 12 && auto_slot && !watch_on && !rec_on && !ubc_step && (brcr & 0x0080))
     {                                               /* the game set its VBLANK vector: hooked again above, on */
+        ubc_apply();
+        mon_busy = 0;
+        return;
+    }
+    if (f->type == 12 && meas_on() && (brcr & 0x8080))
+    {                                               /* (a trap count trap the fast path didn't take: on) */
         ubc_apply();
         mon_busy = 0;
         return;

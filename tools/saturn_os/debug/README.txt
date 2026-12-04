@@ -115,6 +115,18 @@ STATE view). A game that sets its own VBLANK vector instead of the BIOS's
 would lose the count: channel B watches that vector until the load and the
 debugger hooks it again. The reset button before the load cancels it.
 
+Trap cost (0.77, a measurement): the plan is to record every write to the
+registers that can't be read back (VDP2, VDP1, the SCU) from the game's
+start, and put them all back at a load, instead of guessing from the game's
+RAM. First, what would trapping them all cost? From the game's start
+channel B traps every CPU write to the VDP2 and SCU registers (one mask),
+channel A to VDP1's; each trap is only counted (by block, by frame, by
+place) and timed with the FRT, then the game goes on. Paused while the
+break unit has another use (a watch, the frames after the reset button, a
+step in ROM, a load from the desktop waiting). DEBUG.LOG's TRAP COST part:
+frames, traps by block, per frame (average, most, how many frames by
+count), the time, and the 32 busiest places. MEAS in mon.c turns it off.
+
 A game hung with interrupts masked never reaches the VBLANK the reset
 button's recording waits for: press reset again and it stops at once.
 

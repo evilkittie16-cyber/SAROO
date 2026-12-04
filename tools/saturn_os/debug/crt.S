@@ -206,8 +206,12 @@ ignore:
 	.global	_vbi_entry
 _vbi_entry:
 	mov.l	r0, @-r15		! after the reset button, a few frames recorded:
-	mov.l	rec_frames_p, r0	! counted here, then the stop (mon.c: type 13)
-	mov.l	r1, @-r15
+	mov.l	r1, @-r15		! counted here, then the stop (mon.c: type 13)
+	mov.l	frames_p, r1		! (every VBLANK-IN counted: mon_frames, the trap count's frames)
+	mov.l	@r1, r0
+	add	#1, r0
+	mov.l	r0, @r1
+	mov.l	rec_frames_p, r0
 	mov.l	@r0, r1
 	tst	r1, r1
 	bt	1f
@@ -335,6 +339,7 @@ bbrb_p:		.long	0xFFFFFF68
 game_vbi_p:	.long	_mon_game_vbi
 rec_fast_p:	.long	_mon_rec_fast
 rec_frames_p:	.long	_mon_rec_frames
+frames_p:	.long	_mon_frames
 busy_p:		.long	_mon_busy
 frame_p:	.long	_mon_frame
 stack_p:	.long	_mon_stack + 8192

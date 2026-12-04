@@ -162,6 +162,34 @@ int dbg_last_stop(char *buf, int size)
                 p += jo_sprintf(p, (i == 8) ? "\r\n                     %08X" : " %08X", q[59 + i]);
             p += jo_sprintf(p, "\r\n");
         }
+        /* after them: the trap count (phase A: every CPU write to the VDP2, SCU, VDP1 registers from the game's start) */
+        {
+            const volatile unsigned int *m = q + 75;
+            static const char *const blk[4] = { "VDP2", "SCU ", "VDP1", "?   " };
+            static const unsigned int div[4] = { 8, 32, 128, 8 };
+            unsigned int d = div[m[10] & 3], n = m[0] - m[1] + 1, tr = m[2] + m[3] + m[4] + m[5];
+            unsigned int avg = n && (m[13] & 2) ? tr * 100 / n : 0;
+
+            p += jo_sprintf(p, "\r\nTRAP COST (EVERY CPU WRITE TO THE VDP2, SCU AND VDP1 REGISTERS, COUNTED FROM THE GAME'S START): %s\r\n",
+                            !(m[13] & 2) ? "NO TRAPS" : (m[13] & 1) ? "ON AT THE STOP" : "PAUSED AT THE STOP");
+            if (m[13] & 2)
+            {
+                p += jo_sprintf(p, "FRAMES %u (FIRST TRAP AT %u OF %u), TRAPS %u: VDP2 %u, SCU %u, VDP1 %u, BLOCK NOT KNOWN %u\r\n",
+                                n, m[1], m[0], tr, m[2], m[3], m[4], m[5]);
+                p += jo_sprintf(p, "PER FRAME: AVERAGE %u.%02u, MOST %u (FRAME %u)\r\n", avg / 100, avg % 100, m[6], m[7]);
+                p += jo_sprintf(p, "FRAMES BY TRAPS: NONE %u, 1-7 %u, 8-15 %u, 16-31 %u, 32-63 %u, 64-127 %u, 128-255 %u, 256+ %u\r\n",
+                                n > m[11] ? n - m[11] : 0, m[15], m[16], m[17], m[18], m[19], m[20], m[21]);
+                p += jo_sprintf(p, "TIME IN THE COUNTING CODE: %u FRT TICKS IN ALL, MOST IN ONE FRAME %u (CLOCK/%u: ABOUT %u US OF A 16683 US FRAME;\r\n"
+                                   "THE ENTRY AND EXIT ADD ABOUT 4 US A TRAP: THE BUSIEST FRAME ABOUT %u US)\r\n",
+                                m[9], m[8], d, m[8] * d / 27, m[8] * d / 27 + m[6] * 4);
+                p += jo_sprintf(p, "PLACES (PC BLOCK TRAPS), %u TRAPS ELSEWHERE:\r\n", m[12]);
+                for (i = 0; i < 32 && m[22 + i]; i++)
+                    p += jo_sprintf(p, (i % 4 == 3) ? " %08X %s %u\r\n" : " %08X %s %u,",
+                                    m[22 + i], blk[m[54 + i] >> 30], m[54 + i] & 0x3FFFFFFFu);
+                if (i % 4)
+                    p += jo_sprintf(p, "\r\n");
+            }
+        }
     }
     p += jo_sprintf(p, "VDP2 REGISTERS AS PUT BACK (READ, RECORDED, FROM RAM OR THE COPY)\r\n");
     {
