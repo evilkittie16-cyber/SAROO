@@ -2152,6 +2152,27 @@ static int tmps_remove(u32 pc)                      /* 1 if the game stopped on 
     return hit;
 }
 
+/* 1 if an illegal instruction at a (or the one before: the CPU may save the
+   address after it) is one of this debugger's own: a store breakpoint
+   (recording after the reset button), a step's, a breakpoint, the game's
+   start. After a desktop load each of those was noted in saroo.log as a
+   crash (0.91: 27 notes of 130 lines from a game's VDP2 copy loop, the
+   frames after the reset button crawling while they were written). */
+static int own_trap(u32 a)
+{
+    int k, i;
+
+    for (k = 0; k < 2; k++, a -= 2)
+    {
+        for (i = 0; i < ntmp; i++)
+            if (tmp[i] == a)
+                return 1;
+        if (sbp_find(a) >= 0 || bp_find(a) >= 0 || a == start_bp)
+            return 1;
+    }
+    return 0;
+}
+
 /* breakpoints on the next instruction(s); in ROM: the user break controller */
 static void step_arm(const frame_t *f, int m)
 {
@@ -2940,7 +2961,8 @@ void mon_main(frame_t *f)
         mon_busy = 0;
         return;
     }
-    if (dl_on && f->type != 12)                     /* after a load from the desktop: a note in saroo.log */
+    if (dl_on && f->type != 12 && !(f->type == 4 && own_trap(f->pc)))  /* after a load from the desktop: a note in
+                                                       saroo.log (not for this debugger's own breakpoints) */
     {
         static const char *const ex[12] = { 0, 0, 0, 0, "ILLEGAL INSTRUCTION", 0, "SLOT ILLEGAL INSTRUCTION", 0, 0,
                                             "ADDRESS ERROR", "DMA ADDRESS ERROR", "RESET BUTTON" };
