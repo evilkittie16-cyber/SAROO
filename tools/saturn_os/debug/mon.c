@@ -73,7 +73,7 @@ typedef struct
     u32  dmac[11];                                  /* at the stop: CPU DMA SAR0 DAR0 TCR0 CHCR0 SAR1 DAR1 TCR1 CHCR1 DMAOR, SCU DSTA PPAF */
     u32  slave[24];                                 /* the last load's slave job: result, function, mailbox, tries;
                                                        at the stop: the mailbox, 3 spare, the slave's stack 0x06000FC0-0x06000FFF */
-    u32  meas[92];                                 /* the trap count (see meas_trap): frames, first trap's frame, traps
+    u32  meas[92];                                 /* the trap count (see meas_snap): frames, first trap's frame, traps
                                                        VDP2 SCU VDP1 not known, most in a frame, its frame, most ticks
                                                        in a frame, ticks, TCR, frames with traps, places not kept, on now,
                                                        then 8 counts of frames by traps (0, 1-7, 8-15 ... 256+), 32 places
@@ -295,7 +295,10 @@ static u32  save_ist, save_sf;                      /* the SCU interrupts waitin
 #define VDP1_FBCR   R16(0x25D00002u)
 #define VDP1_EDSR   R16(0x25D00010u)
 #define FB_LEN      0x40000u
-#define FB_SAVE     0x22370000u                     /* CS0, past the debugger, below its last stop (0x223BF000) */
+#define FB_SAVE     0x22C00000u                     /* CS0, past the game's RAM cart (up to 4 MB at 0x22400000) and the
+                                                       CD buffer copy at 0x22800000: free while a game runs (the OS's
+                                                       pool is only used on the desktop). It was at 0x22370000, which
+                                                       held the debugger to 64 KB */
 #define FB_MARK     (VDP1_FB + FB_LEN - 2u)         /* off screen */
 static u16  save_cmd0;
 static int  fb_swapped;
@@ -1156,28 +1159,30 @@ static void rec_end(void)
     sbps_remove();
 }
 
-/* Phase A of recording every write to the registers that can't be read
-   back, from the game's start: what would it cost? Channel B traps every
-   CPU write to the VDP2 and SCU registers (one mask: 0x25F8-0x25FE, the
-   first 0x200 bytes), channel A to VDP1's. Each trap is only counted (by
-   block, by frame, by place) and timed with the FRT, then the game goes on.
-   Paused while the user break controller has another use (a watch, the
-   frames after the reset button, a step in ROM, a load from the desktop
-   waiting). The block is the base register of a store just before the trap
-   (VDP2 0x25F8, SCU 0x25FE); channel A's are VDP1's. */
+/* Full capture, step 1 (CAPTURE-DESIGN.md): what does a lean trap cost?
+   From the game's start channel B traps every CPU write to the VDP2 and SCU
+   registers (one mask: 0x25F8-0x25FE, the first 0x200 bytes), channel A to
+   VDP1's. Each trap is taken by meas_fast in crt.S, in assembly on the
+   game's stack: counted (by channel, by frame, by place in a table hashed on
+   the PC) and timed with the FRT, then straight back to the game. No copy
+   loop is skipped: every write is one trap. Paused while the user break
+   controller has another use (a watch, the frames after the reset button, a
+   step in ROM, a load from the desktop waiting). 0.77-0.88 counted in C
+   through the full entry (about 25 us a trap). */
 #ifndef MEAS
-#define MEAS        0                               /* 1: on (0.77-0.88). Off since 0.89: measured (about 17 traps */
-                                                    /* a frame in Metal Slug with copy loops skipped), and the space */
-                                                    /* went to the CD block's buffer in states */
+#define MEAS        1                               /* 1: on (0.77-0.88 the C count; 0.93 the assembly one) */
 #endif
 #define MEAS_PCS    32
+#define MPC_N       256
 u32         mon_frames;                             /* VBLANK-INs (vbi_entry) */
-static u32  ms_first, ms_cur, ms_n, ms_t;           /* the first trap's frame; the current frame, its traps, its ticks */
-static u32  ms_tot[4], ms_max, ms_max_at, ms_tmax, ms_ticks, ms_busy, ms_other, ms_dbl;
+u32         mon_mf[12];                             /* meas_fast (crt.S): [0] on, [1] the current frame, [2] its traps,
+                                                       [3] its ticks, [4] channel B traps (VDP2, SCU), [5] channel A
+                                                       (VDP1), [6] ticks, [7] traps at places not kept, [8] traps
+                                                       without a match flag, [9] started, [10] the first trap's
+                                                       frame, [11] timings dropped (the FRC cleared meanwhile) */
+u32         mon_mpc[MPC_N * 2];                     /* meas_fast: PC, its traps (entry PC >> 1 & 255) */
+static u32  ms_max, ms_max_at, ms_tmax, ms_busy;
 static u32  ms_hist[8];
-static u32  ms_pc[MEAS_PCS], ms_cnt[MEAS_PCS];
-static int  ms_started;
-
 static u32  dl_cd;                                  /* after a desktop load: CD block accesses still to note (see dl_note) */
 
 static int meas_on(void)
@@ -1185,16 +1190,11 @@ static int meas_on(void)
     return MEAS && !watch_on && !rec_on && !ubc_step && !(auto_slot && auto_vec) && !dl_cd;
 }
 
-static u32 frc(void)                                /* the FRT's counter (upper byte first: it latches the lower) */
+/* from meas_fast (crt.S), the first trap in a new frame: the last one's
+   traps and ticks (clock/8 FRT ticks) into the totals */
+void mon_mf_frame_end(void)
 {
-    u32 h = R8(0xFFFFFE12u);
-
-    return (h << 8) | R8(0xFFFFFE13u);
-}
-
-static void ms_frame_end(void)
-{
-    u32 n = ms_n;
+    u32 n = mon_mf[2];
     int b;
 
     if (!n)
@@ -1203,15 +1203,15 @@ static void ms_frame_end(void)
     if (n > ms_max)
     {
         ms_max = n;
-        ms_max_at = ms_cur;
+        ms_max_at = mon_mf[1];
     }
-    if (ms_t > ms_tmax)
-        ms_tmax = ms_t;
+    if (mon_mf[3] > ms_tmax)
+        ms_tmax = mon_mf[3];
     for (b = 1; b < 7 && n >= (1u << (b + 2)); b++)
         ;
     ms_hist[b]++;
-    ms_n = 0;
-    ms_t = 0;
+    mon_mf[2] = 0;
+    mon_mf[3] = 0;
 }
 
 static int store_class(u16 o, const u32 *r)         /* a store's block from its base register: 0 VDP2, 1 SCU, 2 VDP1,
@@ -1257,23 +1257,6 @@ static int store_class(u16 o, const u32 *r)         /* a store's block from its 
     return 3;
 }
 
-static int meas_class(const u32 *r, u32 pc)         /* 0 VDP2, 1 SCU, 2 VDP1, 3 not known */
-{
-    int k, c;
-
-    for (k = 1; k <= 6; k++)
-    {
-        u32 a = pc - (u32)k * 2;
-
-        if (a >= 0xFFFFFE00u || !readable(a))
-            break;
-        c = store_class(CODE(a), r);
-        if (c >= 0 && c < 3)
-            return c;
-    }
-    return 3;
-}
-
 /* A copy loop (Metal Slug's VDP2 registers, 96 words every frame from its
    buffer in work RAM, in its VBLANK handler: each a trap, its frame buffer
    change came too late and the picture broke): the trap lands in a short
@@ -1283,9 +1266,8 @@ static int meas_class(const u32 *r, u32 pc)         /* 0 VDP2, 1 SCU, 2 VDP1, 3 
    traps instead of one a word. The exit (0: not such a loop); *cls: the
    store's block. Work RAM only (the code is read). */
 #define LOOP_MAX    24                              /* instructions, at most, in the loop */
-static u32  ms_skip, ms_skips, ms_skip_ends;        /* the loop's exit being waited for; loops skipped, their ends seen */
 
-static u32 loop_exit(const u32 *r, u32 pc, int *cls)
+static u32 __attribute__((unused)) loop_exit(const u32 *r, u32 pc, int *cls)    /* (for step 3: the copy loops rebuilt) */
 {
     u32 b;
 
@@ -1325,103 +1307,51 @@ static u32 loop_exit(const u32 *r, u32 pc, int *cls)
     return 0;
 }
 
-static int meas_skip_end(u16 brcr)                  /* after the loop: channel A on VDP1's registers again, channel B on */
-{
-    ms_skip = 0;
-    ms_skip_ends++;
-    R32(0xFFFFFF40u) = 0x25D00000u;                 /* BARA, BAMRA, BBRA */
-    R32(0xFFFFFF44u) = 0x2000001Fu;
-    R16(0xFFFFFF48u) = 0x0068;
-    R16(0xFFFFFF68u) = 0x0068;                      /* BBRB */
-    R16(0xFFFFFF78u) = (u16)(brcr & ~0xC4C0u);      /* flags cleared, channel A before the instruction again */
-    return 1;
-}
-
-static int meas_trap(const u32 *r, u32 pc, u16 brcr)
-{
-    u32 t0 = frc(), f = mon_frames, k, e;
-    u32 cks = R8(0xFFFFFE16u) & 3;                  /* TCR: the FRT's clock, which the game may change (Metal Slug: /8, then /128) */
-    int c, i, lc = 3;
-
-    if (!ms_started)
-    {
-        ms_started = 1;
-        ms_first = f;
-        ms_cur = f;
-    }
-    if (f != ms_cur)
-    {
-        ms_frame_end();
-        ms_cur = f;
-    }
-    if (!(brcr & 0x8080))
-        ms_dbl++;                                   /* (its flags cleared by the last one's trap) */
-    c = (brcr & 0x8000) ? 2 : meas_class(r, pc);
-    e = (brcr & 0x8000) ? 0 : loop_exit(r, pc, &lc);
-    if (e && c == 3)
-        c = lc;
-    ms_tot[c]++;
-    ms_n++;
-    for (i = 0; i < MEAS_PCS && ms_pc[i] && ms_pc[i] != pc; i++)
-        ;
-    if (i == MEAS_PCS)
-        ms_other++;
-    else if (ms_pc[i])
-        ms_cnt[i]++;
-    else
-    {
-        ms_pc[i] = pc;
-        ms_cnt[i] = 1 | (u32)c << 30;
-    }
-    brcr &= ~0xC0C0u;                               /* both channels' match flags cleared: armed again */
-    if (e)                                          /* a copy loop: skipped to its exit */
-    {
-        ms_skip = e;
-        ms_skips++;
-        R16(0xFFFFFF68u) = 0;                       /* BBRB: channel B off */
-        R32(0xFFFFFF40u) = e;                       /* channel A: after the exit instruction is fetched */
-        R32(0xFFFFFF44u) = 0;
-        R16(0xFFFFFF48u) = 0x0054;
-        brcr |= 0x0400;
-    }
-    R16(0xFFFFFF78u) = (u16)brcr;
-    k = (frc() - t0) & 0xFFFFu;
-    if (k >= 0x1000u)
-        k = 0;                                      /* (the counter cleared by a compare match meanwhile: Metal Slug's
-                                                       busiest frame came out at 17 ms) */
-    k <<= cks == 1 ? 2 : cks == 2 ? 4 : 0;          /* in clock/8 ticks */
-    ms_t += k;
-    ms_ticks += k;
-    return 1;
-}
-
 static void meas_snap(volatile u32 *m)
 {
-    int i;
+    u32 used[MPC_N / 32];
+    int i, k;
 
     m[0] = mon_frames;
-    m[1] = ms_first;
-    for (i = 0; i < 4; i++)
-        m[2 + i] = ms_tot[i];
+    m[1] = mon_mf[10];
+    m[2] = 0;                                       /* (the fast path doesn't tell VDP2 from the SCU: */
+    m[3] = 0;                                       /* both are channel B, counted as not known) */
+    m[4] = mon_mf[5];
+    m[5] = mon_mf[4];
     m[6] = ms_max;
     m[7] = ms_max_at;
     m[8] = ms_tmax;
-    m[9] = ms_ticks;
+    m[9] = mon_mf[6];
     m[10] = R8(0xFFFFFE16u);                        /* TCR: the FRT's clock */
     m[11] = ms_busy;
-    m[12] = ms_other;
-    m[13] = (u32)meas_on() | (u32)ms_started << 1;
+    m[12] = mon_mf[7];
+    m[13] = (u32)meas_on() | (mon_mf[9] ? 2u : 0u) | 4u;    /* 4: counted by meas_fast (0.93) */
     for (i = 0; i < 8; i++)
         m[14 + i] = ms_hist[i];
-    for (i = 0; i < MEAS_PCS; i++)
+    for (i = 0; i < MPC_N / 32; i++)
+        used[i] = 0;
+    for (i = 0; i < MEAS_PCS; i++)                  /* the 32 busiest places */
     {
-        m[22 + i] = ms_pc[i];
-        m[54 + i] = ms_cnt[i];
+        int best = -1;
+
+        for (k = 0; k < MPC_N; k++)
+            if (mon_mpc[k * 2] && !(used[k >> 5] & (1u << (k & 31))) &&
+                (best < 0 || mon_mpc[k * 2 + 1] > mon_mpc[best * 2 + 1]))
+                best = k;
+        m[22 + i] = 0;
+        m[54 + i] = 0;
+        if (best < 0)
+            continue;
+        used[best >> 5] |= 1u << (best & 31);
+        m[22 + i] = mon_mpc[best * 2];
+        m[54 + i] = (mon_mpc[best * 2 + 1] & 0x3FFFFFFFu) | (mon_mpc[best * 2] >= 0x80000000u ? 0u : 3u << 30);
     }
-    m[86] = ms_dbl;
-    m[87] = ms_skips;
-    m[88] = ms_skip_ends;
-    m[89] = ms_skip;
+    m[86] = mon_mf[8];
+    m[87] = 0;
+    m[88] = 0;
+    m[89] = 0;
+    m[90] = mon_mf[11];
+    m[91] = mon_mf[2];                              /* traps in the frame of the stop, so far */
 }
 
 /* From ubr_entry (crt.S), before anything else: a trap for a VDP2 register
@@ -1433,10 +1363,6 @@ int mon_rec_fast(const u32 *r, u32 pc)
     memo_t *d;
     u16 brcr = R16(0xFFFFFF78u);                    /* BRCR */
 
-    if (!mon_busy && meas_on())                     /* (no match flag: a second write right after the last, whose trap
-                                                       came after that one's flags were cleared: Metal Slug's VDP1
-                                                       set-up, stores two instructions apart, stopped the game) */
-        return (ms_skip && (brcr & 0x8000)) ? meas_skip_end(brcr) : meas_trap(r, pc, brcr);
     if (dl_cd && !rec_on)
         return 0;                                   /* (a CD block access: noted by mon_main) */
     if (mon_busy || !(rec_on || rec_bg) || watch_on || ubc_step || !(brcr & 0x0080) || (pc & 1) || (nrec_writes & 63) == 63)
@@ -2053,7 +1979,6 @@ static void ubc_apply(void)
     }
     else if (meas_on())                             /* or: the trap count, any CPU write to VDP1's registers */
     {
-        ms_skip = 0;                                /* (a copy loop being skipped: forgotten, channel B on) */
         BARA = 0x25D00000u;
         BAMRA = 0x2000001Fu;
         BBRA = 0x0068;
@@ -2095,11 +2020,13 @@ static void ubc_apply(void)
     else
         BBRB = 0;
     mon_bg_on = !watch_on && !rec_on && rec_bg;     /* (vbi_entry turns it off for the VBLANK handler, vbi_exit on) */
+    mon_mf[0] = (u32)meas_on();                     /* (ubr_entry: the trap count's traps to meas_fast) */
     BRCR = brcr;
 }
 
 static void ubc_off(void)
 {
+    mon_mf[0] = 0;
     mon_bg_on = 0;
     BBRA = 0;
     BBRB = 0;

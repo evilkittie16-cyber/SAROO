@@ -180,11 +180,25 @@ int dbg_last_stop(char *buf, int size)
                                 avg / 100, avg % 100, m[6], m[7], m[86]);
                 p += jo_sprintf(p, "FRAMES BY TRAPS: NONE %u, 1-7 %u, 8-15 %u, 16-31 %u, 32-63 %u, 64-127 %u, 128-255 %u, 256+ %u\r\n",
                                 n > m[11] ? n - m[11] : 0, m[15], m[16], m[17], m[18], m[19], m[20], m[21]);
-                p += jo_sprintf(p, "COPY LOOPS SKIPPED (2 TRAPS INSTEAD OF ONE A WORD): %u, THEIR ENDS SEEN %u%s\r\n",
-                                m[87], m[88], m[89] ? ", ONE WAITED FOR AT THE STOP" : "");
-                p += jo_sprintf(p, "TIME IN THE COUNTING CODE: %u CLOCK/8 FRT TICKS IN ALL, MOST IN ONE FRAME %u (ABOUT %u US OF A 16683 US FRAME;\r\n"
-                                   "THE ENTRY AND EXIT ADD ABOUT 4 US A TRAP: THE BUSIEST FRAME ABOUT %u US; THE FRT IS AT CLOCK/%u NOW)\r\n",
-                                m[9], m[8], m[8] * 8 / 27, m[8] * 8 / 27 + m[6] * 4, d);
+                if (m[13] & 4)                      /* 0.93: the assembly fast path, no loop skipped */
+                {
+                    unsigned int timed = tr > m[90] ? tr - m[90] : 0;
+                    unsigned int ns = timed ? (unsigned int)((unsigned long long)m[9] * 8000u / 27u / timed) : 0;
+
+                    p += jo_sprintf(p, "FAST PATH (ASSEMBLY, EVERY WRITE ONE TRAP, NO LOOP SKIPPED). TIME FROM ITS FIRST INSTRUCTION TO ITS RTE:\r\n"
+                                       "%u CLOCK/8 FRT TICKS IN ALL, %u TRAPS TIMED (%u DROPPED: THE FRT CLEARED MEANWHILE): ABOUT %u.%02u US A TRAP;\r\n"
+                                       "MOST IN ONE FRAME %u TICKS, ABOUT %u US OF A 16683 US FRAME (THE CPU'S OWN EXCEPTION ENTRY AND RTE NOT INCLUDED;\r\n"
+                                       "THE FRT IS AT CLOCK/%u NOW)\r\n",
+                                    m[9], timed, m[90], ns / 1000, ns % 1000 / 10, m[8], m[8] * 8 / 27, d);
+                }
+                else
+                {
+                    p += jo_sprintf(p, "COPY LOOPS SKIPPED (2 TRAPS INSTEAD OF ONE A WORD): %u, THEIR ENDS SEEN %u%s\r\n",
+                                    m[87], m[88], m[89] ? ", ONE WAITED FOR AT THE STOP" : "");
+                    p += jo_sprintf(p, "TIME IN THE COUNTING CODE: %u CLOCK/8 FRT TICKS IN ALL, MOST IN ONE FRAME %u (ABOUT %u US OF A 16683 US FRAME;\r\n"
+                                       "THE ENTRY AND EXIT ADD ABOUT 4 US A TRAP: THE BUSIEST FRAME ABOUT %u US; THE FRT IS AT CLOCK/%u NOW)\r\n",
+                                    m[9], m[8], m[8] * 8 / 27, m[8] * 8 / 27 + m[6] * 4, d);
+                }
                 p += jo_sprintf(p, "PLACES (PC BLOCK TRAPS), %u TRAPS ELSEWHERE:\r\n", m[12]);
                 for (i = 0; i < 32 && m[22 + i]; i++)
                     p += jo_sprintf(p, (i % 4 == 3) ? " %08X %s %u\r\n" : " %08X %s %u,",

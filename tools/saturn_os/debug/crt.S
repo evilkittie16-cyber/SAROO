@@ -46,6 +46,16 @@ _mon_header:
 	! the exception's PC, SR.
 	.global	_ubr_entry
 _ubr_entry:
+	mov.l	r0, @-r15		! the trap count on (mon_mf[0]): meas_fast
+	mov.l	mf_p, r0
+	mov.l	@r0, r0
+	tst	r0, r0
+	bt	1f
+	bra	meas_fast
+	nop
+1:
+	mov.l	@r15+, r0
+ubr_old:
 	sts.l	pr, @-r15
 	sts.l	mach, @-r15
 	sts.l	macl, @-r15
@@ -195,6 +205,176 @@ ignore:
 	rte
 	nop
 
+! Full capture, step 1 (CAPTURE-DESIGN.md): the cost of a lean trap. Every
+! CPU write to the VDP2, SCU (channel B) and VDP1 (channel A) registers from
+! the game's start comes here, on the game's stack, with r0 already pushed:
+! counted (mon_mf: by channel, by frame, by place in mon_mpc hashed on the
+! PC) and timed with the FRT from here to the rte, then back to the game.
+! The first trap in a new frame hands the last frame's numbers to
+! mon_mf_frame_end (mon.c). The stack: r5, r4, r3, r2, r1, r0, PC, SR.
+meas_fast:
+	mov.l	r1, @-r15
+	mov.l	r2, @-r15
+	mov.l	r3, @-r15
+	mov.l	r4, @-r15
+	mov.l	r5, @-r15
+	mov.l	busy_p, r1
+	mov.l	@r1, r1
+	tst	r1, r1
+	bf	mf_slow			! (the debugger running: as before)
+	mov.w	frt_w, r5		! FRC: the upper byte first (it latches the lower)
+	mov.b	@(2, r5), r0
+	extu.b	r0, r2
+	mov.b	@(3, r5), r0
+	extu.b	r0, r0
+	shll8	r2
+	or	r0, r2			! r2: the start
+	mov.l	mf_p, r1
+	mov.l	frames_p, r0
+	mov.l	@r0, r3			! r3: this frame (vbi_entry's count)
+	mov.l	@(36, r1), r0		! [9] started
+	tst	r0, r0
+	bf	1f
+	mov	#1, r0
+	mov.l	r0, @(36, r1)
+	mov.l	r3, @(40, r1)		! [10] the first trap's frame
+	mov.l	r3, @(4, r1)		! [1] the current frame
+1:
+	mov.l	@(4, r1), r0
+	cmp/eq	r3, r0
+	bt	2f
+	mov.l	r6, @-r15		! a new frame: the last one's numbers (C: r0-r7,
+	mov.l	r7, @-r15		! PR, MACH, MACL may change)
+	sts.l	pr, @-r15
+	sts.l	mach, @-r15
+	sts.l	macl, @-r15
+	mov.l	r2, @-r15
+	mov.l	r3, @-r15
+	mov.l	frame_end_p, r0
+	jsr	@r0
+	nop
+	mov.l	@r15+, r3
+	mov.l	@r15+, r2
+	lds.l	@r15+, macl
+	lds.l	@r15+, mach
+	lds.l	@r15+, pr
+	mov.l	@r15+, r7
+	mov.l	@r15+, r6
+	mov.l	mf_p, r1
+	mov.l	r3, @(4, r1)
+2:
+	mov.l	@(8, r1), r0		! [2] this frame's traps
+	add	#1, r0
+	mov.l	r0, @(8, r1)
+	mov.w	brcr_w, r5
+	mov.w	@r5, r3			! r3: BRCR
+	mov	r3, r0
+	shlr8	r0
+	tst	#0x80, r0		! channel A's match flag (CMFCA)
+	bt	3f
+	mov.l	@(20, r1), r0		! [5] channel A (VDP1)
+	add	#1, r0
+	bra	4f
+	mov.l	r0, @(20, r1)
+3:
+	mov.l	@(16, r1), r0		! [4] channel B (VDP2, SCU)
+	add	#1, r0
+	mov.l	r0, @(16, r1)
+4:
+	mov.w	flags_w, r0		! no match flag at all: a write right after
+	tst	r0, r3			! another, whose trap came after that one's
+	bf	5f			! flags were cleared
+	mov.l	@(32, r1), r0		! [8]
+	add	#1, r0
+	mov.l	r0, @(32, r1)
+5:
+	mov.w	clr_w, r0
+	and	r0, r3
+	mov.w	r3, @r5			! both channels' match flags cleared: armed again
+	mov.l	@(24, r15), r3		! the place: the trap's PC, hashed
+	mov	r3, r0
+	shlr	r0
+	and	#0xFF, r0
+	shll2	r0
+	shll	r0
+	mov.l	mpc_p, r4
+	add	r0, r4			! r4: its entry (PC, traps)
+	mov.l	@r4, r0
+	cmp/eq	r3, r0
+	bt	6f
+	tst	r0, r0
+	bf	7f			! (another place has it)
+	mov.l	r3, @r4
+6:
+	mov.l	@(4, r4), r0
+	add	#1, r0
+	bra	8f
+	mov.l	r0, @(4, r4)
+7:
+	mov.l	@(28, r1), r0		! [7] traps at places not kept
+	add	#1, r0
+	mov.l	r0, @(28, r1)
+8:
+	mov.w	frt_w, r5		! the time: FRC now, minus the start
+	mov.b	@(2, r5), r0
+	extu.b	r0, r3
+	mov.b	@(3, r5), r0
+	extu.b	r0, r0
+	shll8	r3
+	or	r0, r3
+	sub	r2, r3
+	extu.w	r3, r3
+	mov.w	big_w, r0
+	cmp/hs	r0, r3
+	bt	9f			! (the FRC cleared by a compare match meanwhile)
+	mov.b	@(6, r5), r0		! TCR: the FRT's clock, which the game sets;
+	and	#3, r0			! in clock/8 ticks
+	cmp/eq	#1, r0
+	bf	10f
+	shll2	r3
+10:
+	cmp/eq	#2, r0
+	bf	11f
+	shll2	r3
+	shll2	r3
+11:
+	mov.l	@(12, r1), r0		! [3] this frame's ticks
+	add	r3, r0
+	mov.l	r0, @(12, r1)
+	mov.l	@(24, r1), r0		! [6] ticks
+	add	r3, r0
+	bra	12f
+	mov.l	r0, @(24, r1)
+9:
+	mov.l	@(44, r1), r0		! [11] timings dropped
+	add	#1, r0
+	mov.l	r0, @(44, r1)
+12:
+	mov.l	@r15+, r5
+	mov.l	@r15+, r4
+	mov.l	@r15+, r3
+	mov.l	@r15+, r2
+	mov.l	@r15+, r1
+	mov.l	@r15+, r0
+	rte
+	nop
+mf_slow:
+	mov.l	@r15+, r5
+	mov.l	@r15+, r4
+	mov.l	@r15+, r3
+	mov.l	@r15+, r2
+	mov.l	@r15+, r1
+	bra	ubr_old
+	mov.l	@r15+, r0
+
+	.align	1
+frt_w:		.short	0xFE10		! (sign-extended: 0xFFFFFE10, the FRT)
+brcr_w:		.short	0xFF78		! 0xFFFFFF78
+flags_w:	.short	0x8080		! CMFCA, CMFCB
+clr_w:		.short	0x3F3F		! ~0xC0C0: the four match flags
+big_w:		.short	0x1000
+	.align	2
+
 ! The game's VBLANK-IN handler, run at interrupt level 14 instead of 15. The
 ! user break is a level-15 interrupt, so while a game's VBLANK handler (level
 ! 15, where games copy their VDP2 registers) runs it can't come in, and its
@@ -331,6 +511,9 @@ _vbi_exit:
 	nop
 
 	.align	2
+mf_p:		.long	_mon_mf
+mpc_p:		.long	_mon_mpc
+frame_end_p:	.long	_mon_mf_frame_end
 bg_on_p:	.long	_mon_bg_on
 vbi_save_p:	.long	_mon_vbi_save
 vbi_p:		.long	_mon_vbi

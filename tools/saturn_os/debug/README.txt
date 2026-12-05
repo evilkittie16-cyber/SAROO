@@ -167,6 +167,13 @@ step in ROM, a load from the desktop waiting). DEBUG.LOG's TRAP COST part:
 frames, traps by block, per frame (average, most, how many frames by
 count), the time, and the 32 busiest places. MEAS in mon.c turns it on;
 off since 0.89 (measured, and the space went to the CD buffer in states).
+0.93 (full capture, step 1, see CAPTURE-DESIGN.md): on again, every trap
+taken by meas_fast in crt.S, in assembly on the game's stack, without the
+full entry and without skipping copy loops; DEBUG.LOG gives the time a trap
+from its first instruction to its rte. VDP2 and the SCU are both channel B
+there, so they show as "block not known". The frame buffer save area
+moved from 0x22370000 to 0x22C00000, so the debugger can grow past 64 KB
+(up to the state buffer at 0x223B0000).
 Metal Slug (0.78) copies its VDP2 register buffer into the registers every
 frame in its VBLANK handler, about 96 words in one loop: a trap each, about
 25 us, and its VDP1 frame buffer change after them came too late (a broken
