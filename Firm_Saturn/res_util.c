@@ -644,6 +644,48 @@ int write_file(char *name, int offset, int size, void *buf)
 }
 
 
+/* [CDSTATE] API level 6: the emulated CD drive's whole state (its buffer and
+   every sector in it, filters, partitions, sector lengths, play range, the
+   CD block file system, HIRQ) written into a file by the STM32 itself, and
+   read back (Firm_MCU/Saturn/cdstate.c). For save states: call with the
+   program stopped and no CD transfer open (-0x120 then).
+   cd_state_save: at offset (-1: the end of the file); returns the bytes
+   written, or < 0. cd_state_load: the record at offset, size bytes (0: any);
+   the drive is as it was then, playing again if it was. Returns 0, or < 0:
+   -2 another disc (nothing changed), -4 file error. */
+static int cd_state_req(int cmd, char *name, int offset, int size, u32 *aux)
+{
+	u32 req[32];
+
+	memset(req, 0, sizeof(req));
+	req[0] = offset;
+	req[1] = size;
+	strncpy((char*)&req[3], name, 115);
+	int len = 12 + strlen((char*)&req[3]) + 1;
+
+	int r = blk_req(cmd, len);
+	if(r)
+		return r;
+	if(blk_send(req, len) || blk_wait_turn())
+		return -0x110;
+	int retv = blk_recv(10000, aux);
+	blk_cmd_done();
+	return retv;
+}
+
+int cd_state_save(char *name, int offset)
+{
+	u32 got = 0;
+	int retv = cd_state_req(SSCMD_CDSAVE, name, offset, 0, &got);
+	return (retv<0)? retv : (int)got;
+}
+
+int cd_state_load(char *name, int offset, int size)
+{
+	return cd_state_req(SSCMD_CDLOAD, name, offset, size, NULL);
+}
+
+
 /* [PHASE5] append text to /SAROO/saroo.log on the SD card (debug console
    without a serial adapter). Returns the bytes written or < 0. */
 int saroo_log(const char *text)

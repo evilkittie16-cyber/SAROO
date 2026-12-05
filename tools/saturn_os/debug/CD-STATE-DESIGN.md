@@ -1,6 +1,29 @@
 # CD drive state in save states: firmware design
 
-Status: design, not built. Written 2026-12-05 after debugger 0.90.
+Status: built 2026-12-05 (debugger 0.91, Saturn OS 0.91), not yet tested
+on hardware. Written the same day after debugger 0.90.
+
+## As built
+
+- **MCU:** `Firm_MCU/Saturn/cdstate.c`, SSCMD_CDSAVE 0x0060 / SSCMD_CDLOAD
+  0x0061 in `ss_cmd_handle`. ITCM was full: the unused menu GIF decoder
+  (`tinygif.c`) is compiled out, and cdstate.c is built for size
+  (`minsize`). About 200 bytes of the 64 KB are left.
+- **The record differs from the layout below:** the `cdb` fields are saved
+  as whole byte ranges of the struct (less code), so a record only loads
+  on firmware with the same `CDBLOCK` layout. Its size is in the header and
+  checked (-2 otherwise), with the disc's TOC checksum.
+- **Save pauses the drive** (as LOADDISC does), so the snapshot falls
+  between two sectors, then resumes it as it was.
+- **Not restored by the MCU:** HMSK (only the Saturn writes it) and the
+  report registers (the MCU can't read SSCR1-4 back: it reads the Saturn's
+  CR1-4 there). The report is made again from the restored drive
+  (`set_report`). HIRQ is read back and restored.
+- **Saturn firmware:** `cd_state_save` / `cd_state_load` in res_util.c,
+  table slots 0x02000F30 / 0x02000F38, API level 6.
+- **Debugger 0.91:** CDST on level 6, CDBF on level 5 (now 32-bit data
+  port reads and writes). The save still sends End Data Transfer first:
+  the SAROO's file calls refuse while a transfer is open.
 
 ## Why
 

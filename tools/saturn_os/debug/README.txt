@@ -99,7 +99,15 @@ which leaves them, and put back at a load with Put Sector Data after every
 partition is emptied; their FAD and subheader can't be. Metal Slug reads a
 stage's next graphics there, 192 sectors before the helicopter, plays its
 music and takes them when the helicopter comes: after a load without them
-it waited for good) and the master CPU with its on-chip registers. Not the slave CPU (it keeps
+it waited for good; 0.90 read the data port 16 bits at a time and got half
+of it, 0.91 reads and writes 32), and since 0.91, on SAROO firmware with
+API level 6 (ssfirm.bin and mcuapp.bin from the same build), the whole CD
+drive instead: the SAROO's MCU writes it into the state file itself (CDST,
+the last section) and puts it back at a load: the buffer with every
+sector's FAD and subheader, filters, partitions, sector lengths, the play
+range and repeat count, the CD block file system, HIRQ (see
+CD-STATE-DESIGN.md; saroo.log's note says CD STATE and its bytes or error),
+and the master CPU with its on-chip registers. Not the slave CPU (it keeps
 running), nor the registers that can't be read back. The file layout is
 described at the top of state.c. Refused while the game has CD data waiting
 in the FIFO (a file call would drop it): the word count is shown and
@@ -186,7 +194,7 @@ loading it turned the picture black. The debugger's vectors are put back over
 the loaded RAM (a state from another debugger build still loads). Not put
 back: the backup RAM (the game's saves stay), the SMPC, the CD block (the
 drive isn't where it was: a game reading the disc may need a moment or
-fail), the SCU DSP. CD audio is: if the state's drive report says it
+fail; with CDST it is, play included), the SCU DSP. Without CDST, CD audio is: if the state's drive report says it
 was playing an audio track, it's played again from there to the end of
 that track, repeating (the game's own end and repeat count aren't known);
 if not, audio playing now is paused. With SEGA's sound driver (found by

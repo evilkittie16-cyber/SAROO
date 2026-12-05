@@ -585,7 +585,9 @@ void res_fill_table(void)
 	*(u32*)(0x02000f2c) = (u32)res_cd_select;
 	*(u32*)(0x02000f24) = (u32)res_mount_disc;	// level 3 (was the menu's conio_getc, dead once a program runs)
 	*(u32*)(0x02000f34) = (u32)res_boot_disc_fast;	// level 4 (was the menu's page_update)
-	*(u32*)(0x02000f18) = 5;		// API level: 1 = saroo_logf, crash dumps, FPGA timer free for programs; 2 = + games (list, boot, cover), CD drive select; 3 = + mount a game without booting it; 4 = + fast start (no reset); 5 = + the OS debugger hook at game start (read_1st)
+	*(u32*)(0x02000f30) = (u32)cd_state_save;	// level 6 (was the menu's bios_cd_cmd: called directly, never through here)
+	*(u32*)(0x02000f38) = (u32)cd_state_load;	// level 6 (was the menu's sci_init: the same)
+	*(u32*)(0x02000f18) = 6;		// API level: 1 = saroo_logf, crash dumps, FPGA timer free for programs; 2 = + games (list, boot, cover), CD drive select; 3 = + mount a game without booting it; 4 = + fast start (no reset); 5 = + the OS debugger hook at game start (read_1st); 6 = + the CD drive's state saved/loaded (cd_state_save/load, needs an mcuapp.bin with SSCMD_CDSAVE)
 	*(u32*)(0x02000f40) = 0x53523035;	// 'SR05': the table is there (kept for programs built against level 0)
 
 	// [PHASE5] crash dumps: point the master's and the slave's exception

@@ -649,6 +649,11 @@
               <FileType>1</FileType>
               <FilePath>.\Saturn\tinygif.c</FilePath>
             </File>
+            <File>
+              <FileName>cdstate.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>.\Saturn\cdstate.c</FilePath>
+            </File>
           </Files>
         </Group>
         <Group>
@@ -1367,6 +1372,11 @@
               <FileName>tinygif.c</FileName>
               <FileType>1</FileType>
               <FilePath>.\Saturn\tinygif.c</FilePath>
+            </File>
+            <File>
+              <FileName>cdstate.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>.\Saturn\cdstate.c</FilePath>
             </File>
           </Files>
         </Group>

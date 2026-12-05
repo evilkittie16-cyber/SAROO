@@ -70,7 +70,8 @@ static inline int saroo_present(void)
 
 /* What the firmware offers: -1 no SAROO table, 0 phase 5 (files, log),
    1 + saroo_logf, crash dumps, FRT left alone, 2 + games (list, cover,
-   boot) and CD drive select, 3 + mount a game without booting it, 4 + fast start. */
+   boot) and CD drive select, 3 + mount a game without booting it, 4 + fast
+   start, 5 + the OS debugger hook, 6 + the CD drive's state saved/loaded. */
 static inline int saroo_api_level(void)
 {
     if (!saroo_present())
@@ -306,6 +307,34 @@ static inline int saroo_boot_game_fast(int category, int i)
     ((saroo_boot_fn)SAROO_TABLE[0x34 / 4])(category, i);
     return -2;
 }
+typedef int  (*saroo_cdsave_fn)(char *name, int offset);
+typedef int  (*saroo_cdload_fn)(char *name, int offset, int size);
+
+/* The emulated CD drive's whole state, for save states (API level 6; also
+   needs the STM32 firmware with SSCMD_CDSAVE): its buffer (every sector
+   held, with its FAD and subheader), filters, partitions, sector lengths,
+   play range and position, the CD block file system, HIRQ. The STM32 writes
+   it into the file itself; no data goes through the Saturn. Call with the
+   program's CD use stopped and no CD transfer open (refused then).
+   saroo_cd_state_save: at offset of the file (-1: its end); returns the
+   bytes written (about 2.4 KB per buffered sector, 480 KB at most), or < 0.
+   saroo_cd_state_load: the record at offset, size bytes (0: any); the drive
+   is as it was, playing again if it was. Returns 0, or < 0 (-2: another
+   disc or firmware, nothing changed). */
+static inline int saroo_cd_state_save(const char *name, int offset)
+{
+    if (saroo_api_level() < 6)
+        return -1;
+    return ((saroo_cdsave_fn)SAROO_TABLE[0x30 / 4])((char *)name, offset);
+}
+
+static inline int saroo_cd_state_load(const char *name, int offset, int size)
+{
+    if (saroo_api_level() < 6)
+        return -1;
+    return ((saroo_cdload_fn)SAROO_TABLE[0x38 / 4])((char *)name, offset, size);
+}
+
 /* Resets the console into the SAROO's own menu (auto-boot skipped once).
    Needs the firmware with auto-boot (phase 3 or newer). */
 static inline int saroo_reboot_to_menu(void)

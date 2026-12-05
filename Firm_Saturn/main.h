@@ -52,6 +52,8 @@ typedef unsigned long long u64;
 #define SSCMD_STARTUP  0x000d
 #define SSCMD_SELECT   0x000e
 #define SSCMD_COVER    0x0050	/* [COVER_FIFO] cover through the CD FIFO (needs a new mcuapp.bin) */
+#define SSCMD_CDSAVE   0x0060	/* [CDSTATE] the CD drive's state into a file (mcuapp.bin with cdstate.c) */
+#define SSCMD_CDLOAD   0x0061
 
 #define SELECT_ENTER   0x8000
 #define SELECT_EXIT    0x4000
@@ -328,6 +330,8 @@ void mem_dump(char *str, void *addr, int size);
 
 int read_file (char *name, int offset, int size, void *buf);
 int write_file(char *name, int offset, int size, void *buf);
+int cd_state_save(char *name, int offset);			/* [CDSTATE] API level 6 */
+int cd_state_load(char *name, int offset, int size);
 /* [SDRAM_OWN] CD FIFO block transfers with the STM32 (res_util.c) */
 int blk_recv(int first_ms, u32 *aux);
 int blk_cmd(int cmd, int arg, int first_ms, u32 *aux);

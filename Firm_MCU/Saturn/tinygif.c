@@ -8,6 +8,17 @@
 
 /******************************************************************************/
 
+/* [CDSTATE] The menu background GIF isn't used: gif_decode_init is never
+   called, so the decoder never runs. It's left out (about 1 KB of the 64 KB
+   ITCM) for the CD state commands (cdstate.c); the two calls the firmware
+   still makes do nothing. */
+#ifndef TINYGIF_ENABLE
+
+void gif_decode_init(void) {}
+void gif_decode_timer(void) {}
+void gif_decode_exit(void) {}
+
+#else
 
 typedef struct {
 	u16 prefix;
@@ -414,6 +425,8 @@ void gif_decode_exit(void)
 		osDelay(1);
 	}
 }
+
+#endif	/* TINYGIF_ENABLE */
 
 
 /******************************************************************************/

@@ -141,6 +141,8 @@ int sdram_bank(int bank);	// saturn_main.c: select the bank, returns the old one
 #define SSCMD_STVLOAD  0x0040
 #define SSCMD_ROMCTL   0x0041
 #define SSCMD_COVER    0x0050	// [COVER_FIFO] cover through the CD FIFO (saturn_utils.c)
+#define SSCMD_CDSAVE   0x0060	// [CDSTATE] the CD drive's state into a file (cdstate.c)
+#define SSCMD_CDLOAD   0x0061	// [CDSTATE] and back
 
 
 #define MSF_TO_FAD(m,s,f) ((m * 4500) + (s * 75) + f)
@@ -449,6 +451,8 @@ int  flush_smems(int flag);
 int  load_smems(int id);
 int  send_savefile(void);	// saturn_utils.c
 int  save_write_block(int cmd, u32 kind, u32 off, u32 flag, u32 last, u8 *data, int len);	// saturn_utils.c
+int  cdstate_save(void);	// [CDSTATE] cdstate.c
+int  cdstate_load(void);
 
 
 /******************************************************************************/

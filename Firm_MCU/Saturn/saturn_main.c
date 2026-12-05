@@ -710,6 +710,15 @@ void ss_cmd_handle(void)
 		SS_ARG = blk_file_write();
 		SS_CMD = 0;
 		break;
+	case SSCMD_CDSAVE:
+		// [CDSTATE] the CD drive's whole state into the debugger's state file
+		SS_ARG = cdstate_save();
+		SS_CMD = 0;
+		break;
+	case SSCMD_CDLOAD:
+		SS_ARG = cdstate_load();
+		SS_CMD = 0;
+		break;
 	case SSCMD_SSAVE:
 		// 保存当前SAVE
 		// [SDRAM_OWN] step 2: the Saturn sends the save through the CD FIFO

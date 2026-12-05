@@ -31,11 +31,15 @@
  *   CDBL  CD block: HIRQ, mask, CR1-CR4
  *   BRAM  internal backup RAM, 32 KB
  *   DBGI  the debugger's own record of the stop (snap_t, as DEBUG.LOG)
+ *   CRT0/CRT1 or CRT4  the RAM cart (1 MB as two banks, or 4 MB)
+ *   CDBF  the CD block's buffer through its commands (API level 5 firmware)
+ *   CDST  the whole CD drive, written and read by the SAROO's MCU itself
+ *         (API level 6: cd_state_save/load); the last section
  * What the debugger changed for its screen (12 KB of VDP2 RAM, 128 bytes of
  * colour RAM, the first VDP1 command, the frame buffers) is saved as the game
  * had it. Not captured: the slave SH-2 (flag 8: it keeps running), the
  * write-only VDP1/SCU/SCSP registers beyond those above, the CD drive's
- * position.
+ * position (on level 5 firmware; CDST has it).
  *
  * The sound CPU is captured by interrupting it at level 7 (the SCSP's main
  * CPU interrupt, SCIPD bit 5, its level set to 7: not maskable) into a small
@@ -55,6 +59,9 @@ static u32 st_cdbuf_get(void);                      /* the CD block's buffer (se
 #define SAROO_FN(o) (*(volatile u32 *)(0x22000F00u + (o)))
 
 typedef int (*st_file_fn)(char *name, int offset, int size, void *buf);
+typedef int (*st_cds_fn)(char *name, int offset);  /* API level 6: the CD drive's state (cd_state_save/load) */
+typedef int (*st_cdl_fn)(char *name, int offset, int size);
+#define ST_API6()   (SAROO_FN(0x18) >= 6u)
 
 typedef struct
 {
@@ -306,7 +313,27 @@ static int st_write(int off, const void *src, u32 len)    /* off -1: create; -2:
     return 0;
 }
 
-static u32 st_alloc(u32 n)                          /* in ST_BUF, cache-through, long-aligned */
+/* The CD drive's whole state (API level 6, 0.91): the SAROO's MCU writes it
+   into the state file itself at off (save), or puts it back from there
+   (load): its buffer with every sector's FAD and subheader, filters,
+   partitions, sector lengths, play range and repeat count, file system,
+   HIRQ (CD-STATE-DESIGN.md). Returns the bytes saved / 0, or < 0 (-2:
+   another disc or firmware, nothing changed). */
+static int st_cdst, st_cdst_on;                     /* for the note: the result; 1 if called */
+
+static int st_cdstate(int load, u32 off, u32 size)
+{
+    int k, r = -1;
+
+    st_cdst_on = 1;
+    for (k = 0; k < ST_TRIES; k++, st_retries++)
+        if ((r = load ? ((st_cdl_fn)SAROO_FN(0x38))(st_name, (int)off, (int)size)
+                      : ((st_cds_fn)SAROO_FN(0x30))(st_name, (int)off)) >= 0 || r == -2)
+            break;
+    return st_cdst = r;
+}
+
+static u32 st_alloc(u32 n)                         /* in ST_BUF, cache-through, long-aligned */
 {
     u32 a = st_bump;
 
@@ -389,6 +416,7 @@ static const char *st_save(const frame_t *f, int n)
     st_make_name(n);
     st_err = 0;
     st_retries = 0;
+    st_cdst_on = 0;
     st_bump = ST_BUF;
     st_h = (st_head_t *)st_alloc(sizeof(st_head_t));
     memset(st_h, 0, sizeof(st_head_t));
@@ -508,7 +536,8 @@ static const char *st_save(const frame_t *f, int n)
     }
     else if (cart == 4)
         st_sec("CRT4", 0x400000, 0x02400000u);
-    st_sec("CDBF", cdbf, 0);
+    if (cdbf)                                       /* (0 on level 6: CDST instead) */
+        st_sec("CDBF", cdbf, 0);
 
     /* written in that order */
     st_write(-1, st_h, sizeof(st_head_t));
@@ -553,11 +582,24 @@ static const char *st_save(const frame_t *f, int n)
     }
     else if (cart == 4)
         st_write(-2, (void *)0x22400000u, 0x400000);
-    st_write(-2, (void *)CDBF_BUF, cdbf);
+    if (cdbf)
+        st_write(-2, (void *)CDBF_BUF, cdbf);
+    if (!st_err && ST_API6())                       /* the CD drive, last: CDST, then the header again */
+    {
+        const st_sec_t *l = &st_h->sec[st_h->nsec - 1];
+
+        if (st_cdstate(0, l->off + l->size, 0) > 0)
+        {
+            st_sec("CDST", (u32)st_cdst, 0);
+            st_write(0, st_h, sizeof(st_head_t));
+        }
+    }
     m68k_release();
     if (st_err)
         return "SAVE FAILED: IS THERE A /STATE FOLDER?";
     st_used[n] = 1;
+    if (st_cdst_on && st_cdst <= 0)
+        return "SAVED, BUT NOT THE CD DRIVE";
     return sound ? 0 : "SAVED, BUT NOT THE SOUND CPU (OFF?)";
 }
 
@@ -685,18 +727,23 @@ static void st_cd_end(void)
    (Get Sector Info) can't be put back. HIRQ is left as it was. */
 static u32 st_cdbuf_why, st_cdbuf_at;              /* the save note: why the copy stopped (0: it didn't), where */
 
-static u32 st_cdbuf_get(void)                       /* the buffer into CDBF_BUF: its bytes */
+static u32 st_cdbuf_get(void)                       /* the buffer into CDBF_BUF: its bytes (0: on level 6) */
 {
-    u32 *q = (u32 *)CDBF_BUF + 1, k, n, w, i, t;
-    u16 h0 = CD_HIRQ, *d;
+    u32 *q = (u32 *)CDBF_BUF + 1, k, n, w, i, t, *d;
+    u16 h0 = CD_HIRQ;
 
     R32(CDBF_BUF) = 0;
     st_cdbuf_why = 0;
     /* End Data Transfer first: the SAROO refuses Get Sector Data while a
        transfer is open, and only this closes one. Metal Slug leaves its
-       last one open, all read (the FIFO empty): 0.89 copied nothing. */
+       last one open, all read (the FIFO empty): 0.89 copied nothing. Its
+       file calls refuse too, so level 6 needs it as well (then CDST). */
     cd_cmd(0x0600u, 0, 0, 0);
-    for (k = 0; k < 24; k++)
+    if (ST_API6())
+        k = 24;
+    else
+        k = 0;
+    for (; k < 24; k++)
     {
         if (!cd_cmd(0x5100u, 0, (u16)(k << 8), 0) || !(n = CD_CR(3)))
             continue;
@@ -712,14 +759,14 @@ static u32 st_cdbuf_get(void)                       /* the buffer into CDBF_BUF:
         st_cdbuf_why = 3;                           /* 3: Get Sector Data */
         if (!cd_cmd(0x6100u, 0, (u16)(k << 8), (u16)n))
             break;
-        d = (u16 *)(q + 3);
-        for (i = 0; i < w; i++)
+        d = q + 3;                                  /* the data port read 32 bits at a time (0.90 read 16: half the data) */
+        for (i = 0; i < w; i += 2)                  /* (w words: always even, a sector being whole longs) */
         {
-            for (t = 0; t < 2000000 && !st_fifo(); t++)
+            for (t = 0; t < 2000000 && st_fifo() < 2; t++)
                 ;
-            if (!st_fifo())
+            if (st_fifo() < 2)
                 break;
-            d[i] = R16(0x25818000u);
+            d[i / 2] = R32(0x25818000u);
         }
         cd_cmd(0x0600u, 0, 0, 0);                   /* End Data Transfer: the sectors stay */
         st_cdbuf_at = i;
@@ -734,14 +781,14 @@ static u32 st_cdbuf_get(void)                       /* the buffer into CDBF_BUF:
         R32(CDBF_BUF) += 1;
     }
     CD_HIRQ = h0;                                   /* (0 clears: the bits these commands set) */
-    return (u32)q - CDBF_BUF;
+    return ST_API6() ? 0 : (u32)q - CDBF_BUF;
 }
 
 static void st_cdbuf_put(void)                      /* CDBF_BUF (read from the state) into the CD block */
 {
     u32 *q = (u32 *)CDBF_BUF + 1, m, n, w, i, t, sz;
     u16 h0 = CD_HIRQ;
-    const u16 *d;
+    const u32 *d;
 
     cd_cmd(0x4804u, 0, 0xFF00u, 0);                 /* Reset Selector: every partition emptied (filters kept) */
     for (m = R32(CDBF_BUF); m && m < 25; m--)
@@ -754,12 +801,12 @@ static void st_cdbuf_put(void)                      /* CDBF_BUF (read from the s
         cd_cmd(0x60FFu, (u16)((sz >= 2352 ? 3u : sz >= 2340 ? 2u : sz >= 2336 ? 1u : 0u) << 8), 0, 0);
         if (!cd_cmd(0x6400u, 0, (u16)(q[0] << 8), (u16)n))  /* Set Sector Length (put only), Put Sector Data */
             break;
-        d = (const u16 *)(q + 3);
-        for (i = 0; i < w; i++)
+        d = q + 3;
+        for (i = 0; i < w; i += 2)
         {
-            for (t = 0; t < 2000000 && st_fifo() >= 0x7FFu; t++)
+            for (t = 0; t < 2000000 && st_fifo() >= 0x7FEu; t++)
                 ;
-            R16(0x25818000u) = d[i];
+            R32(0x25818000u) = d[i / 2];
         }
         cd_cmd(0x0600u, 0, 0, 0);                   /* End Data Transfer: the last sector taken */
         q += 3 + (w + 1) / 2;
@@ -1007,7 +1054,12 @@ static void st_note(const char *what, int n, const char *msg)
        loads, in game and from the desktop, where the helicopter comes:
        asking for sectors in a partition while CD audio played, as if read
        there before. Not saved: is anything held there when it saves? */
-    if (what[0] == 'S' && !msg)                     /* a save that worked: the buffer's copy (st_cdbuf_get) */
+    if (st_cdst_on)                                 /* level 6: the CD drive's state, bytes saved or the load's result */
+    {
+        p = s_cpy(p, ", CD STATE ");
+        p = s_dec(p, st_cdst);
+    }
+    else if (what[0] == 'S' && !msg)                /* a save that worked: the buffer's copy (st_cdbuf_get) */
     {
         p = s_cpy(p, ", CD BUFFER SAVED ");
         p = s_dec(p, (s32)st_h->sec[st_h->nsec - 1].size);
@@ -1041,6 +1093,7 @@ static const char *st_load(frame_t *f, int n)
     u32 i, buf, scsp, mon_vbi_old, gvbi;
     int sound, m68k_ok, cd, dsp_ok;
     st_file_fn r = (st_file_fn)SAROO_FN(0x08);
+    const st_sec_t *cdst;
 
     if (!saroo_ok())
         return "NO SAROO FILE CALLS";
@@ -1050,6 +1103,7 @@ static const char *st_load(frame_t *f, int n)
     st_make_name(n);
     st_err = 0;
     st_retries = 0;
+    st_cdst_on = 0;
     st_bump = ST_BUF;
     st_h = (st_head_t *)st_alloc(sizeof(st_head_t));
     for (i = 0; i < ST_TRIES && r(st_name, 0, sizeof(st_head_t), st_h) != (int)sizeof(st_head_t); i++)
@@ -1232,7 +1286,8 @@ static const char *st_load(frame_t *f, int n)
         for (i = 0x800; i < 0xC00; i += 2)
             R16(SCSP + i) = R16(scsp + i);
     sddrv_cdlev();                                 /* the CD audio's level in the SCSP, as the loaded driver has it */
-    cd = st_read("CDBL", 0, 12, buf) ? st_cd(buf) : 0;     /* the CD audio */
+    cdst = ST_API6() ? st_find("CDST") : 0;         /* the CD drive's whole state: its play too (below) */
+    cd = !cdst && st_read("CDBL", 0, 12, buf) ? st_cd(buf) : 0;    /* else the CD audio guessed */
 
     /* the master CPU */
     if (st_read("CPUM", 0, sizeof(frame_t) + 0x200, buf))
@@ -1244,6 +1299,13 @@ static const char *st_load(frame_t *f, int n)
     gvbi = 0;
     if (st_read("DBGI", (u32)((u32)&((snap_t *)0)->game_vbi), 4, buf))
         gvbi = R32(buf);
+    if (cdst)                                       /* after the last file call: the drive as saved */
+    {
+        cd_cmd(0x0600u, 0, 0, 0);                   /* (a transfer open would be refused) */
+        if (st_cdstate(1, cdst->off, cdst->size) < 0)
+            cd = -2;
+    }
+    else
     {
         const st_sec_t *s = st_find("CDBF");        /* the CD block's buffer, after the last file call */
 
@@ -1275,6 +1337,8 @@ static const char *st_load(frame_t *f, int n)
         return "LOADED, BUT A SECTION FAILED TO READ";
     if (sound && !m68k_ok)
         return "LOADED, BUT THE SOUND CPU DIDN'T START";
+    if (cd == -2)
+        return "LOADED, BUT NOT THE CD DRIVE";
     if (cd < 0)
         return "LOADED, BUT THE CD DIDN'T TAKE PLAY";
     return 0;
