@@ -148,7 +148,12 @@ stays on for writes only and never writes the card: each command (CR1-CR4,
 decoded from the store) is kept in the save scratch area (0x223BE000, the
 last 128), or, when the trap was held while the game masked interrupts
 (Metal Slug's CD library does), the drive's answer read then. They go to
-saroo.log with the reset button's note (or a crash's).
+saroo.log with the reset button's note (or a crash's). Since 0.92 the
+watch is only on when the load didn't bring the whole CD drive back (no
+CDST: firmware below API level 6, or a state saved before 0.91). Each
+command is a trap through the debugger's full entry, run from cart RAM;
+in 0.91 Metal Slug sent about 20 a frame while its helicopter's sprites
+came from the CD block's buffer, and the game crawled until they were in.
 
 Trap cost (0.77, a measurement): the plan is to record every write to the
 registers that can't be read back (VDP2, VDP1, the SCU) from the game's

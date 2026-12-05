@@ -1740,10 +1740,13 @@ static void dl_note(const frame_t *f, const char *what)
     }
     p = s_cpy(p, " FIFO ");
     p = s_dec(p, (s32)fifo);
-    p = s_cpy(p, ", CD WRITES ");
-    p = s_dec(p, (s32)dl_cdn);
-    p = s_cpy(p, " LAST AT ");
-    p = s_hex(p, dl_cdlast, 8);
+    if (dl_cd)                                      /* (not kept when the CD drive came back exactly) */
+    {
+        p = s_cpy(p, ", CD WRITES ");
+        p = s_dec(p, (s32)dl_cdn);
+        p = s_cpy(p, " LAST AT ");
+        p = s_hex(p, dl_cdlast, 8);
+    }
     if (dl_notes == 0)
     {
         p = s_cpy(p, ", WAITED ");
@@ -1758,7 +1761,7 @@ static void dl_note(const frame_t *f, const char *what)
     if (fifo)
         st_cd_end();
     w("/SAROO/saroo.log", -2, (int)(p - line), line);
-    if (f->type < 12)                               /* the reset button, a crash */
+    if (f->type < 12 && dl_cd)                      /* the reset button, a crash */
         cd_dump(w);
 }
 
@@ -2156,7 +2159,7 @@ static int tmps_remove(u32 pc)                      /* 1 if the game stopped on 
    address after it) is one of this debugger's own: a store breakpoint
    (recording after the reset button), a step's, a breakpoint, the game's
    start. After a desktop load each of those was noted in saroo.log as a
-   crash (0.91: 27 notes of 130 lines from a game's VDP2 copy loop, the
+   crash (0.91: 27 notes of 130 lines from Metal Slug's VDP2 copy loop, the
    frames after the reset button crawling while they were written). */
 static int own_trap(u32 a)
 {
@@ -3143,7 +3146,10 @@ void mon_main(frame_t *f)
             dl_notes = 0;
             dl_beat = 1;
             mon_rec_frames = dl_wait[0];
-            dl_cd = 1;                              /* and the game's CD commands kept (cd_rec) */
+            dl_cd = !st_cdst_on;                    /* and the game's CD commands kept (cd_rec), unless the whole
+                                                       drive came back (CDST): each is a trap through the full entry,
+                                                       and Metal Slug's (~20 a frame while its helicopter's sprites
+                                                       came from the CD buffer) slowed it to a crawl in 0.91 */
             CDR[0] = 0;
             dl_cdn = 0;
             dl_cdlast = 0;
