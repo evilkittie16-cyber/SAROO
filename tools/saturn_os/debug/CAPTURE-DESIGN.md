@@ -173,5 +173,20 @@ code, the hash table (256 x 16 bytes), the shadow and the slave's copy.
 7. The BIOS's writes before the game (section 7).
 8. SCSP's write-only registers through the same path.
 
+## Step 1 results (0.93, os110, 2026-12-05)
+
+Metal Slug and Virtua Fighter 2 both ran with every write trapped from
+the start, no copy loop skipped: no slowdown or flicker seen in either.
+Virtua Fighter 2 (DEBUG.LOG; Metal Slug's was overwritten), 2846 frames:
+95284 traps, 33 a frame on average, 2531 frames with 16-31; the worst
+frame 514 traps. 12.1 us a trap from the handler's first instruction to
+its rte (the 3 us target missed), the worst frame 5.7 ms; the busiest
+place the BIOS's interrupt code at 0600091E (SCU registers, about 12 a
+frame). The time is mostly the A-bus: the handler's code is fetched again
+from cart RAM after the game pushes it out of the cache, and each of the
+count's 5 stores writes through to cart RAM (recording needs 1-2). The
+cost is acceptable as it is, so step 2 goes ahead without the loop
+rebuild of section 3 coming first.
+
 Old states keep loading as now. A state with SHDW and a missed count of 0 is
 exact for every register on this list.
