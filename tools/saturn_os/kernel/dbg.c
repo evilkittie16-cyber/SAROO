@@ -207,6 +207,38 @@ int dbg_last_stop(char *buf, int size)
                     p += jo_sprintf(p, "\r\n");
             }
         }
+        /* after it: the capture (step 2, 0.94): the VDP2 registers' shadow */
+        if (q[75 + 13] & 4)
+        {
+            const volatile unsigned int *w = q + 167, *n = q + 172, *df = q + 180;
+            const volatile unsigned short *v = (const volatile unsigned short *)(SNAP_BASE + (2 + 24 + 16) * 4);
+            unsigned int nw = 0, k;
+
+            for (k = 0; k < 0x90; k++)
+                nw += (w[k >> 5] >> (k & 31)) & 1;
+            p += jo_sprintf(p, "\r\nCAPTURE (EVERY VDP2 REGISTER WRITE FROM THE GAME'S START, INTO A SHADOW): %u OF 144 REGISTERS WRITTEN,\r\n"
+                               "%u PUT BACK FROM IT AT THIS STOP\r\n", nw, n[7]);
+            p += jo_sprintf(p, "WRITES RECORDED BY THE FAST PATH %u, ITS WRITES TO THE OTHER BLOCKS (SCU, VDP1) %u, PLACES LEARNT %u,\r\n"
+                               "TRAPS SENT TO THE FULL ENTRY %u, WRITES MISSED %u (STORE BREAKPOINTS PLANTED), RECORDED AT STORE\r\n"
+                               "BREAKPOINTS %u, PAUSES %u\r\n", n[0], n[1], n[2], n[5], n[3], n[4], n[6]);
+            p += jo_sprintf(p, "WRITTEN (A BIT EACH, REGISTER 000 = BIT 0 OF THE FIRST): %08X %08X %08X %08X %08X\r\n",
+                            w[0], w[1], w[2], w[3], w[4]);
+            if (!df[0])
+                p += jo_sprintf(p, "THE OLD WAYS (THE GAME'S COPY, ITS RAM, THE RESET BUTTON'S FRAMES, A GUESS) GAVE THE SAME VALUES\r\n");
+            else
+            {
+                p += jo_sprintf(p, "DIFFERENT FROM THE OLD WAYS (REGISTER: OLD -> SHADOW):\r\n");
+                for (k = 0; k < 64 && df[k]; k++)
+                {
+                    unsigned int off = (df[k] >> 16) & 0x1FF;
+
+                    p += jo_sprintf(p, (k % 6 == 5) ? " %03X: %04X->%04X\r\n" : " %03X: %04X->%04X,",
+                                    off, df[k] & 0xFFFF, v[off / 2]);
+                }
+                if (k % 6)
+                    p += jo_sprintf(p, "\r\n");
+            }
+        }
     }
     p += jo_sprintf(p, "VDP2 REGISTERS AS PUT BACK (READ, RECORDED, FROM RAM OR THE COPY)\r\n");
     {

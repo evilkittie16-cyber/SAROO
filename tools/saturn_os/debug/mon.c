@@ -80,7 +80,12 @@ typedef struct
                                                        (PC), their traps (block in bits 30-31), traps without a match flag, copy
                                                        loops skipped, their ends seen, the exit waited for at the stop, 2 spare;
                                                        ticks in clock/8 ticks */
+    u32  cap_w[5];                                  /* the capture (step 2): VDP2 registers written since the start, a bit each */
+    u32  cap_n[8];                                  /* mon_cap */
+    u32  cap_diff[64];                              /* 0x80000000 | offset << 16 | the old ways' value, where the shadow
+                                                       differed (0: the end) */
 } snap_t;
+typedef char snap_fits[sizeof(snap_t) <= 0x600 ? 1 : -1];  /* (below 0x223BF600: BIOSINT.BIN) */
 
 #define SNAP        ((volatile snap_t *)0x223BF000u)
 #define SNAP_MAGIC  0x534E4150u                     /* 'SNAP' */
@@ -594,12 +599,44 @@ static int vbi_count(int full)
     return 1;
 }
 
+/* Full capture, step 2 (CAPTURE-DESIGN.md): the last value the game wrote
+   to each VDP2 register since its start. meas_fast (crt.S) looks each trap's
+   PC up in mon_capt (hashed as mon_mpc: PC >> 1 & 255) and puts a VDP2
+   write in mon_capv / mon_capw itself. A PC not there goes through the full
+   entry, where cap_learn finds its store (rec_search) and puts it in;
+   stores it can't work out get store breakpoints, which record exactly
+   (sbp_hit). A stop puts back what's in the shadow (cap_merge). */
+typedef struct
+{
+    u32 pc;                                         /* 0: empty */
+    u16 op;                                         /* the code at pc when learnt (meas_fast checks it) */
+    u8  kind, base;                                 /* kind 0: not worked out (the full entry), 1 word, 2 long; base 16: GBR */
+    s32 add;                                        /* the address: R[base] + add (+ R[xreg]) */
+    u8  vreg, xreg;                                 /* the value's register; xreg 0xFF: none */
+    u16 pad;
+} cap_t;
+#define CAP_N       256
+cap_t       mon_capt[CAP_N];
+u16         mon_capv[N_VREGS];
+u8          mon_capw[N_VREGS];
+u32         mon_cap[8];                             /* [0] VDP2 writes recorded by meas_fast, [1] its writes to the other
+                                                       blocks (SCU, VDP1: step 3), [2] places learnt, [3] writes missed
+                                                       (store breakpoints planted), [4] recorded at store breakpoints,
+                                                       [5] traps sent to the full entry, [6] pauses (the break unit used
+                                                       for something else), [7] registers put back from the shadow at
+                                                       the last stop */
+static u32  cap_diff[64];                           /* at that stop: 0x80000000 | offset << 16 | the value the old ways gave */
+static int  ncap_diff, rec_any, cap_was_on;
+static int  meas_on(void);
+
 static void rec_put(u32 a, u16 v)
 {
     u32 o = (a & 0x1FFu) / 2;
 
     if ((a & 0x1FFFFE00u) != 0x05F80000u || o >= N_VREGS)
         return;
+    mon_capv[o] = v;                                /* (the capture's shadow too) */
+    mon_capw[o] = 1;
     if (!(rec_have[o >> 5] & (1u << (o & 31))))
     {
         rec_have[o >> 5] |= 1u << (o & 31);
@@ -807,7 +844,8 @@ static int rec_apply(const memo_t *d, const u32 *r, u32 gbr)
 
     a = (d->base < 16 ? r[(int)d->base] : gbr) - (u32)d->delta + d->x + (d->xreg >= 0 ? r[0] : 0u);
     if ((a & 0x1FFFFE00u) != 0x05F80000u || (a & 0x1FFu) >= N_VREGS * 2u)
-        return 0;
+        return rec_any && ((a & 0x0FF00000u) == 0x05F00000u || (a & 0x0FFF0000u) == 0x05D00000u);
+                                                    /* (cap_learn: a store to another watched block is learnt too) */
     if (rec_record)
     {
         v = r[(int)d->vreg];
@@ -1127,8 +1165,12 @@ static void sbp_hit(frame_t *f, int i)
             rec_put(a + 2, (u16)v);
         sbp_vdp[i] = 1;
         nrec_writes++;
+        if (meas_on())
+            mon_cap[4]++;
         rec_learn(f, f->pc, &d, a, size);
     }
+    else if (meas_on() && ((a & 0x0FF00000u) == 0x05F00000u || (a & 0x0FFF0000u) == 0x05D00000u))
+        sbp_vdp[i] = 1;                             /* (the capture: the other watched blocks' stores stay too) */
     if (size == 4)
         R32(a) = v;
     else
@@ -1138,6 +1180,61 @@ static void sbp_hit(frame_t *f, int i)
     f->pc += 2;
     if (!sbp_vdp[i] && ++sbp_hits[i] >= SBP_TRIES)
         sbp_drop(i);
+}
+
+static void cap_put(u32 t, const memo_t *d)
+{
+    cap_t *e = &mon_capt[(t >> 1) & (CAP_N - 1)];
+
+    e->pc = 0;
+    e->op = CODE(t);
+    e->kind = d ? (u8)(d->lng ? 2 : 1) : 0;
+    e->base = d ? (u8)d->base : 0;
+    e->add = d ? (s32)d->x - d->delta : 0;
+    e->vreg = d ? (u8)d->vreg : 0;
+    e->xreg = (d && d->xreg >= 0) ? (u8)d->xreg : 0xFF;
+    e->pc = t;
+}
+
+/* a capture trap meas_fast couldn't take (full entry): the store behind it
+   found and learnt (and this write recorded), or store breakpoints planted
+   around it (one it can't work out: a trap held while the game masked
+   interrupts, a register changed since the store) */
+static void cap_learn(const frame_t *f)
+{
+    u32 t = f->pc;
+    cap_t *e = &mon_capt[(t >> 1) & (CAP_N - 1)];
+    memo_t *d;
+
+    if (!readable(t) || (t & 1))
+    {
+        mon_cap[3]++;
+        return;
+    }
+    if (e->pc == t && e->op == CODE(t) && !e->kind)
+    {                                               /* known as one it can't work out: its store breakpoints again */
+        mon_cap[3]++;                               /* (they go at each stop) */
+        sbp_plant(t);
+        return;
+    }
+    if (!trap_late(t))
+    {
+        rec_any = 1;
+        rec_record = 1;
+        if (rec_search(f) && (d = memo_find(t)) != 0 && d->s)
+        {
+            rec_any = 0;
+            rec_record = 0;
+            mon_cap[2]++;
+            cap_put(t, d);
+            return;
+        }
+        rec_any = 0;
+        rec_record = 0;
+    }
+    mon_cap[3]++;
+    sbp_plant(t);
+    cap_put(t, 0);
 }
 
 static void rec_start(void)
@@ -1428,6 +1525,33 @@ static void sreg_count(int *nr, int *nm, int *ng, u16 *g)
     }
 }
 
+/* The capture's shadow: every VDP2 register the game wrote since its start
+   (not the status ones) beats the old ways (the frames after the reset
+   button, the game's RAM, its copy, a guess); where they differ, the old
+   value is kept for DEBUG.LOG. Marked recorded, so the screen puts them back. */
+static void cap_merge(void)
+{
+    int i;
+
+    ncap_diff = 0;
+    mon_cap[7] = 0;
+    for (i = 0; i < N_VREGS; i++)
+        if (mon_capw[i] && (i < 2 || i > 5))
+        {
+            if (vregs[i] != mon_capv[i] && ncap_diff < 64)
+                cap_diff[ncap_diff++] = 0x80000000u | (u32)i * 2u << 16 | vregs[i];
+            vregs[i] = mon_capv[i];
+            rec[i] = mon_capv[i];
+            if (!(rec_have[i >> 5] & (1u << (i & 31))))
+            {
+                rec_have[i >> 5] |= 1u << (i & 31);
+                nrec++;
+            }
+            rec_win[i >> 5] |= 1u << (i & 31);
+            mon_cap[7]++;
+        }
+}
+
 static void screen_on(void)
 {
     u32 i;
@@ -1448,6 +1572,7 @@ static void screen_on(void)
                 if (src_of[i] && !(rec_win[i >> 5] & (1u << (i & 31))))
                     vregs[i] = R16(src_of[i]);      /* not written in the last frames: the game's value now, where it copies it from */
             }
+        cap_merge();                                /* the capture's shadow over all of that */
         for (i = 0x78 / 2; i <= 0x7C / 2; i += 2)   /* NBG0's zoom guessed as 0 (never set so: no copy of it): 1.0, as most games have it */
             if (!reg_known(i) && !reg_known(i + 1) && vregs[i] == 0 && vregs[i + 1] == 0)
                 vregs[i] = 1;
@@ -2021,6 +2146,9 @@ static void ubc_apply(void)
         BBRB = 0;
     mon_bg_on = !watch_on && !rec_on && rec_bg;     /* (vbi_entry turns it off for the VBLANK handler, vbi_exit on) */
     mon_mf[0] = (u32)meas_on();                     /* (ubr_entry: the trap count's traps to meas_fast) */
+    if (MEAS && cap_was_on && !meas_on() && !rec_on)
+        mon_cap[6]++;                               /* the capture paused (a watch, a step in ROM): writes may be missed */
+    cap_was_on = meas_on() || rec_on;
     BRCR = brcr;
 }
 
@@ -2769,6 +2897,15 @@ static void snapshot(const frame_t *f)
     s->slave[2] = sj_mbox;
     s->slave[3] = sj_tries;
     meas_snap(s->meas);
+    for (i = 0; i < 5; i++)
+        s->cap_w[i] = 0;
+    for (i = 0; i < N_VREGS; i++)
+        if (mon_capw[i])
+            s->cap_w[i >> 5] |= 1u << (i & 31);
+    for (i = 0; i < 8; i++)
+        s->cap_n[i] = mon_cap[i];
+    for (i = 0; i < 64; i++)
+        s->cap_diff[i] = i < ncap_diff ? cap_diff[i] : 0;
     s->slave[4] = sj_mbox ?R32((sj_mbox & 0x07FFFFFFu) | 0x20000000u) : 0;
     for (i = 0; i < 16; i++)
         s->slave[8 + i] = R32(0x26000FC0u + (u32)i * 4);
@@ -2917,14 +3054,15 @@ void mon_main(frame_t *f)
         return;
     }
     if (f->type == 12 && meas_on())
-    {                                               /* (a trap count trap the fast path didn't take: on) */
+    {                                               /* (a capture trap meas_fast didn't take: learnt, on) */
+        cap_learn(f);
         ubc_apply();
         mon_busy = 0;
         return;
     }
     if (f->type == 11 && auto_slot)                 /* the reset button before the load from the desktop: no load */
         auto_slot = 0;
-    if (f->type == 4 && rec_on)                     /* a store breakpoint: recorded, done, and on */
+    if (f->type == 4 && (rec_on || meas_on()))      /* a store breakpoint: recorded, done, and on */
     {
         int i = sbp_find(f->pc);
 
@@ -2986,6 +3124,8 @@ void mon_main(frame_t *f)
     was_tmp = tmps_remove(f->pc);
     was_bp = bps_in && bp_find(f->pc) >= 0;
     bps_remove();
+    sbps_remove();                                  /* (the capture's store breakpoints: not in the game's code at a stop,
+                                                       nor in a state; planted again at their next trap) */
     if (f->type == 12 && ubc_step && (brcr & 0x8000))
         was_tmp = 1;
     ubc_step = 0;

@@ -47,7 +47,7 @@ _mon_header:
 	.global	_ubr_entry
 _ubr_entry:
 	mov.l	r0, @-r15		! the trap count on (mon_mf[0]): meas_fast
-	mov.l	mf_p, r0
+	mov.l	mf_p0, r0
 	mov.l	@r0, r0
 	tst	r0, r0
 	bt	1f
@@ -82,7 +82,7 @@ ubr_old:
 	mov	r15, r5
 	add	#80, r5
 	mov.l	@r5, r5			! PC
-	mov.l	rec_fast_p, r1
+	mov.l	rec_fast_p0, r1
 	jsr	@r1
 	mov	r15, r4
 	tst	r0, r0			! T = 1: not handled here
@@ -205,100 +205,143 @@ ignore:
 	rte
 	nop
 
-! Full capture, step 1 (CAPTURE-DESIGN.md): the cost of a lean trap. Every
-! CPU write to the VDP2, SCU (channel B) and VDP1 (channel A) registers from
-! the game's start comes here, on the game's stack, with r0 already pushed:
-! counted (mon_mf: by channel, by frame, by place in mon_mpc hashed on the
-! PC) and timed with the FRT from here to the rte, then back to the game.
-! The first trap in a new frame hands the last frame's numbers to
-! mon_mf_frame_end (mon.c). The stack: r5, r4, r3, r2, r1, r0, PC, SR.
+	.align	2			! (ubr_entry's constants: the pool at the end is too far)
+mf_p0:		.long	_mon_mf
+rec_fast_p0:	.long	_mon_rec_fast
+
+! r1-r14 back from R[], the frame dropped, r0 back from its push: the stack
+! as ubr_entry found it (inline: a bsr would change the game's PR)
+.macro mf_restore
+	mov.l	@(4, r15), r1
+	mov.l	@(8, r15), r2
+	mov.l	@(12, r15), r3
+	mov.l	@(16, r15), r4
+	mov.l	@(20, r15), r5
+	mov.l	@(24, r15), r6
+	mov.l	@(28, r15), r7
+	mov.l	@(32, r15), r8
+	mov.l	@(36, r15), r9
+	mov.l	@(40, r15), r10
+	mov.l	@(44, r15), r11
+	mov.l	@(48, r15), r12
+	mov.l	@(52, r15), r13
+	mov.l	@(56, r15), r14
+	add	#68, r15
+	mov.l	@r15+, r0
+.endm
+! Full capture (CAPTURE-DESIGN.md). Every CPU write to the VDP2, SCU
+! (channel B) and VDP1 (channel A) registers from the game's start comes
+! here, on the game's stack, with r0 already pushed. Step 1: counted
+! (mon_mf: by channel, by frame, by place in mon_mpc hashed on the PC) and
+! timed with the FRT from here to the rte. Step 2: the store is looked up by
+! the trap's PC in mon_capt (same hash), the address and value worked out
+! from the registers, and a VDP2 register write put in the shadow
+! (mon_capv, mon_capw). A PC not there (or whose code changed, or one the
+! debugger can't work out) goes to the full entry: cap_learn (mon.c). The
+! first trap in a new frame hands the last frame's numbers to
+! mon_mf_frame_end. The stack: R[0..15] (R[15] as before the exception),
+! R[16] = GBR, then the pushed r0, PC, SR.
 meas_fast:
-	mov.l	r1, @-r15
-	mov.l	r2, @-r15
-	mov.l	r3, @-r15
-	mov.l	r4, @-r15
-	mov.l	r5, @-r15
-	mov.l	busy_p, r1
-	mov.l	@r1, r1
-	tst	r1, r1
-	bf	mf_slow			! (the debugger running: as before)
-	mov.w	frt_w, r5		! FRC: the upper byte first (it latches the lower)
-	mov.b	@(2, r5), r0
-	extu.b	r0, r2
-	mov.b	@(3, r5), r0
+	add	#-68, r15
+	mov.l	r1, @(4, r15)
+	mov.l	r2, @(8, r15)
+	mov.l	r3, @(12, r15)
+	mov.l	r4, @(16, r15)
+	mov.l	r5, @(20, r15)
+	mov.l	r6, @(24, r15)
+	mov.l	r7, @(28, r15)
+	mov.l	r8, @(32, r15)
+	mov.l	r9, @(36, r15)
+	mov.l	r10, @(40, r15)
+	mov.l	r11, @(44, r15)
+	mov.l	r12, @(48, r15)
+	mov.l	r13, @(52, r15)
+	mov.l	r14, @(56, r15)
+	mov	r15, r8
+	add	#64, r8			! r8: R[16]; the pushed r0, PC, SR above it
+	mov.l	@(4, r8), r0
+	mov.l	r0, @r15		! R[0]
+	mov	r15, r0
+	add	#80, r0
+	mov.l	r0, @(60, r15)		! R[15]
+	stc	gbr, r0
+	mov.l	r0, @r8			! R[16]
+	mov.l	busy_p, r0
+	mov.l	@r0, r0
+	tst	r0, r0
+	bt	0f
+	bra	mf_slow			! (the debugger running: as before)
+	nop
+0:
+	mov.w	frt_w, r11		! r11: the FRT; FRC upper byte first (it latches the lower)
+	mov.b	@(2, r11), r0
+	extu.b	r0, r10
+	mov.b	@(3, r11), r0
 	extu.b	r0, r0
-	shll8	r2
-	or	r0, r2			! r2: the start
-	mov.l	mf_p, r1
+	shll8	r10
+	or	r0, r10			! r10: the start
+	mov.l	mf_p, r9		! r9: mon_mf
 	mov.l	frames_p, r0
-	mov.l	@r0, r3			! r3: this frame (vbi_entry's count)
-	mov.l	@(36, r1), r0		! [9] started
+	mov.l	@r0, r12		! r12: this frame (vbi_entry's count)
+	mov.l	@(36, r9), r0		! [9] started
 	tst	r0, r0
 	bf	1f
 	mov	#1, r0
-	mov.l	r0, @(36, r1)
-	mov.l	r3, @(40, r1)		! [10] the first trap's frame
-	mov.l	r3, @(4, r1)		! [1] the current frame
+	mov.l	r0, @(36, r9)
+	mov.l	r12, @(40, r9)		! [10] the first trap's frame
+	mov.l	r12, @(4, r9)		! [1] the current frame
 1:
-	mov.l	@(4, r1), r0
-	cmp/eq	r3, r0
+	mov.l	@(4, r9), r0
+	cmp/eq	r12, r0
 	bt	2f
-	mov.l	r6, @-r15		! a new frame: the last one's numbers (C: r0-r7,
-	mov.l	r7, @-r15		! PR, MACH, MACL may change)
-	sts.l	pr, @-r15
+	sts.l	pr, @-r15		! a new frame: the last one's numbers (C keeps r8-r14)
 	sts.l	mach, @-r15
 	sts.l	macl, @-r15
-	mov.l	r2, @-r15
-	mov.l	r3, @-r15
 	mov.l	frame_end_p, r0
 	jsr	@r0
 	nop
-	mov.l	@r15+, r3
-	mov.l	@r15+, r2
 	lds.l	@r15+, macl
 	lds.l	@r15+, mach
 	lds.l	@r15+, pr
-	mov.l	@r15+, r7
-	mov.l	@r15+, r6
-	mov.l	mf_p, r1
-	mov.l	r3, @(4, r1)
+	mov.l	r12, @(4, r9)
 2:
-	mov.l	@(8, r1), r0		! [2] this frame's traps
+	mov.l	@(8, r9), r0		! [2] this frame's traps
 	add	#1, r0
-	mov.l	r0, @(8, r1)
+	mov.l	r0, @(8, r9)
 	mov.w	brcr_w, r5
 	mov.w	@r5, r3			! r3: BRCR
 	mov	r3, r0
 	shlr8	r0
 	tst	#0x80, r0		! channel A's match flag (CMFCA)
 	bt	3f
-	mov.l	@(20, r1), r0		! [5] channel A (VDP1)
+	mov.l	@(20, r9), r0		! [5] channel A (VDP1)
 	add	#1, r0
 	bra	4f
-	mov.l	r0, @(20, r1)
+	mov.l	r0, @(20, r9)
 3:
-	mov.l	@(16, r1), r0		! [4] channel B (VDP2, SCU)
+	mov.l	@(16, r9), r0		! [4] channel B (VDP2, SCU)
 	add	#1, r0
-	mov.l	r0, @(16, r1)
+	mov.l	r0, @(16, r9)
 4:
 	mov.w	flags_w, r0		! no match flag at all: a write right after
 	tst	r0, r3			! another, whose trap came after that one's
 	bf	5f			! flags were cleared
-	mov.l	@(32, r1), r0		! [8]
+	mov.l	@(32, r9), r0		! [8]
 	add	#1, r0
-	mov.l	r0, @(32, r1)
+	mov.l	r0, @(32, r9)
 5:
 	mov.w	clr_w, r0
 	and	r0, r3
 	mov.w	r3, @r5			! both channels' match flags cleared: armed again
-	mov.l	@(24, r15), r3		! the place: the trap's PC, hashed
+	mov.l	@(8, r8), r3		! r3: the trap's PC
 	mov	r3, r0
 	shlr	r0
 	and	#0xFF, r0
+	mov	r0, r13			! r13: its hash
 	shll2	r0
 	shll	r0
 	mov.l	mpc_p, r4
-	add	r0, r4			! r4: its entry (PC, traps)
+	add	r0, r4			! the place's count
 	mov.l	@r4, r0
 	cmp/eq	r3, r0
 	bt	6f
@@ -311,61 +354,148 @@ meas_fast:
 	bra	8f
 	mov.l	r0, @(4, r4)
 7:
-	mov.l	@(28, r1), r0		! [7] traps at places not kept
+	mov.l	@(28, r9), r0		! [7] traps at places not kept
 	add	#1, r0
-	mov.l	r0, @(28, r1)
+	mov.l	r0, @(28, r9)
 8:
-	mov.w	frt_w, r5		! the time: FRC now, minus the start
-	mov.b	@(2, r5), r0
+	mov	r13, r0			! the capture: the store learnt for this PC
+	shll2	r0
+	shll2	r0
+	mov.l	capt_p, r4
+	add	r0, r4			! r4: its mon_capt entry
+	mov.l	@r4, r0
+	cmp/eq	r3, r0
+	bt	10f
+	bra	cap_slow		! (not learnt)
+	nop
+10:
+	mov.w	@(4, r4), r0		! the code there, as when it was learnt
+	mov	r0, r1
+	mov.w	@r3, r0
+	cmp/eq	r1, r0
+	bt	11f
+	bra	cap_slow		! (other code loaded there)
+	nop
+11:
+	mov.b	@(6, r4), r0		! kind: 1 word, 2 long, 0 not worked out
+	tst	r0, r0
+	bf	12f
+	bra	cap_slow
+	nop
+12:
+	mov	r0, r6
+	mov.b	@(7, r4), r0		! the address: R[base] + add (+ R[xreg])
+	shll2	r0
+	mov.l	@(r0, r15), r1
+	mov.l	@(8, r4), r0
+	add	r0, r1
+	mov.b	@(13, r4), r0
+	cmp/pz	r0
+	bf	13f			! (0xFF: no index register)
+	shll2	r0
+	mov.l	@(r0, r15), r0
+	add	r0, r1
+13:
+	mov.b	@(12, r4), r0		! r2: the value
+	shll2	r0
+	mov.l	@(r0, r15), r2
+	mov.l	v2m_l, r0		! a VDP2 register?
+	and	r1, r0
+	mov.l	v2_l, r7
+	cmp/eq	r7, r0
+	bf	cap_other
+	mov.w	c1ff_w, r0
+	and	r1, r0
+	mov	r0, r5			! r5: its offset
+	mov	r6, r0
+	cmp/eq	#2, r0
+	bt	cap_long
+	mov.w	c120_w, r7
+	cmp/hs	r7, r5
+	bt	cap_other
+	mov.l	capv_p, r7
+	mov	r5, r0
+	bra	cap_mark
+	mov.w	r2, @(r0, r7)
+cap_long:
+	mov	r5, r0
+	add	#2, r0
+	mov.w	c120_w, r7
+	cmp/hs	r7, r0
+	bt	cap_other
+	mov.l	capv_p, r7
+	mov	r5, r0
+	swap.w	r2, r1
+	mov.w	r1, @(r0, r7)		! the upper half at the offset
+	add	#2, r0
+	mov.w	r2, @(r0, r7)		! the lower half after it
+	mov.l	capw_p, r7
+	shlr	r0
+	mov	#1, r1
+	mov.b	r1, @(r0, r7)
+cap_mark:
+	mov.l	capw_p, r7		! written
+	mov	r5, r0
+	shlr	r0
+	mov	#1, r1
+	mov.b	r1, @(r0, r7)
+	mov.l	cap_p, r7		! mon_cap[0]: VDP2 writes recorded here
+	mov.l	@r7, r0
+	add	#1, r0
+	bra	cap_done
+	mov.l	r0, @r7
+cap_other:
+	mov.l	cap_p, r7		! mon_cap[1]: writes to the other blocks
+	mov.l	@(4, r7), r0
+	add	#1, r0
+	mov.l	r0, @(4, r7)
+cap_done:
+	mov.b	@(2, r11), r0		! the time: FRC now, minus the start
 	extu.b	r0, r3
-	mov.b	@(3, r5), r0
+	mov.b	@(3, r11), r0
 	extu.b	r0, r0
 	shll8	r3
 	or	r0, r3
-	sub	r2, r3
+	sub	r10, r3
 	extu.w	r3, r3
 	mov.w	big_w, r0
 	cmp/hs	r0, r3
-	bt	9f			! (the FRC cleared by a compare match meanwhile)
-	mov.b	@(6, r5), r0		! TCR: the FRT's clock, which the game sets;
+	bt	15f			! (the FRC cleared by a compare match meanwhile)
+	mov.b	@(6, r11), r0		! TCR: the FRT's clock, which the game sets;
 	and	#3, r0			! in clock/8 ticks
 	cmp/eq	#1, r0
-	bf	10f
+	bf	16f
 	shll2	r3
-10:
+16:
 	cmp/eq	#2, r0
-	bf	11f
+	bf	17f
 	shll2	r3
 	shll2	r3
-11:
-	mov.l	@(12, r1), r0		! [3] this frame's ticks
+17:
+	mov.l	@(12, r9), r0		! [3] this frame's ticks
 	add	r3, r0
-	mov.l	r0, @(12, r1)
-	mov.l	@(24, r1), r0		! [6] ticks
+	mov.l	r0, @(12, r9)
+	mov.l	@(24, r9), r0		! [6] ticks
 	add	r3, r0
-	bra	12f
-	mov.l	r0, @(24, r1)
-9:
-	mov.l	@(44, r1), r0		! [11] timings dropped
+	bra	18f
+	mov.l	r0, @(24, r9)
+15:
+	mov.l	@(44, r9), r0		! [11] timings dropped
 	add	#1, r0
-	mov.l	r0, @(44, r1)
-12:
-	mov.l	@r15+, r5
-	mov.l	@r15+, r4
-	mov.l	@r15+, r3
-	mov.l	@r15+, r2
-	mov.l	@r15+, r1
-	mov.l	@r15+, r0
+	mov.l	r0, @(44, r9)
+18:
+	mf_restore
 	rte
 	nop
+cap_slow:
+	mov.l	cap_p, r7		! mon_cap[5]: traps to the full entry
+	mov.l	@(20, r7), r0
+	add	#1, r0
+	mov.l	r0, @(20, r7)
 mf_slow:
-	mov.l	@r15+, r5
-	mov.l	@r15+, r4
-	mov.l	@r15+, r3
-	mov.l	@r15+, r2
-	mov.l	@r15+, r1
+	mf_restore
 	bra	ubr_old
-	mov.l	@r15+, r0
+	nop
 
 	.align	1
 frt_w:		.short	0xFE10		! (sign-extended: 0xFFFFFE10, the FRT)
@@ -373,6 +503,8 @@ brcr_w:		.short	0xFF78		! 0xFFFFFF78
 flags_w:	.short	0x8080		! CMFCA, CMFCB
 clr_w:		.short	0x3F3F		! ~0xC0C0: the four match flags
 big_w:		.short	0x1000
+c1ff_w:		.short	0x01FF
+c120_w:		.short	0x0120		! N_VREGS * 2
 	.align	2
 
 ! The game's VBLANK-IN handler, run at interrupt level 14 instead of 15. The
@@ -512,6 +644,12 @@ _vbi_exit:
 
 	.align	2
 mf_p:		.long	_mon_mf
+capt_p:		.long	_mon_capt
+capv_p:		.long	_mon_capv
+capw_p:		.long	_mon_capw
+cap_p:		.long	_mon_cap
+v2m_l:		.long	0x1FFFFE00
+v2_l:		.long	0x05F80000
 mpc_p:		.long	_mon_mpc
 frame_end_p:	.long	_mon_mf_frame_end
 bg_on_p:	.long	_mon_bg_on

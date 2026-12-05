@@ -1218,6 +1218,11 @@ static const char *st_load(frame_t *f, int n)
         if (st_vhow[0] != 2)
             vregs[0] = tvmd;
         st_vload = 1;
+        for (i = 0; i < N_VREGS; i++)               /* the capture's shadow: what the state knew, nothing more */
+        {                                           /* (until SHDW in states, step 5) */
+            mon_capv[i] = vregs[i];
+            mon_capw[i] = (u8)(st_vhow[i] != 0);
+        }
     }
 
     /* the sound: the SCSP registers that read back, RAM, then the sound CPU
