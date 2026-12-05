@@ -386,7 +386,6 @@ static const char *st_save(const frame_t *f, int n)
     if (st_fifo() && !st_fifo_ok)                   /* the CD data FIFO in use: the game's CD read (ui: C twice) */
         return "CD TRANSFER OPEN: RUN ON, TRY AGAIN";
     st_fifo_ok = 0;
-    cdbf = st_cdbuf_get();                          /* (before any file call: it uses the FIFO too) */
     st_make_name(n);
     st_err = 0;
     st_retries = 0;
@@ -448,6 +447,9 @@ static const char *st_save(const frame_t *f, int n)
     R16(cdbl + 2) = R16(0x2589000Cu);
     for (i = 0; i < 4; i++)
         R16(cdbl + 4 + i * 2) = R16(0x25890018u + i * 4);
+    cdbf = st_cdbuf_get();                          /* after CDBL (its commands' answers replace the drive's report:
+                                                       0.89 saved those, and its loads paused the music), before
+                                                       any file call (it uses the FIFO too) */
     bram = st_alloc(0x8000);
     for (i = 0; i < 0x8000; i++)
         R8(bram + i) = R8(0x20180001u + i * 2);
@@ -681,20 +683,34 @@ static void st_cd_end(void)
    word by word as the FIFO fills). Put back with Put Sector Data at that
    size, after every partition is emptied. A sector's FAD and subheader
    (Get Sector Info) can't be put back. HIRQ is left as it was. */
+static u32 st_cdbuf_why, st_cdbuf_at;              /* the save note: why the copy stopped (0: it didn't), where */
+
 static u32 st_cdbuf_get(void)                       /* the buffer into CDBF_BUF: its bytes */
 {
     u32 *q = (u32 *)CDBF_BUF + 1, k, n, w, i, t;
     u16 h0 = CD_HIRQ, *d;
 
     R32(CDBF_BUF) = 0;
+    st_cdbuf_why = 0;
+    /* End Data Transfer first: the SAROO refuses Get Sector Data while a
+       transfer is open, and only this closes one. Metal Slug leaves its
+       last one open, all read (the FIFO empty): 0.89 copied nothing. */
+    cd_cmd(0x0600u, 0, 0, 0);
     for (k = 0; k < 24; k++)
     {
         if (!cd_cmd(0x5100u, 0, (u16)(k << 8), 0) || !(n = CD_CR(3)))
             continue;
+        st_cdbuf_at = k;
+        st_cdbuf_why = 1;                           /* 1: Calculate/Get Actual Size */
         if (!cd_cmd(0x5200u, 0, (u16)(k << 8), (u16)n) || !cd_cmd(0x5300u, 0, 0, 0))
             break;
         w = (u32)(CD_CR(0) & 0xFFu) << 16 | CD_CR(1);
-        if (!w || w > 200u * 1176u || !cd_cmd(0x6100u, 0, (u16)(k << 8), (u16)n))
+        st_cdbuf_at = w;
+        st_cdbuf_why = 2;                           /* 2: the size (words) out of range */
+        if (!w || w > 200u * 1176u)
+            break;
+        st_cdbuf_why = 3;                           /* 3: Get Sector Data */
+        if (!cd_cmd(0x6100u, 0, (u16)(k << 8), (u16)n))
             break;
         d = (u16 *)(q + 3);
         for (i = 0; i < w; i++)
@@ -706,8 +722,11 @@ static u32 st_cdbuf_get(void)                       /* the buffer into CDBF_BUF:
             d[i] = R16(0x25818000u);
         }
         cd_cmd(0x0600u, 0, 0, 0);                   /* End Data Transfer: the sectors stay */
+        st_cdbuf_at = i;
+        st_cdbuf_why = 4;                           /* 4: the data stopped coming, after this many words */
         if (i < w)
             break;
+        st_cdbuf_why = 0;
         q[0] = k;
         q[1] = n;
         q[2] = w;
@@ -988,6 +1007,20 @@ static void st_note(const char *what, int n, const char *msg)
        loads, in game and from the desktop, where the helicopter comes:
        asking for sectors in a partition while CD audio played, as if read
        there before. Not saved: is anything held there when it saves? */
+    if (what[0] == 'S' && !msg)                     /* a save that worked: the buffer's copy (st_cdbuf_get) */
+    {
+        p = s_cpy(p, ", CD BUFFER SAVED ");
+        p = s_dec(p, (s32)st_h->sec[st_h->nsec - 1].size);
+        p = s_cpy(p, " BYTES");
+        if (st_cdbuf_why)
+        {
+            p = s_cpy(p, " (STOPPED: ");
+            p = s_dec(p, (s32)st_cdbuf_why);
+            *p++ = ' ';
+            p = s_dec(p, (s32)st_cdbuf_at);
+            *p++ = ')';
+        }
+    }
     p = s_cpy(p, ", CD BUFFER: FREE ");
     p = s_dec(p, cd_cmd(0x5000u, 0, 0, 0) ? (s32)CD_CR(1) : -1);
     for (k = 0; k < 24 && p < line + 170; k++)
