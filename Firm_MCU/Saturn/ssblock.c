@@ -20,6 +20,10 @@
 #include "ff.h"
 #include "cdc.h"
 
+// [CDSTATE] built for size: these wait on the FIFO and the card anyway, and
+// ITCM (64 KB) is full
+#pragma clang attribute push (__attribute__((minsize)), apply_to = function)
+
 int cover_fifo_push(u8 *p, int n);	// saturn_utils.c
 
 static void put_be32(u8 *p, u32 v)
@@ -70,8 +74,13 @@ int blk_put_file(u32 dst, FIL *fp, int len)
 	len = (len+3)&~3;
 	while(len>0){
 		int n = (len>2048)? 2048 : len;
+		// [FS_LOCK] FatFs isn't reentrant (one shared sector window): the disk
+		// task reads the disc image under fs_lock while this waits on the card.
+		// Locked per chunk, not across the FIFO push, so CD audio keeps playing.
+		fs_lock();
 		if(f_read(fp, blk_chunk, n, &nread)!=FR_OK)
 			nread = 0;
+		fs_unlock();
 		if(nread<n)
 			memset(blk_chunk+nread, 0, n-nread);
 		if(cover_fifo_push(blk_chunk, n))
@@ -208,6 +217,7 @@ int blk_file_read(void)
 	char *name = (char*)(REQ_BUF+12);
 	REQ_BUF[0x7f] = 0;
 
+	fs_lock();		// [FS_LOCK] (blk_put_file locks each read itself)
 	int retv = f_open(&fp, name, FA_READ);
 	if(retv==FR_OK){
 		// unsigned: a 2 GB disk image is one past the largest int (it read
@@ -219,10 +229,13 @@ int blk_file_read(void)
 		if(size==0 || (u32)size>fsize-(u32)offset)
 			size = fsize-(u32)offset;
 		f_lseek(&fp, offset);
+		fs_unlock();
 		retv = blk_put_file(dst, &fp, size)? FR_DISK_ERR : FR_OK;
 		rsize = size;
+		fs_lock();
 		f_close(&fp);
 	}
+	fs_unlock();
 	SSLOG(_INFO, "\nFILERD: retv=%d size=%08x  %s\n", retv, rsize, name);
 	blk_end(-retv, rsize);
 	return -retv;
@@ -248,6 +261,7 @@ int blk_file_write(void)
 		size = n-0x80;
 
 	int flags = (offset==-1)? FA_CREATE_ALWAYS : FA_OPEN_ALWAYS;
+	fs_lock();		// [FS_LOCK] the data is already here: locked throughout
 	int retv = f_open(&fp, name, flags|FA_WRITE);
 	if(retv==FR_OK){
 		if(offset==-2)		// [PHASE5] append
@@ -258,6 +272,7 @@ int blk_file_write(void)
 		retv = f_write(&fp, REQ_BUF+0x80, size, &wsize);
 		f_close(&fp);
 	}
+	fs_unlock();
 	SSLOG(_INFO, "\nFILEWR: retv=%d wsize=%08x  %s\n", retv, wsize, name);
 	blk_end(-retv, wsize);
 	return -retv;
@@ -337,3 +352,5 @@ int blk_load_save(void)
 	blk_end(retv, 0);
 	return retv;
 }
+
+#pragma clang attribute pop

@@ -567,7 +567,9 @@ int send_savefile(void)
 {
 	if(!ss_loaded || ss_index==0)
 		return -1;
+	fs_lock();	// [FS_LOCK] (blk_put_file locks each read itself)
 	f_lseek(&ss_fp, ss_index*0x10000);
+	fs_unlock();
 	return blk_put_file(SAT_SAVINFO, &ss_fp, 0x10000);
 }
 
@@ -606,14 +608,16 @@ int load_smems(int id)
 	if(id==0)
 		return 0;
 
+	fs_lock();	// [FS_LOCK] LMEMS comes while the game plays: the disk task may be reading
 	f_lseek(&sm_fp, id*1024);
+	fs_unlock();
 	if(is_hdr){
 		if(blk_mode) blk_put_file(SAT_SAVINFO+0x12000, &sm_fp, 1024);	// [SDRAM_OWN] FIFO, or the old way if a CD transfer is open
-		else f_read(&sm_fp, (u8*)SMEMS_HDR+8192, 1024, &rv);
+		else { fs_lock(); f_read(&sm_fp, (u8*)SMEMS_HDR+8192, 1024, &rv); fs_unlock(); }
 		sm_index0 = id;
 	}else{
 		if(blk_mode) blk_put_file(SAT_SAVINFO+0x13000, &sm_fp, 64*1024);	// [SDRAM_OWN]
-		else f_read(&sm_fp, (u8*)SMEMS_BUF, 64*1024, &rv);
+		else { fs_lock(); f_read(&sm_fp, (u8*)SMEMS_BUF, 64*1024, &rv); fs_unlock(); }
 		sm_index1 = id;
 	}
 

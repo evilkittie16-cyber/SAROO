@@ -118,7 +118,11 @@ static void cds_copy(CDST_HDR *h, int dir)
 	}
 }
 
-// the disk task stopped between two sectors (as LOADDISC stops it)
+static u8  was_status;	// the drive before the pause
+static int was_type;
+
+// the disk task stopped between two sectors (as LOADDISC stops it); the
+// drive as it was before, in was_type/was_status
 static int cds_pause(void)
 {
 	int t;
@@ -126,6 +130,10 @@ static int cds_pause(void)
 		osDelay(1);
 	if(cdb.play_type==PLAYTYPE_DIR)
 		return -3;
+	// noted here, after any directory read has ended (noted before, a
+	// finished one came back as a status still BUSY/PLAY)
+	was_status = cdb.status;
+	was_type = cdb.play_type;
 	if(cdb.play_type){
 		cdb.pause_request = 1;
 		cdb.play_wait = 0;
@@ -136,6 +144,10 @@ static int cds_pause(void)
 			cdb.pause_request = 0;
 			return -3;
 		}
+		// the play reached its end (and stopped by itself) before the pause
+		// was taken: not playing
+		if(cdb.fad>=cdb.play_fad_end)
+			was_type = 0;
 	}
 	return 0;
 }
@@ -147,18 +159,22 @@ static void cds_resume(CDST_HDR *h)
 	cdb.status = h->status;
 	cdb.pause_request = 0;
 	cdb.play_type = 0;
-	if(h->play_type && h->play_track>=0 && h->play_track<cdb.track_num){
-		cdb.play_track = &cdb.tracks[h->play_track];
-		cdb.play_type = h->play_type;
+	if(h->play_type){
+		// the track by its index; none (a repeat had just gone back to the
+		// start when the pause came): found from the FAD, as get_sector does
+		int t = h->play_track;
+		if(t<0 || t>=cdb.track_num)
+			t = fad_to_track(cdb.fad)-1;
+		if(t>=0 && t<cdb.track_num){
+			cdb.play_track = &cdb.tracks[t];
+			cdb.play_type = h->play_type;
+		}
 	}
 	restore_irq(irqs);
 	if(cdb.play_type)
 		disk_task_wakeup();
 	set_report(cdb.status);
 }
-
-static u8  was_status;	// the drive before the pause
-static int was_type;
 
 // h holds the drive as it was before the pause: it goes on unchanged
 static void cds_cancel(CDST_HDR *h)
@@ -174,8 +190,6 @@ static int cds_open(FIL *fp, int write, int *offset, int *size)
 {
 	int retv;
 
-	was_status = cdb.status;
-	was_type = cdb.play_type;
 	if(cdb.trans_type){
 		SS_ARG = 0xA55A;	// a transfer open: the FIFO is the game's
 		return 0xA55A;
@@ -248,6 +262,8 @@ int cdstate_save(void)
 	}else{
 		retv = f_write(&fp, h, sizeof(CDST_HDR), &wsize);
 		total = wsize;
+		if(wsize!=sizeof(CDST_HDR))
+			retv = FR_DENIED;	// the card full: not a short record taken as one
 		for(i=0; retv==FR_OK && i<n; ){
 			int k;
 			u8 *s = STAGE;
@@ -264,7 +280,8 @@ int cdstate_save(void)
 		}
 		retv = (retv==FR_OK)? 0 : -4;
 	}
-	f_close(&fp);
+	if(f_close(&fp)!=FR_OK && retv==0)
+		retv = -4;		// (it writes the file's size and the last data)
 	fs_unlock();
 
 	cds_resume(h);
