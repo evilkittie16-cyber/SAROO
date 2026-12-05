@@ -93,7 +93,13 @@ the RAM cart if the SAROO gives the game one (its ID read at 0x24FFFFFF: 1 MB
 as two 512 KB banks, or 4 MB; loaded back only if the game has the same
 cart then. Metal Slug uses the 1 MB one: loaded from the desktop without it,
 over a fresh boot, it froze the whole console a frame later; its loads in
-the game had the cart as it was) and the master CPU with its on-chip registers. Not the slave CPU (it keeps
+the game had the cart as it was), the CD block's buffer (since 0.89: the
+sectors a game read ahead and keeps there, copied out with Get Sector Data,
+which leaves them, and put back at a load with Put Sector Data after every
+partition is emptied; their FAD and subheader can't be. Metal Slug reads a
+stage's next graphics there, 192 sectors before the helicopter, plays its
+music and takes them when the helicopter comes: after a load without them
+it waited for good) and the master CPU with its on-chip registers. Not the slave CPU (it keeps
 running), nor the registers that can't be read back. The file layout is
 described at the top of state.c. Refused while the game has CD data waiting
 in the FIFO (a file call would drop it): the word count is shown and
@@ -146,7 +152,8 @@ place) and timed with the FRT, then the game goes on. Paused while the
 break unit has another use (a watch, the frames after the reset button, a
 step in ROM, a load from the desktop waiting). DEBUG.LOG's TRAP COST part:
 frames, traps by block, per frame (average, most, how many frames by
-count), the time, and the 32 busiest places. MEAS in mon.c turns it off.
+count), the time, and the 32 busiest places. MEAS in mon.c turns it on;
+off since 0.89 (measured, and the space went to the CD buffer in states).
 Metal Slug (0.78) copies its VDP2 register buffer into the registers every
 frame in its VBLANK handler, about 96 words in one loop: a trap each, about
 25 us, and its VDP1 frame buffer change after them came too late (a broken

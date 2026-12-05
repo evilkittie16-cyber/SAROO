@@ -47,6 +47,8 @@
 #define ST_SLOTS    4
 #define ST_BUF      0x223B0000u                     /* CS0 to 0x223BF000 (its last stop): the small sections */
 #define ST_BUF_END  0x223BF000u
+#define CDBF_BUF    0x22800000u                     /* CS0, past the game's RAM cart (up to 4 MB at 0x22400000): */
+static u32 st_cdbuf_get(void);                      /* the CD block's buffer (see st_cdbuf_get) */
 #define SND_RAM     0x25A00000u
 #define SND_STUB    0x7FF00u                        /* (as the sound CPU sees it) */
 #define SCSP        0x25B00000u
@@ -375,7 +377,7 @@ static int cart_mb(void)
 /* Saves the stopped game to slot n. Returns 0, or why not (a message). */
 static const char *st_save(const frame_t *f, int n)
 {
-    u32 cpum, vd1r, vd1h, vd2r, cram, scur, scsp, vec, m68r, smpc, cdbl, bram;
+    u32 cpum, vd1r, vd1h, vd2r, cram, scur, scsp, vec, m68r, smpc, cdbl, bram, cdbf;
     u32 i;
     int fb2 = fb_swapped, sound, cart = cart_mb();
 
@@ -384,6 +386,7 @@ static const char *st_save(const frame_t *f, int n)
     if (st_fifo() && !st_fifo_ok)                   /* the CD data FIFO in use: the game's CD read (ui: C twice) */
         return "CD TRANSFER OPEN: RUN ON, TRY AGAIN";
     st_fifo_ok = 0;
+    cdbf = st_cdbuf_get();                          /* (before any file call: it uses the FIFO too) */
     st_make_name(n);
     st_err = 0;
     st_retries = 0;
@@ -503,6 +506,7 @@ static const char *st_save(const frame_t *f, int n)
     }
     else if (cart == 4)
         st_sec("CRT4", 0x400000, 0x02400000u);
+    st_sec("CDBF", cdbf, 0);
 
     /* written in that order */
     st_write(-1, st_h, sizeof(st_head_t));
@@ -547,6 +551,7 @@ static const char *st_save(const frame_t *f, int n)
     }
     else if (cart == 4)
         st_write(-2, (void *)0x22400000u, 0x400000);
+    st_write(-2, (void *)CDBF_BUF, cdbf);
     m68k_release();
     if (st_err)
         return "SAVE FAILED: IS THERE A /STATE FOLDER?";
@@ -663,6 +668,84 @@ static void st_cd_end(void)
     if (st_fifo())
         cd_cmd(0x0600u, 0, 0, 0);
     st_known = 0;                                   /* the slots looked at again */
+}
+
+/* The CD block's buffer (0.89): the sectors a game read ahead and keeps
+   there. Metal Slug reads a stage's next graphics into partition 0 (192
+   of its 200 sectors were held when it saved before the helicopter), plays
+   its music, and takes them when the helicopter comes; after a load, in
+   game or from the desktop, they weren't there and it waited for good.
+   Saved as CDBF: the partitions held, each its number, sectors, words
+   (Calculate/Get Actual Size: the sector size the game read them at) and
+   the data (Get Sector Data, which leaves them there; the data port read
+   word by word as the FIFO fills). Put back with Put Sector Data at that
+   size, after every partition is emptied. A sector's FAD and subheader
+   (Get Sector Info) can't be put back. HIRQ is left as it was. */
+static u32 st_cdbuf_get(void)                       /* the buffer into CDBF_BUF: its bytes */
+{
+    u32 *q = (u32 *)CDBF_BUF + 1, k, n, w, i, t;
+    u16 h0 = CD_HIRQ, *d;
+
+    R32(CDBF_BUF) = 0;
+    for (k = 0; k < 24; k++)
+    {
+        if (!cd_cmd(0x5100u, 0, (u16)(k << 8), 0) || !(n = CD_CR(3)))
+            continue;
+        if (!cd_cmd(0x5200u, 0, (u16)(k << 8), (u16)n) || !cd_cmd(0x5300u, 0, 0, 0))
+            break;
+        w = (u32)(CD_CR(0) & 0xFFu) << 16 | CD_CR(1);
+        if (!w || w > 200u * 1176u || !cd_cmd(0x6100u, 0, (u16)(k << 8), (u16)n))
+            break;
+        d = (u16 *)(q + 3);
+        for (i = 0; i < w; i++)
+        {
+            for (t = 0; t < 2000000 && !st_fifo(); t++)
+                ;
+            if (!st_fifo())
+                break;
+            d[i] = R16(0x25818000u);
+        }
+        cd_cmd(0x0600u, 0, 0, 0);                   /* End Data Transfer: the sectors stay */
+        if (i < w)
+            break;
+        q[0] = k;
+        q[1] = n;
+        q[2] = w;
+        q += 3 + (w + 1) / 2;
+        R32(CDBF_BUF) += 1;
+    }
+    CD_HIRQ = h0;                                   /* (0 clears: the bits these commands set) */
+    return (u32)q - CDBF_BUF;
+}
+
+static void st_cdbuf_put(void)                      /* CDBF_BUF (read from the state) into the CD block */
+{
+    u32 *q = (u32 *)CDBF_BUF + 1, m, n, w, i, t, sz;
+    u16 h0 = CD_HIRQ;
+    const u16 *d;
+
+    cd_cmd(0x4804u, 0, 0xFF00u, 0);                 /* Reset Selector: every partition emptied (filters kept) */
+    for (m = R32(CDBF_BUF); m && m < 25; m--)
+    {
+        n = q[1];
+        w = q[2];
+        if (!n || w > 200u * 1176u)
+            break;
+        sz = w * 2 / n;                             /* a sector: 2048, 2336, 2340 or 2352 bytes */
+        cd_cmd(0x60FFu, (u16)((sz >= 2352 ? 3u : sz >= 2340 ? 2u : sz >= 2336 ? 1u : 0u) << 8), 0, 0);
+        if (!cd_cmd(0x6400u, 0, (u16)(q[0] << 8), (u16)n))  /* Set Sector Length (put only), Put Sector Data */
+            break;
+        d = (const u16 *)(q + 3);
+        for (i = 0; i < w; i++)
+        {
+            for (t = 0; t < 2000000 && st_fifo() >= 0x7FFu; t++)
+                ;
+            R16(0x25818000u) = d[i];
+        }
+        cd_cmd(0x0600u, 0, 0, 0);                   /* End Data Transfer: the last sector taken */
+        q += 3 + (w + 1) / 2;
+    }
+    CD_HIRQ = h0;
 }
 
 /* The CD audio as the state had it: the saved CR1-CR4 are the drive's
@@ -1128,6 +1211,12 @@ static const char *st_load(frame_t *f, int n)
     gvbi = 0;
     if (st_read("DBGI", (u32)((u32)&((snap_t *)0)->game_vbi), 4, buf))
         gvbi = R32(buf);
+    {
+        const st_sec_t *s = st_find("CDBF");        /* the CD block's buffer, after the last file call */
+
+        if (s && s->size <= 0x80000u && st_read("CDBF", 0, s->size, CDBF_BUF))
+            st_cdbuf_put();
+    }
     R32(f->vbr + 4 * 4) = (u32)ginst_entry;         /* the debugger's vectors (the state may come from another build) */
     R32(f->vbr + 6 * 4) = (u32)sinst_entry;
     R32(f->vbr + 9 * 4) = (u32)caddr_entry;

@@ -1166,7 +1166,9 @@ static void rec_end(void)
    waiting). The block is the base register of a store just before the trap
    (VDP2 0x25F8, SCU 0x25FE); channel A's are VDP1's. */
 #ifndef MEAS
-#define MEAS        1                               /* (0: off; the PC test of the recording) */
+#define MEAS        0                               /* 1: on (0.77-0.88). Off since 0.89: measured (about 17 traps */
+                                                    /* a frame in Metal Slug with copy loops skipped), and the space */
+                                                    /* went to the CD block's buffer in states */
 #endif
 #define MEAS_PCS    32
 u32         mon_frames;                             /* VBLANK-INs (vbi_entry) */
