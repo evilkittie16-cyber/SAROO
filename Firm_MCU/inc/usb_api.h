@@ -4,22 +4,41 @@
 /* [USB_LINK] Interface between mcuapp (ITCM) and mcuusb.bin (D2 SRAM3).
  * mcuusb.bin is linked on its own at USB_API_ADDR and starts with this table.
  * mcuapp reads the file there, checks magic and version, sets usb_api and
- * calls start(). See Firm_MCU/USB-LINK-PLAN.md. */
+ * calls start(). See Firm_MCU/USB-LINK-PLAN.md.
+ *
+ * Version 2 (U2): start() gets mcuapp's services table (USB_SVC_* order) so
+ * mcuusb.bin can read files (under fs_lock) and run its own thread. */
 
 #define USB_API_ADDR    0x30040000
 #define USB_API_MAX     0x8000          /* SRAM3: 32 KB */
 #define USB_API_MAGIC   0x42535553      /* "SUSB" */
-#define USB_API_VERSION 1
+#define USB_API_VERSION 2
+
+/* Services table: an array of function pointers, in this order */
+#define USB_SVC_F_OPEN       0      /* FatFS (must be called under fs_lock) */
+#define USB_SVC_F_READ       1
+#define USB_SVC_F_LSEEK      2
+#define USB_SVC_F_CLOSE      3
+#define USB_SVC_F_OPENDIR    4
+#define USB_SVC_F_READDIR    5
+#define USB_SVC_F_CLOSEDIR   6
+#define USB_SVC_FS_LOCK      7
+#define USB_SVC_FS_UNLOCK    8
+#define USB_SVC_OS_THREADNEW 9      /* CMSIS-RTOS2 */
+#define USB_SVC_OS_DELAY     10
+#define USB_SVC_BUILD_DATE   11     /* u32 get_build_date(void) */
+#define USB_SVC_COUNT        12
 
 typedef struct {
 	unsigned int magic;
 	unsigned int version;
-	void (*start)(void);                /* clocks, core, connect; enables the IRQ */
+	void (*start)(void *const *svc);    /* clocks, core, worker thread, connect */
 	void (*isr)(void);                  /* called from OTG_FS_IRQHandler */
 	void (*puts)(const char *s);        /* queue text for the PC; never blocks, drops when full */
 	int  (*getc)(void);                 /* next byte from the PC, or -1 */
 } USB_API;
 
 extern USB_API *usb_api;
+extern void *const usb_svc[USB_SVC_COUNT];     /* mcuapp: saturn_main.c */
 
 #endif

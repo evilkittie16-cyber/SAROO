@@ -1,4 +1,4 @@
-# [USB_LINK] Builds mcuusb.bin (USB serial for the SAROO STM32) with Keil's armclang.
+﻿# [USB_LINK] Builds mcuusb.bin (USB serial for the SAROO STM32) with Keil's armclang.
 # Output: Firm_MCU\USB\out\mcuusb.bin (+ .axf, .map). Run from anywhere.
 $ErrorActionPreference = 'Stop'
 $here  = $PSScriptRoot
@@ -6,6 +6,8 @@ $keil  = "$env:LOCALAPPDATA\Keil_v5\ARM\ARMCLANG\bin"
 $packs = "$env:LOCALAPPDATA\Arm\Packs"
 $inc   = @(
     "-I$here\..\inc",
+    "-I$here\..\FatFS",
+    "-I$packs\ARM\CMSIS\5.9.0\CMSIS\RTOS2\Include",
     "-I$packs\Keil\STM32H7xx_DFP\2.3.1\Drivers\CMSIS\Device\ST\STM32H7xx\Include",
     "-I$packs\ARM\CMSIS\5.9.0\CMSIS\Core\Include"
 )

@@ -139,7 +139,20 @@ A USB stack is about 2-4 KB, so it can't go in ITCM.
    two-file fromelf step? Command-line build:
    `UV4.exe -b ssmaster.uvprojx -t App`.
 
-## U2 design: reading files over USB (planned 2026-12-07, not built)
+## U2 design: reading files over USB (built 2026-12-07, os120, not yet tested on hardware)
+
+As built:
+- **mcuusb.bin:** 17,576 bytes. That's 4.2 KB code; the rest is buffers,
+  including a 3 KB stack, a 4 KB chunk buffer and the CRC table.
+- **mcuapp:** 65,504 bytes, so **32 bytes of ITCM are left**. Anything more in
+  mcuapp needs per-file minsize first.
+- **PING:** reports API 2, link version 1, mcuapp's build date and about how
+  long USB has been up. sarlink.py waits until that's 10 s.
+- **No STAT through f_stat:** it isn't linked in mcuapp and would cost ITCM.
+  STAT opens the file and reads its size instead.
+- **PC tool:** `tools/saturn_os/sarlink.py` (ping, ls, get, vhdls, vhdget).
+  Tested offline against a fake board, with replies split into random pieces,
+  log text around them, a VHD FAT read and a damaged byte, which the CRC caught.
 
 Goal: get files off the SD card from the PC while the SAROO runs, without
 moving the card.

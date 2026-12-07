@@ -1,4 +1,4 @@
-﻿/* [USB_LINK] U1: minimal USB CDC-ACM (virtual COM port) device on the
+/* [USB_LINK] U1: minimal USB CDC-ACM (virtual COM port) device on the
  * STM32H750's OTG2_FS core (PA11 D-, PA12 D+), slave mode (no DMA).
  *
  * Built on its own as mcuusb.bin, linked at 0x30040000 (D2 SRAM3), loaded by
@@ -9,14 +9,23 @@
  * Rules: lowest interrupt priority; never block; drop output when the PC isn't
  * reading. VBUS isn't wired on the SAROO (D7 not fitted): VBUS sensing is off
  * and B-session valid is forced.
+ *
+ * U2 (API 2): read-only file link. A USB packet starting 02 'S' 'L' is a
+ * command for the worker thread (below), which reads files through mcuapp's
+ * FatFS, one chunk at a time under fs_lock, and replies with
+ * 'SLR1' header + data + CRC32 + 'E' trailer. printk text is held back
+ * (dropped and counted) while a reply is on its way.
  */
 
 #include <stm32h7xx.h>
+#include <cmsis_os2.h>
+#include "ff.h"
 #include "usb_api.h"
 
 typedef unsigned char  u8;
 typedef unsigned short u16;
 typedef unsigned int   u32;
+typedef unsigned long long u64;
 
 /******************************************************************************/
 
@@ -60,6 +69,13 @@ static u8  setup[8] = {1};
 static u8  line_coding[7] = { 0x00, 0xC2, 0x01, 0x00, 0, 0, 8 };   /* 115200 8N1 */
 static u8  ep0_buf[72] = {1};
 static u32 started = 0;
+
+/* U2 link */
+static u8  cmd_buf[64] = {1};
+static volatile u8  cmd_pending = 0;         /* set by the IRQ, cleared by the worker */
+static volatile u8  link_busy = 0;           /* a reply is being sent: hold printk back */
+static volatile u32 dropped = 0;             /* printk bytes held back meanwhile */
+static void *const *svc = 0;
 
 /******************************************************************************/
 /* Descriptors                                                                 */
@@ -327,23 +343,45 @@ static void kick(void)
 
 static void read_rx_fifo(u32 ep, u32 bcnt)
 {
+	u8 pkt[64];
 	u32 i, w = 0;
 
+	/* pop the whole packet first (full speed: at most 64 bytes) */
 	for(i=0; i<bcnt; i++){
 		if((i&3)==0)
 			w = FIFO(0);
-		u8 b = w >> ((i&3)*8);
-		if(ep==2){
-			u32 h = rx_head;
-			u32 nh = (h+1) & (RXN-1);
-			if(nh != rx_tail){
-				rx_ring[h] = b;
-				rx_head = nh;
-			}
-		}else if(ep==0){
-			if(i<8 && ep0_state==2 && i<sizeof(line_coding))
-				line_coding[i] = b;
+		if(i<64)
+			pkt[i] = w >> ((i&3)*8);
+	}
+	if(bcnt > 64)
+		bcnt = 64;
+
+	if(ep==0){
+		if(ep0_state==2)
+			for(i=0; i<bcnt && i<sizeof(line_coding); i++)
+				line_coding[i] = pkt[i];
+		return;
+	}
+	if(ep!=2)
+		return;
+
+	/* U2: a link command is one whole packet starting 02 'S' 'L' */
+	if(bcnt>=16 && pkt[0]==0x02 && pkt[1]=='S' && pkt[2]=='L'){
+		if(!cmd_pending){
+			for(i=0; i<64; i++)
+				cmd_buf[i] = (i<bcnt)? pkt[i] : 0;
+			cmd_pending = 1;
 		}
+		return;
+	}
+
+	for(i=0; i<bcnt; i++){
+		u32 h = rx_head;
+		u32 nh = (h+1) & (RXN-1);
+		if(nh == rx_tail)
+			break;
+		rx_ring[h] = pkt[i];
+		rx_head = nh;
 	}
 }
 
@@ -473,6 +511,13 @@ static void usb_puts(const char *s)
 	u32 pm = irq_off();
 	u32 h = tx_head;
 
+	if(link_busy){              /* U2: keep text out of a binary reply (checked with */
+		irq_restore(pm);        /* interrupts off, so no thread switch between)      */
+		while(*s++)
+			dropped++;
+		return;
+	}
+
 	while(*s){
 		u32 nh = (h+1) & (TXN-1);
 		if(nh == tx_tail)
@@ -505,12 +550,361 @@ static int usb_getc(void)
 	return c;
 }
 
-static void usb_start(void)
+/******************************************************************************/
+/* U2: file link worker (a thread; may block)                                  */
+
+typedef FRESULT (*f_open_t)(FIL *, const TCHAR *, BYTE);
+typedef FRESULT (*f_read_t)(FIL *, void *, UINT, UINT *);
+typedef FRESULT (*f_lseek_t)(FIL *, FSIZE_t);
+typedef FRESULT (*f_close_t)(FIL *);
+typedef FRESULT (*f_opendir_t)(DIR *, const TCHAR *);
+typedef FRESULT (*f_readdir_t)(DIR *, FILINFO *);
+typedef FRESULT (*f_closedir_t)(DIR *);
+typedef void (*void_fn)(void);
+typedef osThreadId_t (*thnew_t)(osThreadFunc_t, void *, const osThreadAttr_t *);
+typedef osStatus_t (*delay_t)(uint32_t);
+typedef u32 (*u32_fn)(void);
+
+#define SVC(i, t)   ((t)svc[i])
+#define LOCK()      SVC(USB_SVC_FS_LOCK, void_fn)()
+#define UNLOCK()    SVC(USB_SVC_FS_UNLOCK, void_fn)()
+#define DELAY(ms)   SVC(USB_SVC_OS_DELAY, delay_t)(ms)
+
+#define LINK_VERSION 1
+#define CHUNK        4096           /* bytes read per fs_lock hold */
+#define READ_MAX     0x100000       /* longest READ reply */
+
+#define ST_OK        0              /* else a FatFS FRESULT, or: */
+#define ST_TRUNC     0x80           /* LIST: buffer full, list cut short */
+#define ST_BADREQ    0xFE
+
+static u64 wstack[384] = {1};       /* 3 KB worker stack */
+static u32 chunk[CHUNK/4] = {1};
+static u32 crc_tab[256] = {1};
+static u32 crc = 0;
+static FIL rfil = {0};              /* READ keeps its file open between commands */
+static char rpath[48] = {1};
+static u8  rfil_open = 0;
+static FILINFO finfo = {0};
+static DIR dir = {0};
+static u32 up_ms = 0;               /* about how long the worker has run (counts only its idle waits: a lower bound) */
+
+static void crc_init(void)
+{
+	u32 i, k, c;
+	for(i=0; i<256; i++){
+		c = i;
+		for(k=0; k<8; k++)
+			c = (c>>1) ^ (0xEDB88320 & (0u - (c&1)));
+		crc_tab[i] = c;
+	}
+}
+
+static u32 crc_upd(u32 c, const u8 *p, u32 n)
+{
+	while(n--)
+		c = crc_tab[(c ^ *p++) & 0xff] ^ (c>>8);
+	return c;
+}
+
+static int tx_write(const u8 *p, u32 n)
+{
+	/* blocking copy into the TX ring; interrupts off for at most 256 bytes */
+	u32 idle = 0;
+
+	while(n){
+		u32 pm = irq_off();
+		u32 h = tx_head;
+		u32 free = (tx_tail - h - 1) & (TXN-1);
+		u32 m = (n < free)? n : free;
+		if(m > 256)
+			m = 256;
+		for(u32 i=0; i<m; i++)
+			tx_ring[(h+i) & (TXN-1)] = p[i];
+		tx_head = (h+m) & (TXN-1);
+		kick();
+		irq_restore(pm);
+
+		p += m;
+		n -= m;
+		if(m){
+			idle = 0;
+		}else{
+			if(!configured || ++idle > 2000)
+				return -1;          /* PC gone or not reading for 2 s */
+			DELAY(1);
+		}
+	}
+	return 0;
+}
+
+static int reply_begin(u8 cmd, u8 tag, u8 status, u32 len)
+{
+	u8 h[12] = { 'S','L','R','1', cmd, tag, status, 0,
+	             (u8)len, (u8)(len>>8), (u8)(len>>16), (u8)(len>>24) };
+	link_busy = 1;
+	crc = 0xffffffff;
+	return tx_write(h, 12);
+}
+
+static int reply_data(const void *p, u32 n)
+{
+	crc = crc_upd(crc, (const u8 *)p, n);
+	return tx_write((const u8 *)p, n);
+}
+
+static void reply_end(u8 status)
+{
+	u32 c = ~crc;
+	u8 t[8] = { (u8)c, (u8)(c>>8), (u8)(c>>16), (u8)(c>>24), 'E', status, 0, 0 };
+	tx_write(t, 8);
+	link_busy = 0;
+
+	if(dropped){
+		char s[48] = "\r\n[usb: ";
+		char d[12];
+		u32 v = dropped, i = 8, k = 0;
+		dropped = 0;
+		do { d[k++] = '0' + v%10; v /= 10; } while(v);
+		while(k)
+			s[i++] = d[--k];
+		const char *e = " log bytes dropped]\r\n";
+		while(*e && i < sizeof(s)-1)
+			s[i++] = *e++;
+		s[i] = 0;
+		usb_puts(s);
+	}
+}
+
+static void put32(u8 *p, u32 v)
+{
+	p[0] = v; p[1] = v>>8; p[2] = v>>16; p[3] = v>>24;
+}
+
+static void rfil_close(void)
+{
+	if(rfil_open){
+		LOCK();
+		SVC(USB_SVC_F_CLOSE, f_close_t)(&rfil);
+		UNLOCK();
+		rfil_open = 0;
+	}
+}
+
+static int same_path(const char *a, const char *b)
+{
+	while(*a && *a == *b){ a++; b++; }
+	return *a == *b;
+}
+
+static void cmd_read(u8 tag, const char *path, u32 off, u32 len)
+{
+	FRESULT r = FR_OK;
+	u32 size, done, i;
+
+	if(!rfil_open || !same_path(path, rpath)){
+		rfil_close();
+		LOCK();
+		r = SVC(USB_SVC_F_OPEN, f_open_t)(&rfil, path, FA_READ);
+		UNLOCK();
+		if(r){
+			reply_begin('R', tag, r, 0);
+			reply_end(r);
+			return;
+		}
+		for(i=0; i<sizeof(rpath)-1 && path[i]; i++)
+			rpath[i] = path[i];
+		rpath[i] = 0;
+		rfil_open = 1;
+	}
+
+	size = f_size(&rfil);
+	if(off >= size)
+		len = 0;
+	else if(len > size-off)
+		len = size-off;
+	if(len > READ_MAX)
+		len = READ_MAX;
+
+	if(reply_begin('R', tag, ST_OK, len))
+		goto abort;
+	for(done=0; done<len; ){
+		u32 n = len-done;
+		UINT got = 0;
+		if(n > CHUNK)
+			n = CHUNK;
+		if(r==FR_OK){
+			LOCK();
+			r = SVC(USB_SVC_F_LSEEK, f_lseek_t)(&rfil, off+done);
+			if(r==FR_OK)
+				r = SVC(USB_SVC_F_READ, f_read_t)(&rfil, chunk, n, &got);
+			UNLOCK();
+			if(r==FR_OK && got!=n)
+				r = FR_INT_ERR;
+		}
+		if(r!=FR_OK){
+			/* keep the promised length: zeros, and the trailer says why */
+			for(i=0; i<CHUNK/4; i++)
+				chunk[i] = 0;
+		}
+		if(reply_data(chunk, n))
+			goto abort;
+		done += n;
+		DELAY(1);                   /* let the disk task have the lock */
+	}
+	reply_end(r);
+	if(r)
+		rfil_close();
+	return;
+
+abort:
+	link_busy = 0;
+	rfil_close();
+}
+
+static void cmd_list(u8 tag, const char *path)
+{
+	u8 *b = (u8 *)chunk;
+	u32 n = 0;
+	u8 st = ST_OK;
+	FRESULT r;
+
+	LOCK();
+	r = SVC(USB_SVC_F_OPENDIR, f_opendir_t)(&dir, path);
+	UNLOCK();
+	if(r){
+		reply_begin('L', tag, r, 0);
+		reply_end(r);
+		return;
+	}
+	for(;;){
+		LOCK();
+		r = SVC(USB_SVC_F_READDIR, f_readdir_t)(&dir, &finfo);
+		UNLOCK();
+		if(r || finfo.fname[0]==0)
+			break;
+		u32 k = 0;
+		while(finfo.fname[k] && k < 255)
+			k++;
+		if(n + 6 + k > CHUNK){
+			st = ST_TRUNC;
+			break;
+		}
+		put32(b+n, (u32)finfo.fsize);
+		b[n+4] = finfo.fattrib;
+		b[n+5] = k;
+		for(u32 j=0; j<k; j++)
+			b[n+6+j] = finfo.fname[j];
+		n += 6 + k;
+	}
+	LOCK();
+	SVC(USB_SVC_F_CLOSEDIR, f_closedir_t)(&dir);
+	UNLOCK();
+	if(r)
+		st = r;
+
+	if(reply_begin('L', tag, st, n) || reply_data(b, n)){
+		link_busy = 0;
+		return;
+	}
+	reply_end(st);
+}
+
+static void link_worker(void *arg)
+{
+	u8 c[64];
+	u32 i, idle = 0;
+	(void)arg;
+
+	crc_init();
+	for(;;){
+		if(!cmd_pending){
+			DELAY(5);
+			up_ms += 5;
+			if(++idle == 400)          /* 2 s quiet: let READ's file go */
+				rfil_close();
+			continue;
+		}
+		idle = 0;
+		for(i=0; i<64; i++)
+			c[i] = cmd_buf[i];
+		cmd_pending = 0;
+		c[63] = 0;
+
+		u8 cmd = c[3], tag = c[4];
+		u32 off = c[8]  | (c[9]<<8)  | (c[10]<<16) | ((u32)c[11]<<24);
+		u32 len = c[12] | (c[13]<<8) | (c[14]<<16) | ((u32)c[15]<<24);
+		const char *path = (const char *)c + 16;
+
+		switch(cmd){
+		case 'P': {
+			u8 p[16];
+			put32(p,   USB_API_VERSION);
+			put32(p+4, LINK_VERSION);
+			put32(p+8, SVC(USB_SVC_BUILD_DATE, u32_fn)());
+			put32(p+12, up_ms);
+			if(reply_begin('P', tag, ST_OK, 16) || reply_data(p, 16)){
+				link_busy = 0;
+				break;
+			}
+			reply_end(ST_OK);
+			break;
+		}
+		case 'S': {
+			/* size by open (f_stat isn't linked in mcuapp) */
+			u8 p[4];
+			FRESULT r;
+			rfil_close();
+			LOCK();
+			r = SVC(USB_SVC_F_OPEN, f_open_t)(&rfil, path, FA_READ);
+			if(r==FR_OK){
+				put32(p, (u32)f_size(&rfil));
+				SVC(USB_SVC_F_CLOSE, f_close_t)(&rfil);
+			}
+			UNLOCK();
+			if(reply_begin('S', tag, r, r? 0 : 4) || (!r && reply_data(p, 4))){
+				link_busy = 0;
+				break;
+			}
+			reply_end(r);
+			break;
+		}
+		case 'L':
+			cmd_list(tag, path);
+			break;
+		case 'R':
+			cmd_read(tag, path, off, len);
+			break;
+		default:
+			reply_begin(cmd, tag, ST_BADREQ, 0);
+			reply_end(ST_BADREQ);
+			break;
+		}
+	}
+}
+
+static void link_start(void)
+{
+	osThreadAttr_t a;
+	u8 *p = (u8 *)&a;
+	for(u32 i=0; i<sizeof(a); i++)
+		p[i] = 0;
+	a.name       = "usblink";
+	a.stack_mem  = wstack;
+	a.stack_size = sizeof(wstack);
+	a.priority   = osPriorityBelowNormal;   /* CD, disk and Saturn command threads first */
+	SVC(USB_SVC_OS_THREADNEW, thnew_t)(link_worker, 0, &a);
+}
+
+/******************************************************************************/
+
+static void usb_start(void *const *s)
 {
 	u32 i;
 
 	if(started)
 		return;
+	svc = s;
 
 	/* Clocks. The bootloader already did these; repeat the harmless ones.
 	 * PWR->CR3 (USB regulator) is left alone: it holds write-once bits. */
@@ -590,6 +984,8 @@ static void usb_start(void)
 
 	spin(100000);
 	DEV->DCTL &= ~USB_OTG_DCTL_SDIS;                /* connect: D+ pull-up on */
+
+	link_start();                                   /* U2 worker thread */
 }
 
 /******************************************************************************/

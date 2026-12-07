@@ -1210,8 +1210,14 @@ void saturn_config(void)
 	osThreadNew(disk_task, NULL, NULL);
 
 	if(usb_api)
-		usb_api->start();	// [USB_LINK] connect to the PC (see the top)
+		usb_api->start(usb_svc);	// [USB_LINK] connect to the PC (see the top)
 }
+
+// [USB_LINK] services for mcuusb.bin, in USB_SVC_* order (usb_api.h)
+void *const usb_svc[USB_SVC_COUNT] = {
+	f_open, f_read, f_lseek, f_close, f_opendir, f_readdir, f_closedir,
+	fs_lock, fs_unlock, osThreadNew, osDelay, get_build_date,
+};
 
 /******************************************************************************/
 
