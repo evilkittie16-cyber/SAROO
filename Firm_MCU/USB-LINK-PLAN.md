@@ -380,6 +380,11 @@ lines were expected. Cost still not measured.
   saves. Free RAM for it: SRAM1 0x30014600-0x3001FFFF (after the 32 audio
   buffers at 0x30002000, before IMGINFO 0x30020000). Fix: USB_API_ADDR
   0x30018000, max 0x8000.
+- **FIXED in os124 (commit f06cd5f, USB API 3; mcuapp 61872878, mcuusb
+  397477C0, FPGA watch still off). Hardware test 2026-12-07 passed:** save
+  works; slot load from the desktop has music; played a while; return to the
+  desktop loads the games list. So the blank list and the stop-screen hang
+  were also caused by the overlap, not by separate debugger bugs.
 - Not caused by usb_puts (it never waits) as far as the code shows. Not
   known yet whether `debug = 8`, the PC watch, the new kernel or mcuusb is the
   trigger. Next: the same load with no PC program open, then with `debug`
