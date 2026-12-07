@@ -234,6 +234,16 @@ interrupt stack can sit. They are kept in the debugger's memory now
 (mon_mfr), its call at the frame's end runs on its own stack (mon_mfstk),
 and a trap meas_fast can't record goes straight to the full entry: at
 most 24 bytes below the game's stack pointer, the same as 0.93.
+0.97: the capture watches VDP2's registers only, no longer the SCU's
+(channel B) or VDP1's (channel A). Those writes aren't kept, yet each
+trap went to the full entry (the BIOS dispatcher's IMS write at every
+interrupt, Virtua Fighter 2's VDP1 and IMS writes: 1214 of 1309 traps).
+Virtua Fighter 2's VBLANK handlers let interrupts in (SR 0, the SCU
+mask opened while they wait on the SMPC), so with them slower than a
+frame each VBLANK nested in the last, about 25 KB deep, until the stack
+ran over the game's SMPC command queue (060F9C64): an illegal
+instruction or address error at 0605706A. DEBUG.LOG's TRAP COST part
+counts VDP2's writes only.
 Silently lost before, counted now: a store falling into the VBLANK
 handler or into a called function (PR left from an earlier call), a
 store on a word a PC-relative load reads, a caller's store before a bt

@@ -819,7 +819,7 @@ clr_w:		.short	0x3F3F		! ~0xC0C0: the four match flags
 	cmp/eq	r2, r0
 	bf	9b
 24:
-	mov.l	wbm_l, r0		! channel B's: (a & 0xDFF9FE00) == 0x05F80000
+	mov.l	wbm_l, r0		! channel B's: (a & 0xDFFFFE00) == 0x05F80000 (0.97: VDP2 only)
 	and	r1, r0
 	mov.l	v2_l, r7
 	cmp/eq	r7, r0
@@ -834,17 +834,8 @@ clr_w:		.short	0x3F3F		! ~0xC0C0: the four match flags
 	bra	21f
 	nop
 20:
-	mov.l	wam_l, r0		! channel A's: (a & 0xDFFFFFE0) == 0x05D00000
-	and	r1, r0
-	mov.l	wa_l, r7
-	cmp/eq	r7, r0
-	bf	9b			! (an address the UBC doesn't watch: not this store)
-	mov	r12, r0
-	shlr8	r0
-	tst	#0x80, r0
-	bt	9b
-	bra	cap_other
-	nop
+	bra	9b			! (an address the UBC doesn't watch: not this store;
+	nop				! 0.97: channel A no longer watches VDP1's registers)
 21:
 	mov.w	c1fe_w, r0
 	and	r1, r0
@@ -1128,9 +1119,7 @@ wrh_l:		.long	0x06000000
 wrl_l:		.long	0x00200000
 v2m_l:		.long	0xDFFFFE00		! (bit 29: either cache area, as the UBC's masks)
 v2_l:		.long	0x05F80000
-wbm_l:		.long	0xDFF9FE00		! ~BAMRB
-wam_l:		.long	0xDFFFFFE0		! ~BAMRA
-wa_l:		.long	0x05D00000
+wbm_l:		.long	0xDFFFFE00		! ~BAMRB (0.97: VDP2's registers only)
 nmi_pf:		.long	_mon_nmi
 flags_p:	.long	_mon_trap_flags
 bg_on_p:	.long	_mon_bg_on

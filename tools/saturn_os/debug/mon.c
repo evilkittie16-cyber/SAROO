@@ -714,8 +714,8 @@ static int  bp_find(u32 a);
 
 static int watched(u32 a)                           /* an address the capture's break channels match (crt.S: the same masks) */
 {
-    return (a & 0xDFF9FE00u) == 0x05F80000u ||      /* channel B: 0x25F8/0x25FA/0x25FC/0x25FE xxxx, the first 0x200 bytes */
-           (a & 0xDFFFFFE0u) == 0x05D00000u;        /* channel A: VDP1's 0x25D00000-1F */
+    return (a & 0xDFFFFE00u) == 0x05F80000u;        /* channel B: 0x05F8/0x25F8 xxxx, the first 0x200 bytes (0.97: VDP2's
+                                                       registers only; channel A no longer VDP1's) */
 }
 
 static int is_vreg(u32 a)                           /* a VDP2 register the shadow keeps */
@@ -3066,8 +3066,9 @@ static void meas_snap(volatile u32 *m)
     m[9] = mon_mf[6];
     m[10] = R8(0xFFFFFE16u);                        /* TCR: the FRT's clock */
     m[11] = busy;
-    m[13] = (u32)meas_on() | (mon_mf[9] ? 2u : 0u) | 4u | 8u;   /* 4: counted by meas_fast (0.93); 8: 0.95 (traps
-                                                                   timed, the places' capture, [12] all the rest) */
+    m[13] = (u32)meas_on() | (mon_mf[9] ? 2u : 0u) | 4u | 8u | 16u;   /* 4: counted by meas_fast (0.93); 8: 0.95
+                                                                   (traps timed, the places' capture, [12] all the
+                                                                   rest); 16: 0.97 (VDP2's registers only) */
     for (i = 0; i < 8; i++)
         m[14 + i] = hist[i];
     for (i = 0; i < MPC_N / 32; i++)
@@ -3766,18 +3767,17 @@ static void ubc_apply(void)
         BBRA = 0x0054;                              /* CPU, instruction fetch, read */
         brcr |= 0x0400;
     }
-    else if (meas_on())                             /* or: the trap count, any CPU write to VDP1's registers */
-    {
-        BARA = 0x25D00000u;
-        BAMRA = 0x2000001Fu;
-        BBRA = 0x0068;
-    }
-    else
+    else                                            /* (0.97: no longer VDP1's registers for the trap count) */
         BBRA = 0;
-    if (meas_on())                                  /* channel B: the trap count, VDP2's and the SCU's registers */
+    if (meas_on())                                  /* channel B: the capture, VDP2's registers only (0.97: not the
+                                                       SCU's too: every trap at a write the capture doesn't keep went
+                                                       to the full entry, the BIOS dispatcher's IMS write each
+                                                       interrupt, so Virtua Fighter 2's VBLANK handlers, which let
+                                                       interrupts in, outlasted a frame and nested until the stack
+                                                       ran over the game's data) */
     {
         BARB = 0x25F80000u;
-        BAMRB = 0x200601FFu;                        /* 0x25F8, 0x25FA, 0x25FC, 0x25FE (and 0x05..), the first 0x200 bytes */
+        BAMRB = 0x200001FFu;                        /* 0x05F8/0x25F8, the first 0x200 bytes */
         BBRB = 0x0068;
     }
     else if (watch_on)                              /* channel B: a CPU write in the 8 bytes at watch, armed by crt.S's

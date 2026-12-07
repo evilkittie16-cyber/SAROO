@@ -192,7 +192,24 @@ count's 5 stores writes through to cart RAM (recording needs 1-2). The
 cost is acceptable as it is, so step 2 goes ahead without the loop
 rebuild of section 3 coming first.
 
-## Step 2 as built (0.94; its bugs fixed in 0.95 and 0.96)
+## Step 2 as built (0.94; its bugs fixed in 0.95, 0.96 and 0.97)
+
+0.97 (Virtua Fighter 2 still stopped on 0.96, an illegal instruction
+or address error at 0605706A): the UBC watched VDP2, SCU and VDP1
+registers, step 1's trap count, and the capture kept only VDP2's. Every
+other trap went to the full entry each time (not kept: the BIOS
+dispatcher's IMS write, 873 of 1309; VDP1 336; the game's IMS change
+96). VF2's VBLANK-IN and VBLANK-OUT handlers set SR to 0, and VBLANK-IN
+opens the SCU mask (BIOS 06000344, 0xFFFF8080) while it waits on the
+SMPC, so a handler slower than a frame takes the next VBLANK inside it:
+the save state showed about 25 KB of nested dispatcher frames, down
+over the game's SMPC command queue at 060F9C64. Now channel B watches
+0x05F8/0x25F8 0-0x1FF only (BAMRB 0x200001FF), channel A nothing, and
+watched() and meas_fast's mask (wbm_l) match. The dispatcher-skip
+(section 5) stays for a game's own VDP2 trap held across an interrupt.
+SH-2 interpreter (crt7, 0.97's UBC set-up): 181 traps back with every
+register, deepest write 24 bytes below the trapped SP; the A/C/E checks
+that expect the dispatcher's IMS traps skipped no longer apply.
 
 0.96 (games crashed or froze from their first frames in 0.94 and 0.95,
 fine with the debugger off and with step 1's 0.93): meas_fast had put

@@ -171,7 +171,8 @@ int dbg_last_stop(char *buf, int size)
             unsigned int d = div[m[10] & 3], n = m[0] - m[1] + 1, tr = m[2] + m[3] + m[4] + m[5];
             unsigned int avg = n && (m[13] & 2) ? (unsigned int)((unsigned long long)tr * 100u / n) : 0;
 
-            p += jo_sprintf(p, "\r\nTRAP COST (EVERY CPU WRITE TO THE VDP2, SCU AND VDP1 REGISTERS, COUNTED FROM THE GAME'S START): %s\r\n",
+            p += jo_sprintf(p, "\r\nTRAP COST (EVERY CPU WRITE TO THE %s REGISTERS, COUNTED FROM THE GAME'S START): %s\r\n",
+                            (m[13] & 16) ? "VDP2" : "VDP2, SCU AND VDP1",       /* 0.97: VDP2's only */
                             !(m[13] & 2) ? "NO TRAPS" : (m[13] & 1) ? "ON AT THE STOP" : "PAUSED AT THE STOP");
             if (m[13] & 2)
             {
