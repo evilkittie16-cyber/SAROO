@@ -88,6 +88,8 @@ typedef struct
     u32  cap_diff[64];                              /* 0x80000000 | offset << 16 | the old ways' value, where the shadow
                                                        differed (0: the end) */
     u32  cap_x[8];                                  /* mon_cap[8-15] (0.95) */
+    u32  loop[4];                                   /* 0.98, the copy-loop skip: mon_lp[1-4], skips cut short, skips, words
+                                                       put in the shadow at the exits, skips not worked out */
 } snap_t;
 typedef char snap_fits[sizeof(snap_t) <= 0x600 ? 1 : -1];  /* (below 0x223BF600: BIOSINT.BIN) */
 
@@ -675,6 +677,13 @@ typedef char cap_t_fits[sizeof(cap_t) == 16 && __builtin_offsetof(cap_t, add) ==
 #define CAP_KEEP    60                              /* frames a learnt place keeps its slot from another, unused */
 cap_t       mon_capt[CAP_N];
 u32         mon_capu[CAP_N];                        /* the frame each slot's place was last taken by meas_fast (or learnt) */
+u32         mon_capx[CAP_N];                        /* 0.98: a copy loop's place (gen 0x80 | m): the loop's exit (loop_exit),
+                                                       where channel A traps while channel B is off (mon_loop_arm); 0: none */
+u32         mon_lp[9];                              /* 0.98, the copy-loop skip: [0] the exit armed (0: none), [1] skips cut
+                                                       short (a VBLANK came, vbi_entry; the break unit set again, a stop),
+                                                       [2] skips, [3] words put in the shadow at their exits, [4] skips whose
+                                                       words couldn't be worked out at the exit, then the armed one's [5]
+                                                       slot, [6] its first word's source, [7] its address, [8] size */
 u16         mon_capv[N_VREGS];
 u8          mon_capw[N_VREGS];
 u32         mon_cap[16];                            /* [0] VDP2 writes recorded by meas_fast, [1] its writes to the other
@@ -2607,7 +2616,9 @@ static int cap_same(const cap_t *e, u32 t)          /* t's learnt store among th
    would never come here again). Its second trap in the frame (a hot place,
    a loop) takes the slot, whatever other places were refused meanwhile:
    the other place, if it's as hot, takes it back the same way. */
-static int cap_put(u32 t, const cand_t *c)
+static u32 cap_loop(const frame_t *f, const cand_t *c);
+
+static int cap_put(u32 t, const cand_t *c, u32 x)  /* x: its copy loop's exit (cap_loop), 0: none */
 {
     int ix = (int)((t >> 1) & (CAP_N - 1));
     cap_t *e = &mon_capt[ix];
@@ -2633,6 +2644,7 @@ static int cap_put(u32 t, const cand_t *c)
     e->op_s = c->d.op_s;
     e->soff = (s8)so;
     e->gen = (u8)(c->lb ? 0x80 | c->lsrc : 0);
+    mon_capx[ix] = c->lb ? x : 0;
     e->pc = t;
     mon_capu[ix] = mon_frames;
     mon_cap[2]++;
@@ -2650,6 +2662,7 @@ static cap_t *cap_kind(u32 t, int kind, int again)  /* kind 0 (again: it records
     if (e->pc != t || e->kind != kind)
         e->gen = 0;
     e->pc = 0;
+    mon_capx[ix] = 0;
     e->op = real_code(t);
     e->kind = (u8)kind;
     e->vreg = (u8)again;
@@ -2770,7 +2783,7 @@ static void cap_learn(const frame_t *f, u32 flags)
         }
         return;
     }
-    if (!late && flags && !unsure && !win_other && ncand == 1 && cand[0].fixed && cap_put(t, &cand[0]))
+    if (!late && flags && !unsure && !win_other && ncand == 1 && cand[0].fixed && cap_put(t, &cand[0], cap_loop(f, &cand[0])))
         return;                                     /* (learnt; or refused for now, recorded above) */
     if (unsure)
         mon_cap[3]++;
@@ -2985,22 +2998,25 @@ static int store_class(u16 o, const u32 *r)         /* a store's block from its 
    buffer in work RAM, in its VBLANK handler: each a trap, its frame buffer
    change came too late and the picture broke): the trap lands in a short
    loop, closed by a backward bt/bf (/s), with no other branch in it and a
-   store to the watched registers. Channel B goes off and channel A traps
-   after the loop's exit instruction, where channel B comes on again: two
-   traps instead of one a word. The exit (0: not such a loop); *cls: the
+   store to the watched registers. 0.98: at its trap there channel B goes
+   off and channel A traps at the loop's exit (before it runs), where the
+   words copied meanwhile are read from the source into the shadow and
+   channel B comes on again: two traps a copy instead of one a word
+   (mon_loop_arm, mon_loop_end). The exit (0: not such a loop); *cls: the
    store's block. Work RAM only (the code is read). */
 #define LOOP_MAX    24                              /* instructions, at most, in the loop */
 
-static u32 __attribute__((unused)) loop_exit(const u32 *r, u32 pc, int *cls)    /* (for step 3: the copy loops rebuilt) */
+static u32 loop_exit(const u32 *r, u32 pc, int *cls)
 {
     u32 b;
 
     if ((pc & 1) || (!(pc >= 0x06000000u && pc < 0x06100000u) && !(pc >= 0x26000000u && pc < 0x26100000u) &&
                      !(pc >= 0x00200000u && pc < 0x00300000u) && !(pc >= 0x20200000u && pc < 0x20300000u)))
         return 0;
-    for (b = pc - 2; b < pc + 2 * LOOP_MAX; b += 2)
+    for (b = pc; b < pc + 2 * LOOP_MAX; b += 2)    /* (from pc: a branch before it, the guard round the loop, isn't
+                                                       the loop's; pc is never a delay slot) */
     {
-        u16 o = CODE(b);
+        u16 o = real_code(b);
 
         if ((o & 0xF900) == 0x8900)                 /* bt, bf, bt/s, bf/s */
         {
@@ -3012,7 +3028,7 @@ static u32 __attribute__((unused)) loop_exit(const u32 *r, u32 pc, int *cls)    
                 return 0;
             for (a = t; a < e; a += 2)
             {
-                u16 q = CODE(a);
+                u16 q = real_code(a);
 
                 if (a != b && (delayed_branch(q) || (q & 0xF900) == 0x8900 || q == 0x001B))
                     return 0;                       /* another way out (or sleep) */
@@ -3029,6 +3045,24 @@ static u32 __attribute__((unused)) loop_exit(const u32 *r, u32 pc, int *cls)    
             return 0;
     }
     return 0;
+}
+
+/* the exit of the copy loop the trap at f lands in, for the store c learnt
+   there (cap_put: its value loaded from @Rm+), if it writes VDP2's
+   registers; else 0 */
+static u32 cap_loop(const frame_t *f, const cand_t *c)
+{
+    u32 r[17];
+    int i, cls = -1;
+    u32 e;
+
+    if (!c->lb || c->lsrc < 0)                      /* (gen 0xFF: a loop's store not copied from @Rm+) */
+        return 0;
+    for (i = 0; i < 16; i++)
+        r[i] = f->r[i];
+    r[16] = f->gbr;
+    e = loop_exit(r, f->pc, &cls);
+    return cls == 0 && e == c->le ? e : 0;          /* (the window's loop the same: its end) */
 }
 
 static void meas_snap(volatile u32 *m)
@@ -3066,9 +3100,10 @@ static void meas_snap(volatile u32 *m)
     m[9] = mon_mf[6];
     m[10] = R8(0xFFFFFE16u);                        /* TCR: the FRT's clock */
     m[11] = busy;
-    m[13] = (u32)meas_on() | (mon_mf[9] ? 2u : 0u) | 4u | 8u | 16u;   /* 4: counted by meas_fast (0.93); 8: 0.95
+    m[13] = (u32)meas_on() | (mon_mf[9] ? 2u : 0u) | 4u | 8u | 16u | 32u;    /* 4: counted by meas_fast (0.93); 8: 0.95
                                                                    (traps timed, the places' capture, [12] all the
-                                                                   rest); 16: 0.97 (VDP2's registers only) */
+                                                                   rest); 16: 0.97 (VDP2's registers only); 32: 0.98
+                                                                   (the copy-loop skip: snap_t.loop) */
     for (i = 0; i < 8; i++)
         m[14 + i] = hist[i];
     for (i = 0; i < MPC_N / 32; i++)
@@ -3755,10 +3790,88 @@ static u32  ubc_step_pc;
 #define BBRB        R16(0xFFFFFF68u)
 #define BRCR        R16(0xFFFFFF78u)
 
+static int src_ram(u32 a)                          /* work RAM, high or low, cached or not (a copy loop's source) */
+{
+    return (a >= 0x06000000u && a < 0x06100000u) || (a >= 0x26000000u && a < 0x26100000u) ||
+           (a >= 0x00200000u && a < 0x00300000u) || (a >= 0x20200000u && a < 0x20300000u);
+}
+
+/* 0.98, the copy-loop skip. From meas_fast (crt.S, on mon_mfstk), a VDP2
+   write recorded at a copy loop's place (slot ix, cap_t.gen 0x80 | m) whose
+   exit is known (mon_capx): the word just recorded is the loop's first
+   (its source R[m] - size, its address from R[] as meas_fast worked it
+   out); channel B goes off, channel A traps at the exit, before it runs.
+   Metal Slug copies 96 VDP2 registers from its buffer every frame in its
+   VBLANK handler: a trap each (28 us at least) outlasted the VBLANK and the
+   picture broke. Not while channel A is in use (a step) or background
+   recording turns channel B off and on itself. */
+void mon_loop_arm(u32 ix)
+{
+    const cap_t *e = &mon_capt[ix & (CAP_N - 1)];
+    u32 x = mon_capx[ix & (CAP_N - 1)], sz = e->kind == 2 ? 4u : 2u, d;
+
+    if (mon_lp[0] || !x || !(e->gen & 0x80) || (e->gen & 15) == 15 || (e->kind != 1 && e->kind != 2) || !mon_mf[0] ||
+        mon_bg_on || BBRA)
+        return;
+    d = mon_mfr[e->base] + (u32)(s32)e->add;        /* (base 16: GBR, R[16]) */
+    if (e->xreg != 0xFF)
+        d += mon_mfr[e->xreg & 15];
+    mon_lp[5] = ix & (CAP_N - 1);
+    mon_lp[6] = mon_mfr[e->gen & 15] - sz;
+    mon_lp[7] = d;
+    mon_lp[8] = sz;
+    mon_lp[0] = x;
+    mon_lp[2]++;
+    BBRB = 0;                                       /* channel B off */
+    BARA = x;                                       /* channel A: the exit's instruction fetch, before it runs (BRCR's
+                                                       PCBA 0: its trap's PC the exit) */
+    BAMRA = 0;
+    BBRA = 0x0054;
+}
+
+/* From meas_fast, channel A's trap at the armed exit: the words the loop
+   copied after the first, from the source (unchanged: the loop read it),
+   into the shadow, if R[] now says the loop went on from the first word
+   as one copy (the source and the address moved on together, a whole
+   number of words); else counted, and the capture paused (mon_cap[6]: the
+   shadow not exact). Channel A off, channel B on again. */
+void mon_loop_end(void)
+{
+    const cap_t *e = &mon_capt[mon_lp[5] & (CAP_N - 1)];
+    u32 sz = mon_lp[8], s0 = mon_lp[6], d0 = mon_lp[7], s, d, n, k;
+
+    mon_lp[0] = 0;
+    BBRA = 0;
+    BBRB = 0x0068;
+    s = mon_mfr[e->gen & 15] - sz;
+    d = mon_mfr[e->base] + (u32)(s32)e->add;
+    if (e->xreg != 0xFF)
+        d += mon_mfr[e->xreg & 15];
+    n = (s - s0) >> (sz == 4 ? 2 : 1);              /* (no division: a library call on the trap path) */
+    if (!(e->gen & 0x80) || (e->kind == 2 ? 4u : 2u) != sz || s < s0 || ((s - s0) & (sz - 1)) || n > 256 ||
+        d - d0 != n * sz || !src_ram(s0) || !src_ram(s) || !watched(d0) || !watched(d))
+    {
+        mon_lp[4]++;                                /* (in the snap's pauses, cap_n[6]: the shadow not exact) */
+        return;
+    }
+    for (k = 1; k <= n; k++)
+    {
+        cap_set(d0 + k * sz, R16(s0 + k * sz));
+        if (sz == 4)
+            cap_set(d0 + k * sz + 2, R16(s0 + k * sz + 2));
+    }
+    mon_lp[3] += n * (sz / 2);                      /* (registers: a long is two) */
+}
+
 static void ubc_apply(void)
 {
     u16 brcr = 0x1000;
 
+    if (mon_lp[0])                                  /* a copy-loop skip cut short: its words not recorded */
+    {
+        mon_lp[0] = 0;
+        mon_lp[1]++;                                /* (in the snap's pauses) */
+    }
     mon_arm_b = 0;
     if (ubc_step)                                   /* channel A: after the instruction at ubc_step_pc */
     {
@@ -3822,6 +3935,11 @@ static void ubc_apply(void)
 
 static void ubc_off(void)
 {
+    if (mon_lp[0])                                  /* (a copy-loop skip cut short) */
+    {
+        mon_lp[0] = 0;
+        mon_lp[1]++;
+    }
     mon_mf[0] = 0;
     mon_bg_on = 0;
     mon_arm_b = 0;
@@ -4582,6 +4700,10 @@ static void snapshot(const frame_t *f)
         s->cap_n[i] = mon_cap[i];
         s->cap_x[i] = mon_cap[8 + i];
     }
+    s->cap_n[6] += mon_lp[1] + mon_lp[4];            /* 0.98: copy-loop skips cut short, or not worked out at the exit: the
+                                                       capture paused (the shadow not exact) */
+    for (i = 0; i < 4; i++)
+        s->loop[i] = mon_lp[1 + i];
     for (i = 0; i < 64; i++)
         s->cap_diff[i] = i < ncap_diff ? cap_diff[i] : 0;
     s->slave[4] = sj_mbox ?R32((sj_mbox & 0x07FFFFFFu) | 0x20000000u) : 0;

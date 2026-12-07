@@ -192,7 +192,37 @@ count's 5 stores writes through to cart RAM (recording needs 1-2). The
 cost is acceptable as it is, so step 2 goes ahead without the loop
 rebuild of section 3 coming first.
 
-## Step 2 as built (0.94; its bugs fixed in 0.95, 0.96 and 0.97)
+## Step 2 as built (0.94; its bugs fixed in 0.95, 0.96, 0.97 and 0.98)
+
+0.98 (Metal Slug ran on 0.97 but its picture broke when a level loaded,
+fine with the debugger off): its VBLANK handler copies about 100 VDP2
+registers from its buffer (06028590) with memcpy16 (0607BC70), a trap
+each, 28 us at least: about 2.9 ms, longer than the VBLANK. Section 3's
+copy-loop rebuild, built: a copy loop's place learnt (cap_t.gen 0x80 |
+m, its value loaded from @Rm+) gets its exit (loop_exit, the window's
+loop end the same, VDP2 stores only: mon_capx). At its first trap,
+recorded as before, mon_loop_arm (C, on mon_mfstk) keeps that word's
+source (R[m] - size) and address, turns channel B off and puts channel A
+on the exit's instruction fetch (BBRA 0x54, PCBA 0: the trap's PC the
+exit itself). There meas_fast calls mon_loop_end: R[] must say the
+source and the address moved on together by whole words (at most 256,
+the source in work RAM, both ends watched); then each word after the
+first is read from the source into the shadow; else the skip counts as
+not worked out. Channel A off, channel B on. Two traps a copy instead of
+one a word. A skip still armed at a VBLANK-IN (vbi_entry), a stop or a
+change of the break unit (ubc_apply, ubc_off) is cut short: channel B on
+again, the loop's next pass traps as before and arms a new skip. Not
+while a step uses channel A or background recording switches channel B
+itself. Cut short and not worked out skips count as pauses in DEBUG.LOG
+(SHADOW EXACT: NO); another interrupt's VDP2 write while a loop is
+skipped is not seen. A one-word copy (its only trap at the exit) and the
+last pass's trap of an unskipped copy still go to the full entry.
+Tests: the PC tests (cap_loop, arm, end, cut short, refusals, the snap),
+23 more mutants (361, all caught), and the SH-2 interpreter running the
+built crt.S and C on memcpy16 (8 and 2 words: 2 traps, every word in the
+shadow; a VBLANK in the loop: cut short, armed again; no exit known or
+background recording: a trap a word), every trap back with the game's
+registers, the deepest write 24 bytes below its stack pointer as before.
 
 0.97 (Virtua Fighter 2 still stopped on 0.96, an illegal instruction
 or address error at 0605706A): the UBC watched VDP2, SCU and VDP1

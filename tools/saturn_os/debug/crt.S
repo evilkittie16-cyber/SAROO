@@ -670,6 +670,28 @@ meas_fast:
 	and	r0, r3
 	mov.w	r3, @r5			! both channels' match flags cleared: armed again
 	mov.l	@(4, r15), r3		! r3: the trap's PC
+	mov.l	lp_p, r0		! 0.98: channel A's trap at a copy loop's exit armed
+	mov.l	@r0, r0			! (mon_lp[0], mon_loop_arm): mon_loop_end (mon.c)
+	cmp/eq	r3, r0			! puts the loop's words in the shadow, channel B
+	bf	40f			! on again
+	mov	r12, r0
+	shlr8	r0
+	tst	#0x80, r0		! (channel A's match flag, CMFCA)
+	bt	40f
+	mov	r15, r13		! on mon_mfstk (C keeps r8-r14)
+	mov.l	mfstk_p, r15
+	sts.l	pr, @-r15
+	sts.l	mach, @-r15
+	sts.l	macl, @-r15
+	mov.l	loop_end_p, r0
+	jsr	@r0
+	nop
+	lds.l	@r15+, macl
+	lds.l	@r15+, mach
+	lds.l	@r15+, pr
+	bra	41f			! (not timed; no slot of its own to stamp)
+	mov	r13, r15
+40:
 	mov	r3, r0
 	shlr	r0
 	and	#0xFF, r0
@@ -713,6 +735,8 @@ mpc_p:		.long	_mon_mpc
 mfr_p:		.long	_mon_mfr
 mfstk_p:	.long	_mon_mfstk + 128
 capt_p:		.long	_mon_capt
+lp_p:		.long	_mon_lp
+loop_end_p:	.long	_mon_loop_end
 frt_w:		.short	0xFE10		! (sign-extended: 0xFFFFFE10, the FRT)
 brcr_w:		.short	0xFF78		! 0xFFFFFF78
 flags_w:	.short	0x8080		! CMFCA, CMFCB
@@ -872,6 +896,22 @@ cap_mark:
 	shlr	r0
 	mov	#1, r1
 	mov.b	r1, @(r0, r7)
+	mov.b	@(15, r4), r0		! 0.98: a copy loop's store (gen 0x80 | m):
+	cmp/pz	r0			! mon_loop_arm (mon.c) skips the loop's other
+	bt	42f			! passes if its exit is known (mon_capx)
+	mov	r15, r12		! on mon_mfstk (r12, the match flags, not needed
+	mov.l	mfstk_l, r15		! from here; C keeps r8-r14)
+	sts.l	pr, @-r15
+	sts.l	mach, @-r15
+	sts.l	macl, @-r15
+	mov.l	loop_arm_l, r0
+	jsr	@r0
+	mov	r13, r4			! (its slot)
+	lds.l	@r15+, macl
+	lds.l	@r15+, mach
+	lds.l	@r15+, pr
+	mov	r12, r15
+42:
 	mov.l	cap_p, r7		! mon_cap[0]: VDP2 writes recorded here
 	mov.l	@r7, r0
 	add	#1, r0
@@ -926,6 +966,7 @@ cap_done:
 	mov	r13, r0
 	shll2	r0
 	mov.l	r1, @(r0, r7)
+41:
 	mov	r14, r0			! the FRT's TEMP back (an FRCH write only loads it)
 	mov.b	r0, @(2, r11)
 	mov.l	nmi_pf, r0		! the reset button came in the debugger's own code
@@ -965,6 +1006,8 @@ c1fe_w:		.short	0x01FE
 c120_w:		.short	0x0120		! N_VREGS * 2
 	.align	2
 mfr_l:		.long	_mon_mfr		! (mf_restore's)
+mfstk_l:	.long	_mon_mfstk + 128
+loop_arm_l:	.long	_mon_loop_arm
 
 ! The game's VBLANK-IN handler, run at interrupt level 14 instead of 15. The
 ! user break is a level-15 interrupt, so while a game's VBLANK handler (level
@@ -978,6 +1021,22 @@ mfr_l:		.long	_mon_mfr		! (mf_restore's)
 _vbi_entry:
 	mov.l	r0, @-r15		! after the reset button, a few frames recorded:
 	mov.l	r1, @-r15		! counted here, then the stop (mon.c: type 13)
+	mov.l	lp_v, r1		! 0.98: a copy-loop skip still armed (mon_lp[0]): cut
+	mov.l	@r1, r0			! short (mon_lp[1]: the shadow not exact), channel A
+	tst	r0, r0			! off, channel B on again (the loop's writes from
+	bt	43f			! here trapped as before)
+	mov	#0, r0
+	mov.l	r0, @r1
+	mov.l	@(4, r1), r0
+	add	#1, r0
+	mov.l	r0, @(4, r1)
+	mov.l	bbra_v, r1
+	mov	#0, r0
+	mov.w	r0, @r1
+	mov.l	bbrb_p, r1
+	mov	#0x68, r0
+	mov.w	r0, @r1
+43:
 	mov.l	frames_p, r1		! (every VBLANK-IN counted: mon_frames, the trap count's frames)
 	mov.l	@r1, r0
 	add	#1, r0
@@ -1110,6 +1169,8 @@ _vbi_exit:
 	nop
 
 	.align	2
+lp_v:		.long	_mon_lp
+bbra_v:		.long	0xFFFFFF48
 capv_p:		.long	_mon_capv
 capw_p:		.long	_mon_capw
 capu_p:		.long	_mon_capu

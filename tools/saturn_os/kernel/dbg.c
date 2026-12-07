@@ -244,6 +244,12 @@ int dbg_last_stop(char *buf, int size)
                 p += jo_sprintf(p, "THE BIOS INTERRUPT DISPATCHER'S LAST IMS WRITE, ITS TRAP HELD TO THE PC THE INTERRUPT CAME AT: %u\r\n"
                                    "SKIPPED (TOLD BY ITS FRAME BELOW THE STACK POINTER; NOT IN THE TRAP COUNTS ABOVE); ITS CODE THE BIOS'S: %s\r\n",
                                 x[6], x[7] ? "YES" : "NO (SUCH TRAPS TAKEN AS THE STORES THERE, OR COUNTED WITH NO STORE NEAR)");
+                if (q[75 + 13] & 32)                /* 0.98: the copy-loop skip (snap_t.loop, after cap_x) */
+                    p += jo_sprintf(p, "COPY LOOPS SKIPPED %u (CHANNEL B OFF FROM THE FIRST WORD'S TRAP TO THE LOOP'S EXIT, WHERE THE\r\n"
+                                       "WORDS ARE READ FROM ITS SOURCE): WORDS PUT IN THE SHADOW AT THE EXITS %u, NOT WORKED OUT THERE %u,\r\n"
+                                       "CUT SHORT %u (A VBLANK OR A STOP CAME FIRST; THESE TWO COUNTED AS PAUSES). NOT SEEN: ANOTHER\r\n"
+                                       "INTERRUPT'S VDP2 WRITE WHILE A LOOP IS SKIPPED\r\n",
+                                    x[9], x[10], x[11], x[8]);
                 p += jo_sprintf(p, "SHADOW EXACT: %s (NO STORE NOT WORKED OUT, NONE WITH NO STORE NEAR, NO HELD TRAP, NO PAUSE;\r\n"
                                    "NOT SEEN: A JUMP WORKED OUT AT RUN TIME INTO THE CODE JUST BEFORE A TRAP, A GAME INTERRUPT\r\n"
                                    "HANDLER'S STORE JUST BEFORE ITS RTE, OR HELD UNTIL IT, WHOSE TRAP LANDS AT THE INTERRUPTED PC;\r\n"

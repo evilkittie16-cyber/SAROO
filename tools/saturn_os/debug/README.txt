@@ -244,6 +244,17 @@ frame each VBLANK nested in the last, about 25 KB deep, until the stack
 ran over the game's SMPC command queue (060F9C64): an illegal
 instruction or address error at 0605706A. DEBUG.LOG's TRAP COST part
 counts VDP2's writes only.
+0.98: copy loops into VDP2's registers are skipped. Metal Slug's VBLANK
+handler copies about 100 registers from its buffer every frame, a trap a
+word (at least 28 us each), which outlasted the VBLANK: its picture broke
+when a level loaded. At the first word's trap of a copy loop the capture
+has learnt, channel B goes off and channel A breaks at the loop's exit;
+there the words copied meanwhile are read from the loop's source into the
+shadow, and channel B comes on again: two traps a copy. A skip a VBLANK,
+a stop or a change of the break unit cuts short, or whose registers don't
+add up at the exit, counts as a pause (SHADOW EXACT: NO). DEBUG.LOG's
+capture part has a COPY LOOPS SKIPPED line. Not seen: another interrupt's
+VDP2 write while a loop is skipped.
 Silently lost before, counted now: a store falling into the VBLANK
 handler or into a called function (PR left from an earlier call), a
 store on a word a PC-relative load reads, a caller's store before a bt
