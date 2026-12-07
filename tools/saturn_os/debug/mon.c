@@ -90,6 +90,8 @@ typedef struct
     u32  cap_x[8];                                  /* mon_cap[8-15] (0.95) */
     u32  loop[4];                                   /* 0.98, the copy-loop skip: mon_lp[1-4], skips cut short, skips, words
                                                        put in the shadow at the exits, skips not worked out */
+    u32  tk[2];                                     /* 0.99: store breakpoint hits' ticks (mon_tk[5]), full entries and hits
+                                                       not timed (mon_tk[6]); the rest of mon_tk in meas[88-89], slave[5-7] */
 } snap_t;
 typedef char snap_fits[sizeof(snap_t) <= 0x600 ? 1 : -1];  /* (below 0x223BF600: BIOSINT.BIN) */
 
@@ -684,6 +686,11 @@ u32         mon_lp[9];                              /* 0.98, the copy-loop skip:
                                                        [2] skips, [3] words put in the shadow at their exits, [4] skips whose
                                                        words couldn't be worked out at the exit, then the armed one's [5]
                                                        slot, [6] its first word's source, [7] its address, [8] size */
+u32         mon_tk[7];                              /* 0.99, each trap kind timed (clock/8 FRT ticks, as meas_fast): [0]
+                                                       copy-loop exit traps (crt.S), [1] their ticks, [2] full entries (type
+                                                       12), [3] their ticks, [4] store breakpoint hits, [5] their ticks (both
+                                                       mon_main: the entry's and way out's assembly not in it), [6] those two
+                                                       not timed (0x1000 ticks or more: the FRC cleared, or a stop) */
 u16         mon_capv[N_VREGS];
 u8          mon_capw[N_VREGS];
 u32         mon_cap[16];                            /* [0] VDP2 writes recorded by meas_fast, [1] its writes to the other
@@ -3100,10 +3107,11 @@ static void meas_snap(volatile u32 *m)
     m[9] = mon_mf[6];
     m[10] = R8(0xFFFFFE16u);                        /* TCR: the FRT's clock */
     m[11] = busy;
-    m[13] = (u32)meas_on() | (mon_mf[9] ? 2u : 0u) | 4u | 8u | 16u | 32u;    /* 4: counted by meas_fast (0.93); 8: 0.95
+    m[13] = (u32)meas_on() | (mon_mf[9] ? 2u : 0u) | 4u | 8u | 16u | 32u | 64u;    /* 4: counted by meas_fast (0.93); 8: 0.95
                                                                    (traps timed, the places' capture, [12] all the
                                                                    rest); 16: 0.97 (VDP2's registers only); 32: 0.98
-                                                                   (the copy-loop skip: snap_t.loop) */
+                                                                   (the copy-loop skip: snap_t.loop); 64: 0.99 (each trap kind timed:
+                                                                   m[88], m[89], slave[5-7], tk) */
     for (i = 0; i < 8; i++)
         m[14 + i] = hist[i];
     for (i = 0; i < MPC_N / 32; i++)
@@ -3133,8 +3141,8 @@ static void meas_snap(volatile u32 *m)
     m[12] = mon_mf[4] + mon_mf[5] - listed;         /* traps elsewhere: the other places, and those not kept */
     m[86] = mon_mf[8];
     m[87] = mon_mf[12];
-    m[88] = 0;
-    m[89] = 0;
+    m[88] = mon_tk[0];                              /* 0.99: copy-loop exit traps timed, their ticks */
+    m[89] = mon_tk[1];
     m[90] = mon_mf[11];
     m[91] = n;                                      /* traps in the frame of the stop, so far */
 }
@@ -3790,6 +3798,20 @@ static u32  ubc_step_pc;
 #define BBRB        R16(0xFFFFFF68u)
 #define BRCR        R16(0xFFFFFF78u)
 
+static void cap_upd(u32 a, u16 v)                  /* 0.99: as cap_set, only what changed written (cart RAM writes
+                                                       are slow; reads come from the cache) */
+{
+    u32 o;
+
+    if (!is_vreg(a))
+        return;
+    o = (a & 0x1FFu) / 2;
+    if (mon_capv[o] != v)
+        mon_capv[o] = v;
+    if (!mon_capw[o])
+        mon_capw[o] = 1;
+}
+
 static int src_ram(u32 a)                          /* work RAM, high or low, cached or not (a copy loop's source) */
 {
     return (a >= 0x06000000u && a < 0x06100000u) || (a >= 0x26000000u && a < 0x26100000u) ||
@@ -3805,6 +3827,7 @@ static int src_ram(u32 a)                          /* work RAM, high or low, cac
    VBLANK handler: a trap each (28 us at least) outlasted the VBLANK and the
    picture broke. Not while channel A is in use (a step) or background
    recording turns channel B off and on itself. */
+#ifdef LOOP_ARM_C                                   /* 0.99: done in crt.S (cap_mark); this its reference, for the PC tests */
 void mon_loop_arm(u32 ix)
 {
     const cap_t *e = &mon_capt[ix & (CAP_N - 1)];
@@ -3828,6 +3851,7 @@ void mon_loop_arm(u32 ix)
     BAMRA = 0;
     BBRA = 0x0054;
 }
+#endif
 
 /* From meas_fast, channel A's trap at the armed exit: the words the loop
    copied after the first, from the source (unchanged: the loop read it),
@@ -3856,9 +3880,9 @@ void mon_loop_end(void)
     }
     for (k = 1; k <= n; k++)
     {
-        cap_set(d0 + k * sz, R16(s0 + k * sz));
+        cap_upd(d0 + k * sz, R16(s0 + k * sz));
         if (sz == 4)
-            cap_set(d0 + k * sz + 2, R16(s0 + k * sz + 2));
+            cap_upd(d0 + k * sz + 2, R16(s0 + k * sz + 2));
     }
     mon_lp[3] += n * (sz / 2);                      /* (registers: a long is two) */
 }
@@ -4704,6 +4728,12 @@ static void snapshot(const frame_t *f)
                                                        capture paused (the shadow not exact) */
     for (i = 0; i < 4; i++)
         s->loop[i] = mon_lp[1 + i];
+    s->slave[5] = mon_tk[2];                        /* 0.99 (slave[5-7] spare): full entries timed, their ticks, store
+                                                       breakpoint hits timed */
+    s->slave[6] = mon_tk[3];
+    s->slave[7] = mon_tk[4];
+    s->tk[0] = mon_tk[5];
+    s->tk[1] = mon_tk[6];
     for (i = 0; i < 64; i++)
         s->cap_diff[i] = i < ncap_diff ? cap_diff[i] : 0;
     s->slave[4] = sj_mbox ?R32((sj_mbox & 0x07FFFFFFu) | 0x20000000u) : 0;
@@ -5297,9 +5327,18 @@ static void mon_stop(frame_t *f)
 /* from crt.S, with the game's state in f (common: at interrupt level 15,
    mon_busy set, so an exception now returns at once: the reset button
    noted in mon_nmi) */
+static u32 frc_now(void)                            /* the FRC (FRCH first: it latches FRCL) */
+{
+    u32 h = R8(0xFFFFFE12u);
+
+    return h << 8 | R8(0xFFFFFE13u);
+}
+
 void mon_main(frame_t *f)
 {
     u8 temp = R8(0xFFFFFE13u);                      /* the FRT's TEMP (an FRCL read with no FRCH read before it) */
+    u32 t0 = frc_now(), dt, c;
+    int k = f->type == 12 ? 1 : (f->type == 4 && sbp_find(f->pc) >= 0) ? 2 : 0;    /* 0.99: timed (mon_tk) */
 
     nmif_clear();
     mon_stop(f);
@@ -5308,6 +5347,18 @@ void mon_main(frame_t *f)
         nmif_clear();
         f->type = 11;
         mon_stop(f);
+    }
+    if (k)
+    {
+        dt = (frc_now() - t0) & 0xFFFFu;
+        c = R8(0xFFFFFE16u) & 3;                    /* TCR: in clock/8 ticks, as meas_fast */
+        if (dt >= 0x1000u)
+            mon_tk[6]++;
+        else
+        {
+            mon_tk[k * 2]++;
+            mon_tk[k * 2 + 1] += c == 1 ? dt << 2 : c == 2 ? dt << 4 : dt;
+        }
     }
     R8(0xFFFFFE12u) = temp;                         /* back for the game, which may be between its two byte accesses
                                                        (an FRCH write only loads TEMP) */

@@ -678,8 +678,8 @@ meas_fast:
 	shlr8	r0
 	tst	#0x80, r0		! (channel A's match flag, CMFCA)
 	bt	40f
-	mov	r15, r13		! on mon_mfstk (C keeps r8-r14)
-	mov.l	mfstk_p, r15
+	mov	r15, r12		! on mon_mfstk (C keeps r8-r14; r12, the match
+	mov.l	mfstk_p, r15		! flags, checked)
 	sts.l	pr, @-r15
 	sts.l	mach, @-r15
 	sts.l	macl, @-r15
@@ -689,8 +689,11 @@ meas_fast:
 	lds.l	@r15+, macl
 	lds.l	@r15+, mach
 	lds.l	@r15+, pr
-	bra	41f			! (not timed; no slot of its own to stamp)
-	mov	r13, r15
+	mov	r12, r15
+	mov.l	lp_p, r0		! 0.99: timed apart (r6 0: cap_done adds it to this
+	mov.l	@(20, r0), r13		! frame's ticks and to mon_tk, not to the fast
+	bra	cap_done		! path's), r13 the loop's slot (mon_lp[5]: its
+	mov	#0, r6			! place used now)
 40:
 	mov	r3, r0
 	shlr	r0
@@ -861,6 +864,7 @@ clr_w:		.short	0x3F3F		! ~0xC0C0: the four match flags
 	bra	9b			! (an address the UBC doesn't watch: not this store;
 	nop				! 0.97: channel A no longer watches VDP1's registers)
 21:
+	mov	r1, r3			! r3: the address (0.99: for a copy loop's arm)
 	mov.w	c1fe_w, r0
 	and	r1, r0
 	mov	r0, r5			! r5: its offset
@@ -896,21 +900,51 @@ cap_mark:
 	shlr	r0
 	mov	#1, r1
 	mov.b	r1, @(r0, r7)
-	mov.b	@(15, r4), r0		! 0.98: a copy loop's store (gen 0x80 | m):
-	cmp/pz	r0			! mon_loop_arm (mon.c) skips the loop's other
-	bt	42f			! passes if its exit is known (mon_capx)
-	mov	r15, r12		! on mon_mfstk (r12, the match flags, not needed
-	mov.l	mfstk_l, r15		! from here; C keeps r8-r14)
-	sts.l	pr, @-r15
-	sts.l	mach, @-r15
-	sts.l	macl, @-r15
-	mov.l	loop_arm_l, r0
-	jsr	@r0
-	mov	r13, r4			! (its slot)
-	lds.l	@r15+, macl
-	lds.l	@r15+, mach
-	lds.l	@r15+, pr
-	mov	r12, r15
+	mov.b	@(15, r4), r0		! 0.98: a copy loop's store (gen 0x80 | m, m not
+	cmp/pz	r0			! 15) whose exit is known (mon_capx): the loop's
+	bt	42f			! other passes skipped. 0.99 here, not a C call
+	and	#15, r0			! (mon.c's mon_loop_arm, for the tests, does the
+	cmp/eq	#15, r0			! same): 0.98's cost 157 us a trap, the code cold
+	bt	42f			! in the cache
+	shll2	r0
+	mov.l	@(r0, r8), r12		! r12: R[m] (the match flags not needed from here)
+	mov.l	lp_l, r7		! r7: mon_lp
+	mov.l	@r7, r0
+	tst	r0, r0
+	bf	42f			! (one armed already)
+	mov.l	bgon_l, r0		! (background recording: channel B its own)
+	mov.l	@r0, r0
+	tst	r0, r0
+	bf	42f
+	mov.w	bbra_w, r1		! (channel A in use: a step)
+	mov.w	@r1, r0
+	tst	r0, r0
+	bf	42f
+	mov.l	capx_l, r1
+	mov	r13, r0
+	shll2	r0
+	mov.l	@(r0, r1), r1		! r1: the exit
+	tst	r1, r1
+	bt	42f
+	mov	r6, r0
+	shll	r0			! r0: the size (kind 1: 2, kind 2: 4)
+	sub	r0, r12			! r12: this word's source, R[m] - size
+	mov.l	r13, @(20, r7)		! [5] the slot
+	mov.l	r12, @(24, r7)		! [6] the first word's source
+	mov.l	r3, @(28, r7)		! [7] its address
+	mov.l	r0, @(32, r7)		! [8] the size
+	mov.l	@(8, r7), r0
+	add	#1, r0
+	mov.l	r0, @(8, r7)		! [2] skips
+	mov.l	r1, @r7			! [0] the exit armed
+	mov	#0, r0
+	mov.w	bbrb_w, r12
+	mov.w	r0, @r12		! channel B off
+	mov.w	bara_w, r12
+	mov.l	r1, @r12		! channel A: the exit's instruction fetch, before it
+	mov.l	r0, @(4, r12)		! runs (BAMRA 0; BRCR's PCBA 0: its trap's PC the
+	mov	#0x54, r0		! exit)
+	mov.w	r0, @(8, r12)		! BBRA
 42:
 	mov.l	cap_p, r7		! mon_cap[0]: VDP2 writes recorded here
 	mov.l	@r7, r0
@@ -948,6 +982,17 @@ cap_done:
 	mov.l	@(12, r9), r0		! [3] this frame's ticks
 	add	r3, r0
 	mov.l	r0, @(12, r9)
+	tst	r6, r6
+	bf	44f
+	mov.l	tk_l, r7		! 0.99: a copy-loop exit trap (r6 0): mon_tk[0]
+	mov.l	@r7, r0			! counted, [1] its ticks
+	add	#1, r0
+	mov.l	r0, @r7
+	mov.l	@(4, r7), r0
+	add	r3, r0
+	bra	18f
+	mov.l	r0, @(4, r7)
+44:
 	mov.l	@(24, r9), r0		! [6] ticks
 	add	r3, r0
 	mov.l	r0, @(24, r9)
@@ -966,7 +1011,6 @@ cap_done:
 	mov	r13, r0
 	shll2	r0
 	mov.l	r1, @(r0, r7)
-41:
 	mov	r14, r0			! the FRT's TEMP back (an FRCH write only loads it)
 	mov.b	r0, @(2, r11)
 	mov.l	nmi_pf, r0		! the reset button came in the debugger's own code
@@ -1004,10 +1048,15 @@ mf_slow:				! straight to the full entry (0.96: not ubr_old, whose
 big_w:		.short	0x1000
 c1fe_w:		.short	0x01FE
 c120_w:		.short	0x0120		! N_VREGS * 2
+bbra_w:		.short	0xFF48		! (sign-extended: 0xFFFFFF48, BBRA)
+bbrb_w:		.short	0xFF68		! BBRB
+bara_w:		.short	0xFF40		! BARA (BAMRA at +4, BBRA at +8)
 	.align	2
 mfr_l:		.long	_mon_mfr		! (mf_restore's)
-mfstk_l:	.long	_mon_mfstk + 128
-loop_arm_l:	.long	_mon_loop_arm
+lp_l:		.long	_mon_lp
+bgon_l:		.long	_mon_bg_on
+capx_l:		.long	_mon_capx
+tk_l:		.long	_mon_tk
 
 ! The game's VBLANK-IN handler, run at interrupt level 14 instead of 15. The
 ! user break is a level-15 interrupt, so while a game's VBLANK handler (level

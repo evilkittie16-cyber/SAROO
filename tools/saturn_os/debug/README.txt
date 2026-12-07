@@ -255,6 +255,14 @@ a stop or a change of the break unit cuts short, or whose registers don't
 add up at the exit, counts as a pause (SHADOW EXACT: NO). DEBUG.LOG's
 capture part has a COPY LOOPS SKIPPED line. Not seen: another interrupt's
 VDP2 write while a loop is skipped.
+0.99: the skip saved Metal Slug no time on hardware: its traps, no longer
+back to back in one loop, found the debugger's code cold in the cache,
+157 us each (28 in 0.97), and one line near the top of its picture still
+broke. The skip's arm is done in crt.S now, not a C call; at the exit
+only the shadow's registers whose value changed are written (cart RAM
+writes are slow). DEBUG.LOG times each kind of trap apart: the fast path,
+copy-loop exits, full entries and store breakpoint hits (the last two in
+mon_main only), to show where a frame's time goes.
 Silently lost before, counted now: a store falling into the VBLANK
 handler or into a called function (PR left from an earlier call), a
 store on a word a PC-relative load reads, a caller's store before a bt

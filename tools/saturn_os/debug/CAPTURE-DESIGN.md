@@ -192,7 +192,26 @@ count's 5 stores writes through to cart RAM (recording needs 1-2). The
 cost is acceptable as it is, so step 2 goes ahead without the loop
 rebuild of section 3 coming first.
 
-## Step 2 as built (0.94; its bugs fixed in 0.95, 0.96, 0.97 and 0.98)
+## Step 2 as built (0.94; its bugs fixed in 0.95, 0.96, 0.97, 0.98 and 0.99)
+
+0.99 (0.98 on hardware: 6456 copies skipped, 129024 words rebuilt, none
+cut short or failed, the level's picture right but one line near its top
+wrong): the fast path's time went from 28 us a trap to 157 us, the
+busiest frame 2960 us against 0.97's 2872, so nothing was saved. 0.97's
+traps came back to back inside one tiny loop, the debugger's code staying
+in the cache; now the game runs between them. Still trapping each frame
+in Metal Slug's update (0607BB2E): 5 memcpy16 copies (13, 36, 32, 8, 16
+words: 10 traps), two direct stores (0607BB38, 0607BB44) and a jsr slot
+store (0607BB56, the full entry at 0607BC74) on store breakpoints, about
+6 hits a frame. The arm moved into crt.S (cap_mark: mon_loop_arm stays in
+mon.c, under LOOP_ARM_C, as the tests' reference); mon_loop_end writes
+only changed shadow entries (cap_upd). Each trap kind timed apart
+(mon_tk): copy-loop exits in crt.S (cap_done with r6 0: this frame's
+ticks, not the fast path's), full entries and store breakpoint hits in
+mon_main (FRC at entry and end, dropped at 0x1000 ticks or more). In the
+snap: meas[88-89], slave[5-7] (spare until now), snap_t.tk (0x600 bytes
+now, full). The next step follows from those numbers: likely a fast
+assembly path for store breakpoint hits, and the jsr slot store learnt.
 
 0.98 (Metal Slug ran on 0.97 but its picture broke when a level loaded,
 fine with the debugger off): its VBLANK handler copies about 100 VDP2

@@ -195,6 +195,25 @@ int dbg_last_stop(char *buf, int size)
                                        "ABOUT 100 INSTRUCTIONS AROUND THE TIMED PART (REGISTER SAVES AND RESTORES, THE TIMING ITSELF) AND THE CPU'S\r\n"
                                        "OWN EXCEPTION ENTRY AND RTE NOT INCLUDED (THE FRT IS AT CLOCK/%u NOW)\r\n",
                                     m[9], timed, m[90], ns / 1000, ns % 1000 / 10, m[8], m[8] * 8 / 27, d);
+                    if (m[13] & 64)                 /* 0.99: each trap kind timed (m[88-89], slave[5-7], snap_t.tk) */
+                    {
+                        unsigned int nk[4], tk[4], us[4], j;
+
+                        nk[0] = timed; tk[0] = m[9];                    /* the fast path (copy loops' first words too) */
+                        nk[1] = m[88]; tk[1] = m[89];                   /* copy-loop exits (also in MOST IN ONE FRAME) */
+                        nk[2] = q[56]; tk[2] = q[57];                   /* full entries (mon_main only) */
+                        nk[3] = q[58]; tk[3] = q[256];                  /* store breakpoint hits (mon_main only) */
+                        for (j = 0; j < 4; j++)
+                            us[j] = nk[j] ? (unsigned int)((unsigned long long)tk[j] * 8u / 27u / nk[j]) : 0;
+                        p += jo_sprintf(p, "TIME BY TRAP KIND (ABOUT US EACH; ALL TICKS, US IN ALL): FAST PATH %u TRAPS, %u US (%u, %u US);\r\n"
+                                           "COPY-LOOP EXITS %u, %u US (%u, %u US); FULL ENTRIES %u, %u US (%u, %u US); STORE BREAKPOINT HITS\r\n"
+                                           "%u, %u US (%u, %u US); FULL ENTRIES AND HITS NOT TIMED %u (0x1000 TICKS OR MORE). THE LAST TWO\r\n"
+                                           "TIMED IN MON_MAIN ONLY (ITS ENTRY'S AND WAY OUT'S ASSEMBLY NOT IN IT)\r\n",
+                                        nk[0], us[0], tk[0], (unsigned int)((unsigned long long)tk[0] * 8u / 27u),
+                                        nk[1], us[1], tk[1], (unsigned int)((unsigned long long)tk[1] * 8u / 27u),
+                                        nk[2], us[2], tk[2], (unsigned int)((unsigned long long)tk[2] * 8u / 27u),
+                                        nk[3], us[3], tk[3], (unsigned int)((unsigned long long)tk[3] * 8u / 27u), q[257]);
+                    }
                 }
                 else
                 {
