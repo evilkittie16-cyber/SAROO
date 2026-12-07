@@ -192,7 +192,22 @@ count's 5 stores writes through to cart RAM (recording needs 1-2). The
 cost is acceptable as it is, so step 2 goes ahead without the loop
 rebuild of section 3 coming first.
 
-## Step 2 as built (0.94; its bugs fixed in 0.95)
+## Step 2 as built (0.94; its bugs fixed in 0.95 and 0.96)
+
+0.96 (games crashed or froze from their first frames in 0.94 and 0.95,
+fine with the debugger off and with step 1's 0.93): meas_fast had put
+R[0..15] and GBR on the game's stack (80 bytes below its SP), against
+"save only the registers it uses" in section 3, and its way to the full
+entry (mf_slow through ubr_old, then mon_rec_fast in C) went deeper,
+about 116 bytes; in the logs nearly every trap took that way. Games keep
+data, or another CPU's or an interrupt's stack, close below their SP.
+Now R[] and GBR are in mon_mfr in the debugger's memory, mon_mf_frame_end
+runs on mon_mfstk, mf_slow goes straight to common with only r0 pushed,
+and mf_unwind reads r1-r14 from mon_mfr. The game's stack holds only the
+CPU's PC and SR, r0, and ubr_entry's own test (r3-r0): at most 24 bytes,
+checked on the SH-2 interpreter (crt7: 475 + 166 traps back with every
+register, deepest debugger write 24 bytes below the trapped SP; 0.95's
+binary 92 there, with its C calls stubbed).
 
 meas_fast looks each trap's PC up in mon_capt (same hash as the count).
 An entry is made by cap_learn in the full entry, from the window: the

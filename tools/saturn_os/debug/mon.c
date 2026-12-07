@@ -2900,6 +2900,11 @@ u32         mon_mf[16];                             /* meas_fast (crt.S): [0] on
                                                        frame, [11] timings dropped (the FRC cleared meanwhile),
                                                        [12] traps timed (those sent to the full entry aren't) */
 u32         mon_mpc[MPC_N * 2];                     /* meas_fast: PC, its traps (entry PC >> 1 & 255) */
+u32         mon_mfr[17];                            /* meas_fast: the game's R[0..15], GBR (0.96: here, not on the game's
+                                                       stack; a game's stack may have little room below its pointer: 0.94
+                                                       and 0.95 took 80 bytes there, 116 for a trap the full entry took,
+                                                       and games crashed or hung from their first frames) */
+u32         mon_mfstk[32];                          /* meas_fast: the stack mon_mf_frame_end runs on */
 static u32  ms_max, ms_max_at, ms_tmax, ms_busy;
 static u32  ms_hist[8];
 static u32  dl_cd;                                  /* after a desktop load: CD block accesses still to note (see dl_note) */
@@ -4770,8 +4775,9 @@ static void exit_unwind(frame_t *f)
 
 /* The reset button came in meas_fast's last instructions (crt.S,
    _mon_mf_tail up to its rte), from its mon_nmi test on (the value already
-   loaded): that end finished on f first (r1-r14 from R[], r0 from its
-   push, then the rte's PC and SR), so it's taken at the game's PC. */
+   loaded): that end finished on f first (r1-r14 from R[] in mon_mfr, r0
+   from its push, then the rte's PC and SR), so it's taken at the game's
+   PC. */
 static void mf_unwind(frame_t *f)
 {
     u32 p = f->pc & 0x1FFFFFFFu, a = (u32)mon_mf_tail & 0x1FFFFFFFu, b = (u32)mon_mf_rte & 0x1FFFFFFFu;
@@ -4780,14 +4786,11 @@ static void mf_unwind(frame_t *f)
 
     if (p < a || p > b || b - a != 36)              /* (tst, bf, then mf_restore: 16 instructions) */
         return;
-    if (p < b - 2)                                  /* the stack: R[0..15], GBR, the pushed r0, PC, SR */
+    if (p < b)                                      /* before the pop: the game's stack the pushed r0, PC, SR (r1-r14
+                                                       loaded from R[] or still to be: the same values) */
     {
         for (k = 1; k <= 14; k++)
-            f->r[k] = R32(sp + (u32)k * 4);
-        sp += 68;
-    }
-    if (p < b)                                      /* the pushed r0, PC, SR */
-    {
+            f->r[k] = mon_mfr[k];
         f->r[0] = R32(sp);
         sp += 4;
     }

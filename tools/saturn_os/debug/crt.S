@@ -521,24 +521,25 @@ imsc_p0:	.long	0x06000348		! the BIOS's IMS copy
 tail_l:		.long	0x06000954		! B + j: the dispatcher's tail (B 0600092A-3C)
 vbl_p0:		.long	0x06000A80		! the BIOS's level table, VBLANK-IN's (SR half)
 
-! r1-r14 back from R[], the frame dropped, r0 back from its push: the stack
-! as ubr_entry found it (inline: a bsr would change the game's PR)
+! r1-r14 back from R[] (mon_mfr), r0 back from its push: the stack as
+! ubr_entry found it (inline: a bsr would change the game's PR; 16
+! instructions, as mf_unwind counts them)
 .macro mf_restore
-	mov.l	@(4, r15), r1
-	mov.l	@(8, r15), r2
-	mov.l	@(12, r15), r3
-	mov.l	@(16, r15), r4
-	mov.l	@(20, r15), r5
-	mov.l	@(24, r15), r6
-	mov.l	@(28, r15), r7
-	mov.l	@(32, r15), r8
-	mov.l	@(36, r15), r9
-	mov.l	@(40, r15), r10
-	mov.l	@(44, r15), r11
-	mov.l	@(48, r15), r12
-	mov.l	@(52, r15), r13
-	mov.l	@(56, r15), r14
-	add	#68, r15
+	mov.l	mfr_l, r0
+	mov.l	@(4, r0), r1
+	mov.l	@(8, r0), r2
+	mov.l	@(12, r0), r3
+	mov.l	@(16, r0), r4
+	mov.l	@(20, r0), r5
+	mov.l	@(24, r0), r6
+	mov.l	@(28, r0), r7
+	mov.l	@(32, r0), r8
+	mov.l	@(36, r0), r9
+	mov.l	@(40, r0), r10
+	mov.l	@(44, r0), r11
+	mov.l	@(48, r0), r12
+	mov.l	@(52, r0), r13
+	mov.l	@(56, r0), r14
 	mov.l	@r15+, r0
 .endm
 ! Full capture (CAPTURE-DESIGN.md). Every CPU write to the VDP2, SCU
@@ -563,33 +564,37 @@ vbl_p0:		.long	0x06000A80		! the BIOS's level table, VBLANK-IN's (SR half)
 ! while). The first trap in a new frame hands the last frame's numbers to
 ! mon_mf_frame_end. The FRT's TEMP byte (shared by FRC, OCR and FICR's two
 ! byte accesses) is read first and put back, for a game between the two.
-! The stack: R[0..15] (R[15] as before the exception), R[16] = GBR, then
-! the pushed r0, PC, SR.
+! The game's registers go in R[] (mon_mfr: R[0..15], R[15] as before the
+! exception, R[16] = GBR), not on its stack (0.96): only the pushed r0, PC
+! and SR are there, 12 bytes. A game's stack may have little room below its
+! pointer; 0.94 and 0.95 put R[] there (80 bytes, 116 when the full entry
+! took the trap) and games crashed or hung from their first frames.
 meas_fast:
-	add	#-68, r15
-	mov.l	r1, @(4, r15)
-	mov.l	r2, @(8, r15)
-	mov.l	r3, @(12, r15)
-	mov.l	r4, @(16, r15)
-	mov.l	r5, @(20, r15)
-	mov.l	r6, @(24, r15)
-	mov.l	r7, @(28, r15)
-	mov.l	r8, @(32, r15)
-	mov.l	r9, @(36, r15)
-	mov.l	r10, @(40, r15)
-	mov.l	r11, @(44, r15)
-	mov.l	r12, @(48, r15)
-	mov.l	r13, @(52, r15)
-	mov.l	r14, @(56, r15)
-	mov	r15, r8
-	add	#64, r8			! r8: R[16]; the pushed r0, PC, SR above it
-	mov.l	@(4, r8), r0
-	mov.l	r0, @r15		! R[0]
+	mov.l	mfr_p, r0		! r0: R[]
+	mov.l	r1, @(4, r0)
+	mov.l	r2, @(8, r0)
+	mov.l	r3, @(12, r0)
+	mov.l	r4, @(16, r0)
+	mov.l	r5, @(20, r0)
+	mov.l	r6, @(24, r0)
+	mov.l	r7, @(28, r0)
+	mov.l	r8, @(32, r0)
+	mov.l	r9, @(36, r0)
+	mov.l	r10, @(40, r0)
+	mov.l	r11, @(44, r0)
+	mov.l	r12, @(48, r0)
+	mov.l	r13, @(52, r0)
+	mov.l	r14, @(56, r0)
+	mov	r0, r8			! r8: R[]
+	mov.l	@r15, r0
+	mov.l	r0, @r8			! R[0]: the pushed r0
 	mov	r15, r0
-	add	#80, r0
-	mov.l	r0, @(60, r15)		! R[15]
+	add	#12, r0
+	mov.l	r0, @(60, r8)		! R[15]
+	mov	r8, r1
+	add	#64, r1
 	stc	gbr, r0
-	mov.l	r0, @r8			! R[16]
+	mov.l	r0, @r1			! R[16]
 	mov.l	busy_p, r0
 	mov.l	@r0, r0
 	tst	r0, r0
@@ -620,7 +625,9 @@ meas_fast:
 	mov.l	@(4, r9), r0
 	cmp/eq	r12, r0
 	bt	2f
-	sts.l	pr, @-r15		! a new frame: the last one's numbers (C keeps r8-r14)
+	mov	r15, r13		! a new frame: the last one's numbers (C keeps r8-r14),
+	mov.l	mfstk_p, r15		! on the debugger's stack for it (mon_mfstk), not the game's
+	sts.l	pr, @-r15
 	sts.l	mach, @-r15
 	sts.l	macl, @-r15
 	mov.l	frame_end_p, r0
@@ -629,6 +636,7 @@ meas_fast:
 	lds.l	@r15+, macl
 	lds.l	@r15+, mach
 	lds.l	@r15+, pr
+	mov	r13, r15
 	mov.l	r12, @(4, r9)
 2:
 	mov.l	@(8, r9), r0		! [2] this frame's traps
@@ -661,7 +669,7 @@ meas_fast:
 	mov.w	clr_w, r0
 	and	r0, r3
 	mov.w	r3, @r5			! both channels' match flags cleared: armed again
-	mov.l	@(8, r8), r3		! r3: the trap's PC
+	mov.l	@(4, r15), r3		! r3: the trap's PC
 	mov	r3, r0
 	shlr	r0
 	and	#0xFF, r0
@@ -702,6 +710,8 @@ mf_p:		.long	_mon_mf
 frames_p1:	.long	_mon_frames
 frame_end_p:	.long	_mon_mf_frame_end
 mpc_p:		.long	_mon_mpc
+mfr_p:		.long	_mon_mfr
+mfstk_p:	.long	_mon_mfstk + 128
 capt_p:		.long	_mon_capt
 frt_w:		.short	0xFE10		! (sign-extended: 0xFFFFFE10, the FRT)
 brcr_w:		.short	0xFF78		! 0xFFFFFF78
@@ -744,19 +754,19 @@ clr_w:		.short	0x3F3F		! ~0xC0C0: the four match flags
 	bf	9b			! (another store there now)
 	mov.b	@(7, r4), r0		! the address: R[base] + add (+ R[xreg])
 	shll2	r0
-	mov.l	@(r0, r15), r1
+	mov.l	@(r0, r8), r1
 	mov.w	@(8, r4), r0
 	add	r0, r1
 	mov.b	@(11, r4), r0
 	cmp/pz	r0
 	bf	13f			! (0xFF: no index register)
 	shll2	r0
-	mov.l	@(r0, r15), r0
+	mov.l	@(r0, r8), r0
 	add	r0, r1
 13:
 	mov.b	@(10, r4), r0		! r2: the value
 	shll2	r0
-	mov.l	@(r0, r15), r2
+	mov.l	@(r0, r8), r2
 	mov	r1, r0			! odd (a word), not on 4 (a long): not this store
 	tst	#1, r0
 	bf	9b
@@ -772,7 +782,7 @@ clr_w:		.short	0x3F3F		! ~0xC0C0: the four match flags
 	bt	24f			! if the value is still at R[m] - size, in work RAM)
 	and	#15, r0
 	shll2	r0
-	mov.l	@(r0, r15), r7
+	mov.l	@(r0, r8), r7
 	add	#-2, r7
 	mov	r6, r0
 	cmp/eq	#2, r0
@@ -930,7 +940,7 @@ cap_done:
 	mov.l	nmi_pf, r0		! the reset button came in the debugger's own code
 	mov.l	@r0, r0			! (mon_nmi): taken now, at the game's PC; past
 	.global	_mon_mf_tail		! here mon_stop finishes this end first (mf_unwind:
-_mon_mf_tail:				! 18 instructions to the rte)
+_mon_mf_tail:				! 18 instructions to the rte; r1-r14 from mon_mfr)
 	tst	r0, r0
 	bf	22f
 	mf_restore
@@ -952,16 +962,18 @@ cap_slow:
 	mov.l	r12, @r7
 	mov	r14, r0			! TEMP back
 	mov.b	r0, @(2, r11)
-mf_slow:
-	mf_restore
-	bra	ubr_old
-	nop
+mf_slow:				! straight to the full entry (0.96: not ubr_old, whose
+	mf_restore			! frame and mon_rec_fast call took 104 more bytes of
+	mov.l	r0, @-r15		! the game's stack, and mon_rec_fast says 0 with the
+	bra	common			! capture on: mon_mf[0] is set, or this isn't run)
+	mov	#12, r0
 
 	.align	1
 big_w:		.short	0x1000
 c1fe_w:		.short	0x01FE
 c120_w:		.short	0x0120		! N_VREGS * 2
 	.align	2
+mfr_l:		.long	_mon_mfr		! (mf_restore's)
 
 ! The game's VBLANK-IN handler, run at interrupt level 14 instead of 15. The
 ! user break is a level-15 interrupt, so while a game's VBLANK handler (level

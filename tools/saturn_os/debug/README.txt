@@ -225,6 +225,15 @@ WRITE, as any step or breakpoint did with the game masking interrupts);
 a capture trap in the debugger's own entry was counted with the capture
 off; learnt places stayed over a state load; after 255 stops old store
 breakpoint marks matched again.
+0.96: games crashed (an address error) or froze from their first frames
+with the debugger on in 0.94 and 0.95. meas_fast kept the game's
+registers on the game's own stack (80 bytes below its stack pointer, and
+its way to the full entry, which nearly every trap took, called
+mon_rec_fast in C on it: about 116), where a game's data or a slave or
+interrupt stack can sit. They are kept in the debugger's memory now
+(mon_mfr), its call at the frame's end runs on its own stack (mon_mfstk),
+and a trap meas_fast can't record goes straight to the full entry: at
+most 24 bytes below the game's stack pointer, the same as 0.93.
 Silently lost before, counted now: a store falling into the VBLANK
 handler or into a called function (PR left from an earlier call), a
 store on a word a PC-relative load reads, a caller's store before a bt
