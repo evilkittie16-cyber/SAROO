@@ -153,7 +153,10 @@ Hardware results (os120, COM6):
   uptime count 10× slow, so the 10 s wait was really about 100 s, and the
   "PC stopped reading" timeout was 20 s. Fixed in os121 (mcuusb 99D1B66E,
   `TICK_MS`); mcuapp is unchanged.
-- **Not yet done:** fetching while Metal Slug plays with CD audio.
+- **During gameplay (os121):** Metal Slug with the debugger and CD music. Nine
+  fetches of ssfirm.bin, about 4.4 MB at 313 KB/s, all matched by hash. The
+  last six ran without a break for 11 s. **No stutter** in picture or music
+  (the user watched). The uptime is now correct too. U2 is done.
 
 As built:
 - **mcuusb.bin:** 17,576 bytes. That's 4.2 KB code; the rest is buffers,
