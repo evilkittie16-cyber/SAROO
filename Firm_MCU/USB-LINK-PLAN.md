@@ -1,6 +1,12 @@
 # USB link for the SAROO (mcuapp) — plan
 
-Status (2026-12-07): **U1 built, not yet tested on hardware** (test folder os119).
+Status (2026-12-07): **U1 works on hardware** (os119).
+- Windows showed "USB Serial Device (COM6)", USB\VID_0483&PID_5740, so D+ and D- are proven.
+- Opening the port gave the queued boot log (4344 chars).
+- Enter gave `stm32>`, and typed text echoed back.
+- The ring keeps the oldest 4 KB and drops newer output until the port is opened, so the log stops mid-line.
+  A later choice: keep the newest output instead.
+- Not yet checked: the game, CD audio and save regression with the cable in and out.
 - `USB/usb_cdc.c` is the driver. Build it with `USB/build_usb.ps1`, which writes `USB/out/mcuusb.bin`
   (6716 bytes: 2.1 KB code, 4.4 KB of initialised ring buffers).
 - mcuapp hooks are marked `[USB_LINK]`, in printk.c, uart4.c, saturn_main.c, main.h and inc/usb_api.h.
