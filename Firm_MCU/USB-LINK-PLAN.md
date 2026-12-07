@@ -122,13 +122,7 @@ A USB stack is about 2-4 KB, so it can't go in ITCM.
 - Writing to the card from the PC (e.g. KERNEL.BIN into DISK.VHD) comes later.
   It's a bigger risk, so it gets its own decision.
 
-**U3: debugger link**
-- The Saturn debugger sends its log and stop reports live through the SS_CMD
-  mailbox. The STM32 forwards them to USB, and a PC tool shows them. Later the PC
-  could send commands back (stop, read memory).
-- Needs a new SSCMD plus Saturn-side debugger code, so `ssfirm.bin` and the
-  debugger change too.
-- Full-speed USB gives roughly 500-900 KB/s in practice.
+**U3: debugger link** (detailed design below, "U3 design")
 
 ## Open questions before U1
 1. Is SRAM3 0x30040000 truly free in the build that's on the card? Check with
@@ -263,5 +257,105 @@ moving the card.
 ### Card changes
 `mcuapp.bin` (services table, API 2) and `mcuusb.bin`. `ssfirm.bin` and
 KERNEL.BIN are unchanged, but ssfirm is still copied with mcuapp as a pair.
+
+## U3 design: live debugger link (planned 2026-12-07, not built)
+
+Goal: while a game runs under the Saturn OS debugger, the PC sees what the
+debugger sees as it happens, and can then drive a stop. No card moves, and no
+reset is needed to read the result.
+
+### What the code says
+- **The Saturn already has a text path to the STM32.**
+  - The SAROO's resident code `stm32_puts()` (Firm_Saturn/res_util.c) writes the
+    string into its mailbox, TMPBUFF (CS1 0x240C7000), and issues `SSCMD_PRINTF`.
+    The STM32 printk's it (saturn_main.c:626). Since U1, that also goes to USB.
+  - Programs reach it through `saroo_printk` (function table slot 0x3C,
+    saroo_dev.h).
+  - **So Saturn-to-PC text needs no STM32 or ssfirm change.** It costs one
+    command round trip per line, with no timeout in stm32_puts.
+- **The debugger doesn't write DEBUG.LOG during the game.** mon records a
+  snapshot (snap_t, 0x223BF000). After the reset, the OS's kernel/dbg.c turns it
+  into DEBUG.LOG. mon's live notes (`dl_note`) go to saroo.log through file
+  calls.
+- **The stop screen is a loop in mon.c `ui()`:** draw, wait for VBLANK, read the
+  pad. That's the natural place to poll the PC once per frame.
+- **The Saturn may never write CS1**, so data to the STM32 must go through the
+  resident code: stm32_puts (text, at most 255 characters a call) or the file
+  calls. The file calls are refused while a CD transfer is open, which is often
+  the case at a stop inside a game. Text is the path that always works.
+- **The STM32 can only touch the cart's SDRAM while a Saturn command is
+  pending** (the SDRAM lock). So any PC-to-Saturn data must be handed over
+  during a Saturn-initiated command, written into the mailbox, which the Saturn
+  can read in CS1.
+- **ITCM:** 32 bytes free.
+
+### U3a: live text from the debugger (Saturn side only: KERNEL.BIN)
+- **mon sends its events as text lines through table slot 0x3C**, each line
+  starting `@D `:
+  - each `dl_note` (load from the desktop, exceptions, VBLANK notes);
+  - at every stop, a summary: game, stop type, PC, SR, PR, GBR, VBR, R0-R15, the
+    words around PC, and the store or watch breakpoint hit.
+- **Safety rules for each call:**
+  - only if `SS_CMD == 0`;
+  - never when the stopped PC is in the SAROO's resident code (CS1, or the
+    resident range in CS0). It may be inside its own mailbox use.
+  - never from the debugger's fast paths (store breakpoints, capture traps):
+    only at full entries and stops, which already cost milliseconds;
+  - the PC tool doesn't need to be connected: printk output is dropped when
+    nobody reads (U1).
+- **PC:** `sarlink.py COM6 watch [file]` prints every line live, including the
+  STM32's own log, and appends it to a file. It reconnects if the cable or
+  Saturn power drops.
+- **Cost to the game:** about one command round trip (expect 50-300 µs) per
+  line, at stops and notes only. Measure it with saroo_time_us and put it in
+  DEBUG.LOG.
+- **Card changes:** KERNEL.BIN only. The debugger is built into it.
+
+### U3b: PC commands at a stop (mcuapp hook + mcuusb + KERNEL.BIN)
+- **mcuapp:** in `ss_cmd_handle`'s default case,
+  `if (usb_api) { SS_ARG = usb_api->sscmd(cmd); SS_CMD = 0; }`. Any command
+  mcuapp doesn't know goes to mcuusb.bin, so later commands need no mcuapp
+  change. API version 3.
+  - That's about 20-30 bytes of ITCM, which doesn't fit comfortably in 32.
+    **First free ITCM:** compile one cold file with minsize (cdimg.c: disc
+    mount; or shell.c) and measure. Whole-project -Oz stays the last resort.
+- **New `SSCMD_LINK` 0x0070, handled in mcuusb.bin:** the Saturn asks "any PC
+  command?".
+  - mcuusb answers in SS_ARG: 0 for none, else a command code.
+  - Arguments go into the mailbox (TMPBUFF + 0x800; bank 2 is selected through
+    ST_CTRL, as sdram_bank() does). The SDRAM lock allows this because the
+    Saturn's command is pending.
+- **PC commands, carried in a new link packet 'C':**
+  - **virtual pad presses:** fed into `ui()`'s `down` bits, so every stop-screen
+    action works remotely with no new logic;
+  - **`regs`:** the summary again;
+  - **`mem ADDR LEN`:** a hex dump, returned as `@M` text lines through
+    printk, about 100 bytes per line. Only readable areas, using mon's
+    `readable()`;
+  - **`continue`, `step`, `quit`.**
+- **mon polls `SSCMD_LINK` once per stop-screen frame.** The stop screen
+  already waits for VBLANK, so the cost doesn't matter there.
+- **Card changes:** mcuapp.bin (with ssfirm.bin as the pair), mcuusb.bin and
+  KERNEL.BIN.
+
+### U3c: stop the game from the PC (KERNEL.BIN)
+- **mon's VBLANK hook polls `SSCMD_LINK` about once a second,** only while no
+  stop, record or capture is in progress.
+  - It saves and restores SS_ARG around the poll, and skips it if `SS_CMD != 0`.
+    This is because the game's resident code may be between writing SS_ARG and
+    SS_CMD.
+  - A "stop" answer enters the existing stop-at-next-VBLANK path, as after the
+    reset button.
+- **Cost:** one round trip per second. That's well below one fast-path trap per
+  frame. The poll can be turned off in the debugger's settings.
+
+### Order and tests
+1. **U3a**, then test with Metal Slug: watch shows notes and the stop summary
+   live, and DEBUG.LOG after the reset agrees with it.
+2. **U3b**, then test at a stop: PC pad presses, regs and mem compared with the
+   stop screen.
+3. **U3c**, then test: stop from the PC mid-game, check the frame-time cost
+   against os121 (the busiest frame in DEBUG.LOG), and check for no glitches.
+- Each step is built and copied only with your OK.
 
 Related: `FPGA/JTAG-LINK-PLAN.md` (a JTAG route to SDRAM, kept as an option).
