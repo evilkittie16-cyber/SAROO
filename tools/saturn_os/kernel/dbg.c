@@ -99,7 +99,7 @@ int dbg_last_stop(char *buf, int size)
     else if (!s[2 + 24 + 15])
         p += jo_sprintf(p, "NO COPY OF THEM FOUND IN WORK RAM\r\n");
     /* then: the registers the game was seen writing (these beat the copy), and its writes */
-    p += jo_sprintf(p, "RECORDED FROM THE GAME'S WRITES: %u REGISTERS, %u WRITES\r\n",
+    p += jo_sprintf(p, "RECORDED FROM THE GAME'S WRITES (THE OLD WAYS, NOT THE CAPTURE): %u REGISTERS, %u WRITES\r\n",
                     s[2 + 24 + 16 + 72 + 1], s[2 + 24 + 16 + 72 + 2]);
     /* then: where the first traps landed (bit 0 set: the store behind it was found) */
     if (s[2 + 24 + 16 + 72 + 3])
@@ -166,9 +166,10 @@ int dbg_last_stop(char *buf, int size)
         {
             const volatile unsigned int *m = q + 75;
             static const char *const blk[4] = { "VDP2", "SCU ", "VDP1", "?   " };
+            static const char *const how[4] = { "-     ", "LEARNT", "FULL  ", "NONE  " };   /* 0.95: the capture there */
             static const unsigned int div[4] = { 8, 32, 128, 8 };
             unsigned int d = div[m[10] & 3], n = m[0] - m[1] + 1, tr = m[2] + m[3] + m[4] + m[5];
-            unsigned int avg = n && (m[13] & 2) ? tr * 100 / n : 0;
+            unsigned int avg = n && (m[13] & 2) ? (unsigned int)((unsigned long long)tr * 100u / n) : 0;
 
             p += jo_sprintf(p, "\r\nTRAP COST (EVERY CPU WRITE TO THE VDP2, SCU AND VDP1 REGISTERS, COUNTED FROM THE GAME'S START): %s\r\n",
                             !(m[13] & 2) ? "NO TRAPS" : (m[13] & 1) ? "ON AT THE STOP" : "PAUSED AT THE STOP");
@@ -182,13 +183,16 @@ int dbg_last_stop(char *buf, int size)
                                 n > m[11] ? n - m[11] : 0, m[15], m[16], m[17], m[18], m[19], m[20], m[21]);
                 if (m[13] & 4)                      /* 0.93: the assembly fast path, no loop skipped */
                 {
-                    unsigned int timed = tr > m[90] ? tr - m[90] : 0;
+                    unsigned int full = q[172 + 5], old = tr > m[90] + full ? tr - m[90] - full : 0;
+                    unsigned int timed = (m[13] & 8) ? m[87] : old;     /* (0.95 counts them; before, the full entry's
+                                                                           traps were in the count, never timed) */
                     unsigned int ns = timed ? (unsigned int)((unsigned long long)m[9] * 8000u / 27u / timed) : 0;
 
-                    p += jo_sprintf(p, "FAST PATH (ASSEMBLY, EVERY WRITE ONE TRAP, NO LOOP SKIPPED). TIME FROM ITS FIRST INSTRUCTION TO ITS RTE:\r\n"
-                                       "%u CLOCK/8 FRT TICKS IN ALL, %u TRAPS TIMED (%u DROPPED: THE FRT CLEARED MEANWHILE): ABOUT %u.%02u US A TRAP;\r\n"
-                                       "MOST IN ONE FRAME %u TICKS, ABOUT %u US OF A 16683 US FRAME (THE CPU'S OWN EXCEPTION ENTRY AND RTE NOT INCLUDED;\r\n"
-                                       "THE FRT IS AT CLOCK/%u NOW)\r\n",
+                    p += jo_sprintf(p, "FAST PATH (ASSEMBLY, EVERY WRITE ONE TRAP, NO LOOP SKIPPED). TIME FROM ITS FIRST FRC READ TO THE SECOND:\r\n"
+                                       "%u CLOCK/8 FRT TICKS IN ALL, %u TRAPS TIMED (%u DROPPED: THE FRT CLEARED MEANWHILE; THE FULL ENTRY'S NOT\r\n"
+                                       "TIMED): ABOUT %u.%02u US A TRAP; MOST IN ONE FRAME %u TICKS, ABOUT %u US OF A 16683 US FRAME. A LOWER BOUND:\r\n"
+                                       "ABOUT 100 INSTRUCTIONS AROUND THE TIMED PART (REGISTER SAVES AND RESTORES, THE TIMING ITSELF) AND THE CPU'S\r\n"
+                                       "OWN EXCEPTION ENTRY AND RTE NOT INCLUDED (THE FRT IS AT CLOCK/%u NOW)\r\n",
                                     m[9], timed, m[90], ns / 1000, ns % 1000 / 10, m[8], m[8] * 8 / 27, d);
                 }
                 else
@@ -199,10 +203,14 @@ int dbg_last_stop(char *buf, int size)
                                        "THE ENTRY AND EXIT ADD ABOUT 4 US A TRAP: THE BUSIEST FRAME ABOUT %u US; THE FRT IS AT CLOCK/%u NOW)\r\n",
                                     m[9], m[8], m[8] * 8 / 27, m[8] * 8 / 27 + m[6] * 4, d);
                 }
-                p += jo_sprintf(p, "PLACES (PC BLOCK TRAPS), %u TRAPS ELSEWHERE:\r\n", m[12]);
+                if (m[13] & 8)                      /* 0.95: the capture at each place */
+                    p += jo_sprintf(p, "PLACES (PC, THE CAPTURE THERE, TRAPS; LEARNT: THE FAST PATH RECORDS IT, FULL: THE FULL ENTRY EACH\r\n"
+                                       "TIME, NONE: NO STORE NEAR, COUNTED ONLY, -: NOT KEPT), %u TRAPS AT THE OTHER PLACES:\r\n", m[12]);
+                else
+                    p += jo_sprintf(p, "PLACES (PC BLOCK TRAPS), %u TRAPS ELSEWHERE:\r\n", m[12]);
                 for (i = 0; i < 32 && m[22 + i]; i++)
                     p += jo_sprintf(p, (i % 4 == 3) ? " %08X %s %u\r\n" : " %08X %s %u,",
-                                    m[22 + i], blk[m[54 + i] >> 30], m[54 + i] & 0x3FFFFFFFu);
+                                    m[22 + i], (m[13] & 8) ? how[m[54 + i] >> 30] : blk[m[54 + i] >> 30], m[54 + i] & 0x3FFFFFFFu);
                 if (i % 4)
                     p += jo_sprintf(p, "\r\n");
             }
@@ -210,7 +218,7 @@ int dbg_last_stop(char *buf, int size)
         /* after it: the capture (step 2, 0.94): the VDP2 registers' shadow */
         if (q[75 + 13] & 4)
         {
-            const volatile unsigned int *w = q + 167, *n = q + 172, *df = q + 180;
+            const volatile unsigned int *w = q + 167, *n = q + 172, *df = q + 180, *x = q + 244;
             const volatile unsigned short *v = (const volatile unsigned short *)(SNAP_BASE + (2 + 24 + 16) * 4);
             unsigned int nw = 0, k;
 
@@ -218,16 +226,43 @@ int dbg_last_stop(char *buf, int size)
                 nw += (w[k >> 5] >> (k & 31)) & 1;
             p += jo_sprintf(p, "\r\nCAPTURE (EVERY VDP2 REGISTER WRITE FROM THE GAME'S START, INTO A SHADOW): %u OF 144 REGISTERS WRITTEN,\r\n"
                                "%u PUT BACK FROM IT AT THIS STOP\r\n", nw, n[7]);
-            p += jo_sprintf(p, "WRITES RECORDED BY THE FAST PATH %u, ITS WRITES TO THE OTHER BLOCKS (SCU, VDP1) %u, PLACES LEARNT %u,\r\n"
-                               "TRAPS SENT TO THE FULL ENTRY %u, WRITES MISSED %u (STORE BREAKPOINTS PLANTED), RECORDED AT STORE\r\n"
-                               "BREAKPOINTS %u, PAUSES %u\r\n", n[0], n[1], n[2], n[5], n[3], n[4], n[6]);
+            if (q[75 + 13] & 8)                     /* 0.95 */
+            {
+                p += jo_sprintf(p, "WRITES RECORDED BY THE FAST PATH %u, ITS WRITES TO THE OTHER BLOCKS (SCU, VDP1) %u, TIMES A PLACE\r\n"
+                                   "WAS LEARNT %u, LEARNS REFUSED %u (THE SLOT ANOTHER PLACE'S, IN USE),\r\n"
+                                   "TRAPS SENT TO THE FULL ENTRY %u: VDP2 WRITES RECORDED THERE %u, TRAPS WITH A STORE NOT WORKED OUT %u\r\n"
+                                   "(COUNTED; STORE BREAKPOINTS ON THE STORES WHERE THEY CAN GO), RECORDED AT STORE BREAKPOINTS %u,\r\n"
+                                   "STORE BREAKPOINTS REFUSED %u (THE TABLE FULL); PAUSES %u (A STATE LOAD COUNTS AS ONE)\r\n",
+                                n[0], n[1], n[2], x[5], n[5], x[4], n[3], n[4], x[2], n[6]);
+                p += jo_sprintf(p, "TRAPS WITH NO STORE NEAR THAT WROTE A WATCHED ADDRESS %u: NOT RECORDED, COUNTED ONLY (HELD WHILE\r\n"
+                                   "THE GAME MASKED INTERRUPTS, A STORE IN A DELAY SLOT ELSEWHERE, A LEARNT PLACE'S STORE THAT WROTE\r\n"
+                                   "ELSEWHERE THAT TIME). HELD TRAPS SEEN AT THE FULL ENTRY OR AT A STOP %u (AFTER AN LDC TO SR OR A\r\n"
+                                   "RETURN: ONLY STORES WORKED OUT FOR CERTAIN RECORDED). TRAPS THAT CAME INSIDE THE DEBUGGER'S OWN\r\n"
+                                   "ENTRY %u (THEIR STORE RECORDED FROM ITS REGISTERS WHERE IT COULD BE WORKED OUT, ELSE COUNTED ABOVE)\r\n",
+                                x[0], x[3], x[1]);
+                p += jo_sprintf(p, "THE BIOS INTERRUPT DISPATCHER'S LAST IMS WRITE, ITS TRAP HELD TO THE PC THE INTERRUPT CAME AT: %u\r\n"
+                                   "SKIPPED (TOLD BY ITS FRAME BELOW THE STACK POINTER; NOT IN THE TRAP COUNTS ABOVE); ITS CODE THE BIOS'S: %s\r\n",
+                                x[6], x[7] ? "YES" : "NO (SUCH TRAPS TAKEN AS THE STORES THERE, OR COUNTED WITH NO STORE NEAR)");
+                p += jo_sprintf(p, "SHADOW EXACT: %s (NO STORE NOT WORKED OUT, NONE WITH NO STORE NEAR, NO HELD TRAP, NO PAUSE;\r\n"
+                                   "NOT SEEN: A JUMP WORKED OUT AT RUN TIME INTO THE CODE JUST BEFORE A TRAP, A GAME INTERRUPT\r\n"
+                                   "HANDLER'S STORE JUST BEFORE ITS RTE, OR HELD UNTIL IT, WHOSE TRAP LANDS AT THE INTERRUPTED PC;\r\n"
+                                   "WITH THE DISPATCHER'S CODE NOT THE BIOS'S, ITS HANDLER'S WRITE TO A REGISTER A STORE JUST BEFORE\r\n"
+                                   "THAT PC WROTE)\r\n",
+                                (n[3] || x[0] || x[3] || n[6]) ? "NO" : "YES");
+            }
+            else
+                p += jo_sprintf(p, "WRITES RECORDED BY THE FAST PATH %u, ITS WRITES TO THE OTHER BLOCKS (SCU, VDP1) %u, PLACES LEARNT %u,\r\n"
+                                   "TRAPS SENT TO THE FULL ENTRY %u, WRITES MISSED %u (STORE BREAKPOINTS PLANTED), RECORDED AT STORE\r\n"
+                                   "BREAKPOINTS %u, PAUSES %u\r\n", n[0], n[1], n[2], n[5], n[3], n[4], n[6]);
             p += jo_sprintf(p, "WRITTEN (A BIT EACH, REGISTER 000 = BIT 0 OF THE FIRST): %08X %08X %08X %08X %08X\r\n",
                             w[0], w[1], w[2], w[3], w[4]);
             if (!df[0])
-                p += jo_sprintf(p, "THE OLD WAYS (THE GAME'S COPY, ITS RAM, THE RESET BUTTON'S FRAMES, A GUESS) GAVE THE SAME VALUES\r\n");
+                p += jo_sprintf(p, "THE OLD WAYS (THE GAME'S COPY, ITS RAM, A GUESS, THE RESET BUTTON'S FRAMES: WITH THE CAPTURE ON\r\n"
+                                   "ONLY THEIR STORE BREAKPOINTS) GAVE THE SAME VALUES\r\n");
             else
             {
-                p += jo_sprintf(p, "DIFFERENT FROM THE OLD WAYS (REGISTER: OLD -> SHADOW):\r\n");
+                p += jo_sprintf(p, "DIFFERENT FROM THE OLD WAYS (THE GAME'S COPY, ITS RAM, A GUESS, THE RESET BUTTON'S FRAMES: WITH THE\r\n"
+                                   "CAPTURE ON ONLY THEIR STORE BREAKPOINTS) (REGISTER: OLD -> SHADOW):\r\n");
                 for (k = 0; k < 64 && df[k]; k++)
                 {
                     unsigned int off = (df[k] >> 16) & 0x1FF;

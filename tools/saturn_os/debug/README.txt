@@ -162,18 +162,93 @@ RAM. First, what would trapping them all cost? From the game's start
 channel B traps every CPU write to the VDP2 and SCU registers (one mask),
 channel A to VDP1's; each trap is only counted (by block, by frame, by
 place) and timed with the FRT, then the game goes on. Paused while the
-break unit has another use (a watch, the frames after the reset button, a
-step in ROM, a load from the desktop waiting). DEBUG.LOG's TRAP COST part:
+break unit has another use (a watch, a step in ROM, a load from the desktop
+waiting; before 0.95 the frames after the reset button too). DEBUG.LOG's TRAP COST part:
 frames, traps by block, per frame (average, most, how many frames by
 count), the time, and the 32 busiest places. MEAS in mon.c turns it on;
 off since 0.89 (measured, and the space went to the CD buffer in states).
 0.93 (full capture, step 1, see CAPTURE-DESIGN.md): on again, every trap
 taken by meas_fast in crt.S, in assembly on the game's stack, without the
 full entry and without skipping copy loops; DEBUG.LOG gives the time a trap
-from its first instruction to its rte. VDP2 and the SCU are both channel B
+from its first FRC read to the second (a lower bound: the register saves
+and restores around them aren't in it). VDP2 and the SCU are both channel B
 there, so they show as "block not known". The frame buffer save area
 moved from 0x22370000 to 0x22C00000, so the debugger can grow past 64 KB
 (up to the state buffer at 0x223B0000).
+0.94 (step 2): every VDP2 register write goes into a shadow, which a stop
+puts back over the old ways; meas_fast records the writes at the places it
+has learnt, the rest go through the full entry (cap_learn) and store
+breakpoints. DEBUG.LOG's CAPTURE part, and where the shadow and the old
+ways differ. 0.95 fixes its bugs: a capture trap in the debugger's own
+entry (a step or breakpoint just after a register store) planted a store
+breakpoint in the debugger (a hang), and with the watch on its write was
+no WATCH stop (lost when running on past a breakpoint); store breakpoints
+ran at the game's interrupt level (now 15, as every stop), went into
+literal pools, were put back over newly loaded code, and stayed for good;
+a place was learnt
+from a store the trap can't have come from (a branch, a call, a return in
+between, a colour RAM store, the second of two stores close together, a
+bra from further than 256 bytes into the code, a copy loop's first pass
+falling in or called, another way in just before the trap: a branch with
+a store before it, a loop's own branch back with a store in its slot, a
+join into such a way's code (a while loop entered at its test), a
+forward branch in a called function (past its start the call's slot), a
+branch back to its start (a loop), a jump through a literal, another
+caller, a call whose register the function changed or whose literal was
+one way's of two into the call (or a pool word a bra jumps over), a
+call's return; a far bra hiding a jump through a literal or a bsr to the
+same place; a far branch loaded since the place was scanned), or from a
+held trap; the BIOS interrupt dispatcher's last write (SCU IMS, its trap
+held to the interrupted PC) recorded the store before that PC again, over
+a newer value the game's handler wrote (now told by the dispatcher's
+frame below the stack pointer and skipped, also when an interrupt nested
+in the dispatcher's last instructions overwrote part of it; with
+VBLANK-IN's level set back to 15 the handler's own traps merge into
+that one and are counted); a literal pool's last word read as a jump
+dropped the next function's first store; a far literal call whose
+register the function changed was taken as not known (counted, never
+learnt) even with no join between the load and the call; one stray trap made a learnt place
+count-only for good, and places sharing a slot threw each other out (now
+a learnt place in use keeps it from another's count-only or store
+breakpoint entry, and it or a count-only one from another's learn at its
+first trap in a frame, not its second, whatever others were refused
+meanwhile); two writes to one register near a trap kept the older;
+capture stayed off for the session after a desktop load without CDST,
+and its being off from the game's start while a desktop load waited was
+no pause; the reset button's frames weren't in the shadow; a VDP2 write by a
+stepped instruction was undone on run; the reset button during a trap
+stopped as USER BREAK, or while the debugger's own code ran was lost or
+held until the next trap; the timing changed the FRT's TEMP byte under
+the game; a watch on the 16 bytes below the game's stack pointer stopped
+at once on the debugger's own writes there (a step in ROM said WATCH:
+WRITE, as any step or breakpoint did with the game masking interrupts);
+a capture trap in the debugger's own entry was counted with the capture
+off; learnt places stayed over a state load; after 255 stops old store
+breakpoint marks matched again.
+Silently lost before, counted now: a store falling into the VBLANK
+handler or into a called function (PR left from an earlier call), a
+store on a word a PC-relative load reads, a caller's store before a bt
+before its call (now recorded), too many ways into a caller's code, a
+held trap at a stop (also with a trap in that entry's first
+instructions), a trap in an entry a stop came in nested in, or one a
+nested entry's own trap overwrote, a step's ldc or rte letting a held
+trap in, a store before the first branch target past a jump (a braf or
+jmp table's case, a function called only from further than 4 KB), a
+second far bra into the same code.
+What is still not recorded (a store in a delay slot past its branch but
+an rte's, one on another way into the code just before the trap, a held
+trap, a byte store) is counted, and DEBUG.LOG says SHADOW EXACT only with
+none of it and no pause (a state load counts as one). Not seen at all: a
+jump worked out at run time into the code just before a trap, or between
+a call's literal load and the call, and a game
+interrupt handler's store just before or in its rte's slot, or held until
+its rte (its trap lands at the interrupted PC and is taken as the stores
+just before there: those recorded again, the handler's write lost and
+not counted), the same for a handler the BIOS's dispatcher runs that
+returns with the level raised to 15, and for the dispatcher's own last
+write when its code isn't the BIOS's (DEBUG.LOG says), and a game store
+skipped as the dispatcher's under a frame of its left from while the
+capture was off or paused: see CAPTURE-DESIGN.md, step 2 as built.
 Metal Slug (0.78) copies its VDP2 register buffer into the registers every
 frame in its VBLANK handler, about 96 words in one loop: a trap each, about
 25 us, and its VDP1 frame buffer change after them came too late (a broken

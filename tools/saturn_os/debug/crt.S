@@ -7,9 +7,12 @@
 !
 ! Each entry saves the CPU state in mon_frame (not on the game's stack, apart
 ! from the two words the exception pushed and two words for a moment), runs
-! mon_main on the debugger's own stack and returns to the game with rte, with
-! any registers changed in mon_frame. An exception that comes while the
-! debugger runs (a second press of the reset button) returns at once.
+! mon_main on the debugger's own stack at interrupt level 15 and returns to
+! the game with rte, with any registers changed in mon_frame. common sets
+! mon_busy and the way out clears it once mon_frame is read: an exception
+! that comes while the debugger runs (the reset button, NMI, the only one
+! level 15 doesn't hold) returns at once, the reset button noted (mon_nmi)
+! for mon_main to take when it's done.
 
 	.section .text.head, "ax"
 	.global	_mon_header
@@ -39,21 +42,259 @@ _mon_header:
 	entry	_daddr_entry, 10	! DMA address error
 	entry	_nmi_entry, 11		! NMI: the reset button
 	entry	_rec_stop_entry, 13	! the frames recorded after the reset button are over (from vbi_entry)
-	! user break (watchpoint, a step in ROM, a VDP2 register write): first
-	! mon_rec_fast (mon.c) on the game's stack, for a write at a PC seen
-	! before; it returns 0 for anything else, and the full entry follows.
-	! The stack: r0-r15, GBR (mon_rec_fast's array), MACL, MACH, PR, then
-	! the exception's PC, SR.
+	! user break (watchpoint, a step in ROM, a register write): with the
+	! capture on, meas_fast; else first mon_rec_fast (mon.c) on the game's
+	! stack, for a write at a PC seen before; it returns 0 for anything else,
+	! and the full entry follows. The stack: r0-r15, GBR (mon_rec_fast's
+	! array), MACL, MACH, PR, then the exception's PC, SR.
+	! A break that came at a PC in the debugger itself: a register store the
+	! game made just before an exception the debugger takes (a breakpoint, a
+	! step's, a store breakpoint) is let in at that handler's first
+	! instructions, before it raises the interrupt level. Taken there it
+	! would have been learnt as a game trap in the debugger's own code (store
+	! breakpoints planted in it: an endless illegal instruction loop), or
+	! rewritten mon_frame under the entry that was saving it. Its flags are
+	! cleared, it is counted (mon_cap[9], with the capture on: else it's the
+	! watch's) and noted (mon_self, the stack pointer there: mon_main records
+	! the store from the breakpoint's registers), and the debugger goes on.
+	! With the capture on, the trap of the BIOS dispatcher's last IMS write
+	! (held until its rte, at the PC its interrupt came at) is told by the
+	! dispatcher's frame below the stack pointer and skipped (mon_cap[14]);
+	! the frame is then spoilt, so it is taken once (a frame part written
+	! over by an interrupt taken in the dispatcher's last pops is told by the
+	! PC that interrupt pushed; VBLANK-IN's level back at 15: also counted
+	! as held, mon_cap[11]). A self trap spoils a frame below it the same.
 	.global	_ubr_entry
 _ubr_entry:
-	mov.l	r0, @-r15		! the trap count on (mon_mf[0]): meas_fast
-	mov.l	mf_p0, r0
+	mov.l	r0, @-r15
+	mov.l	r1, @-r15
+	mov.l	@(8, r15), r0		! the PC it came at (the stack: r1, r0, PC, SR)
+	mov.l	self_m, r1
+	and	r1, r0			! (cached or not)
+	mov.l	self_lo, r1
+	cmp/hs	r1, r0
+	bf	2f			! (below the debugger)
+	mov.l	self_hi, r1
+	cmp/hs	r1, r0
+	bt	2f			! (past it)
+	mov.l	r2, @-r15
+	mov.l	self_brcr, r1
+	mov.w	@r1, r0
+	mov.l	self_clr, r2
+	and	r2, r0
+	mov.w	r0, @r1			! the match flags cleared: armed again
+	mov	r15, r0			! r0: mon_self, the stack pointer where it came
+	add	#20, r0			! (r2, r1, r0, PC, SR on it)
+	mov.l	mf_p0, r1		! the capture off (the watch on): not a capture
+	mov.l	@r1, r1			! trap, nothing counted (the note still written:
+	tst	r1, r1			! mon_stop gives the watch its flag back)
+	bt	3f
+	mov.l	self_n, r1		! mon_cap[9]
+	mov.l	@r1, r2
+	add	#1, r2
+	mov.l	r2, @r1
+	mov	r0, r1			! a BIOS dispatcher's frame below (its held IMS
+	add	#-24, r1		! trap back in this entry): its r3 (s-24)
+	mov.l	@r1, r2			! spoilt as the skip below does, so a later
+	not	r2, r2			! trap at s with these registers isn't taken as
+	mov.l	r2, @r1			! the dispatcher's (below r15: nothing in use)
+	mov.l	self_f, r1		! only the entry whose code it came in takes the
+	mov.l	@r1, r2			! note (mon_stop), not one nested in it from a
+	tst	r2, r2			! game interrupt (but a trap from that interrupt's
+	bt	3f			! handler's last store, after its rte back in the
+	sub	r0, r2			! entry, looks the same: taken as the entry's); a
+	mov	#8, r1			! stop counts one left. An older note more than 8
+	cmp/hi	r1, r2			! bytes above (an outer entry's, this one nested
+	bf	3f			! in it: one entry's are 8 apart at most) or below
+	mov.l	self_n, r1		! (left by one nested before) is never taken now:
+	add	#-24, r1		! counted (mon_cap[3])
+	mov.l	@r1, r2
+	add	#1, r2
+	mov.l	r2, @r1
+3:
+	mov.l	self_f, r1
+	mov.l	r0, @r1
+	mov.l	@r15+, r2
+	mov.l	@r15+, r1
+	mov.l	@r15+, r0
+	rte
+	nop
+2:
+	mov.l	@r15+, r1
+	mov.l	mf_p0, r0		! the capture on (mon_mf[0]): meas_fast
 	mov.l	@r0, r0
 	tst	r0, r0
-	bt	1f
+	bf	12f
+	bra	1f
+	nop
+12:
+	mov.l	r1, @-r15		! but first: the BIOS dispatcher's last IMS write,
+	mov.l	disp_p0, r1		! held by its ldc to level 15 until its rte, its
+	mov.l	@r1, r0			! trap taken at the PC the interrupt came at
+	tst	r0, r0			! (mon_cap[15]: its code the BIOS's, mon.c
+	bt	4f			! disp_known). Its frame is just below the game's
+	mov	r15, r1			! stack pointer s, as it popped it: r2 at s-20,
+	add	#-36, r1		! r3 -24, the IMS copy -28 (the BIOS's at
+	mov.l	@(32, r1), r0		! 0x06000348 now), r4-r7 -32 .. -44, PR -48,
+	cmp/eq	r2, r0			! GBR -52 (r0, r1 at -12, -16 written over by
+	bf	4f			! the pushes here; r1: s - 52). r2 and r3 it
+	mov.l	@(28, r1), r0		! pops after its ldc: never written over by
+	cmp/eq	r3, r0			! an interrupt
+	bf	4f
+	bra	13f
+	mov.l	r2, @-r15		! (over r2 there, checked)
+4:
+	mov.l	@r15+, r1
+	bra	meas_fast
+	nop
+13:
+	mov.l	r3, @-r15		! (over r3 there, checked; r15 s-24; r0-r3 free)
+	mov.l	imsc_p0, r2
+	mov.l	@r2, r2
+	mov.l	@(24, r1), r0
+	cmp/eq	r2, r0
+	bf	6f
+	mov.l	@(20, r1), r0
+	cmp/eq	r4, r0
+	bf	6f
+	mov.l	@(16, r1), r0
+	cmp/eq	r5, r0
+	bf	6f
+	mov.l	@(12, r1), r0
+	cmp/eq	r6, r0
+	bf	6f
+	mov.l	@(8, r1), r0
+	cmp/eq	r7, r0
+	bf	6f
+	sts	pr, r2
+	mov.l	@(4, r1), r0
+	cmp/eq	r2, r0
+	bf	6f
+	stc	gbr, r2
+	mov.l	@r1, r0
+	cmp/eq	r2, r0
+	bt	7f
+6:					! not whole: an interrupt taken in its last
+	mov	r15, r3			! instructions (0600092A-0600093C, before its ldc
+	add	#-8, r3			! to level 15) pushed its own over the words it
+	mov	#24, r2			! had popped, from its stack pointer s-j (j 24 ..
+8:					! 48) down: the PC B it came at, at s-j-8, is
+	mov.l	@r3, r0			! B + j = 0x06000954 .. 0x0600095A; the words
+	add	r2, r0			! above s-j whole (r2, r3 checked; the IMS copy,
+	mov.l	tail_l, r1		! r4-r7, PR as j says). r3: s-j-8, r2: j
+	sub	r1, r0
+	mov	#6, r1
+	cmp/hi	r1, r0
+	bf	9f
+	add	#4, r2
+	mov	#48, r1
+	cmp/hi	r1, r2
+	bf/s	8b
+	add	#-4, r3
+	bra	5f			! (none: a game store's trap)
+	nop
+9:
+	tst	#1, r0
+	bf	5f
+	mov	r15, r1
+	add	#-28, r1		! r1: s-52 again
+	mov	r1, r2
+	add	#16, r2			! the IMS copy (s-28) whole if r3 <= s-36
+	cmp/hs	r3, r2
+	bf	7f
+	mov.l	imsc_p0, r0
+	mov.l	@r0, r2
+	mov.l	@(24, r1), r0
+	cmp/eq	r2, r0
+	bf	5f
+	mov	r1, r2
+	add	#12, r2			! r4 (s-32) whole if r3 <= s-40
+	cmp/hs	r3, r2
+	bf	7f
+	mov.l	@(20, r1), r0
+	cmp/eq	r4, r0
+	bf	5f
+	add	#-4, r2			! r5 (s-36) if r3 <= s-44
+	cmp/hs	r3, r2
+	bf	7f
+	mov.l	@(16, r1), r0
+	cmp/eq	r5, r0
+	bf	5f
+	add	#-4, r2			! r6 (s-40) if r3 <= s-48
+	cmp/hs	r3, r2
+	bf	7f
+	mov.l	@(12, r1), r0
+	cmp/eq	r6, r0
+	bf	5f
+	add	#-4, r2			! r7 (s-44) if r3 <= s-52
+	cmp/hs	r3, r2
+	bf	7f
+	mov.l	@(8, r1), r0
+	cmp/eq	r7, r0
+	bf	5f
+	add	#-4, r2			! PR (s-48) if r3 <= s-56
+	cmp/hs	r3, r2
+	bf	7f
+	sts	pr, r2
+	mov.l	@(4, r1), r0
+	cmp/eq	r2, r0
+	bf	5f
+7:
+	mov.l	self_brcr, r1		! channel B's match flag alone (not a step's, nor
+	mov.w	@r1, r0			! a VDP1 write's)
+	tst	#0x80, r0
+	bt	5f
+	shlr8	r0
+	tst	#0x80, r0
+	bf	5f
+	mov.w	@r1, r0
+	mov.l	self_clr, r2
+	and	r2, r0
+	mov.w	r0, @r1			! the match flags cleared: armed again
+	mov.l	vbl_p0, r1		! VBLANK-IN's level back at 15 (the game's, since
+	mov.w	@r1, r0			! vbi_hook): its handler ran held, its writes
+	not	r0, r0			! merged into this trap, not recorded: counted
+	tst	#0xF0, r0		! as held (mon_cap[11])
+	bf	10f
+	mov.l	disp_p0, r1
+	add	#-16, r1
+	mov.l	@r1, r0
+	add	#1, r0
+	mov.l	r0, @r1
+10:
+	mov.l	disp_p0, r1		! nothing of the game's to record: counted
+	add	#-4, r1			! (mon_cap[14]), not in meas_fast's numbers
+	mov.l	@r1, r0
+	add	#1, r0
+	mov.l	r0, @r1
+	mov.l	@r15+, r3
+	mov	r15, r1			! the frame's r3 (s-24, r15 s-20 here) spoilt:
+	add	#-4, r1			! the frame is taken once (a later trap at this
+	mov.l	@r1, r0			! stack pointer with these registers is a game
+	not	r0, r0			! store's; below the stack pointer, nothing of
+	mov.l	r0, @r1			! the game's)
+	mov.l	@r15+, r2
+	mov.l	@r15+, r1
+	mov.l	@r15+, r0
+	rte
+	nop
+5:
+	mov.l	@r15+, r3
+	mov.l	@r15+, r2
+	mov.l	@r15+, r1
 	bra	meas_fast
 	nop
 1:
+	mov.l	r1, @-r15		! a watch armed by the way out (mon_arm_b): off
+	mov.l	arm_p0, r1		! now, so the pushes below don't match it (the
+	mov.l	@r1, r0			! exception's PC, SR and r0, r1 here are on the
+	tst	r0, r0			! 16 bytes below the game's stack pointer:
+	bt	9f			! mon_stop); its flag stays, and the way out
+	mov.l	bbrb_p0, r1		! arms it again (mon_rec_fast returns 0 with
+	mov	#0, r0			! the watch on)
+	mov.w	r0, @r1
+9:
+	mov.l	@r15+, r1
 	mov.l	@r15+, r0
 ubr_old:
 	sts.l	pr, @-r15
@@ -116,11 +357,19 @@ ubr_full:
 
 common:
 	mov.l	r1, @-r15		! the game's stack: r1, r0, PC, SR
-	mov.l	busy_p, r1
-	mov.l	@r1, r1
-	tst	r1, r1
-	bf	ignore
-	mov.l	frame_p, r1
+common_in:
+	mov	r0, r1			! r1: which exception
+	stc	sr, r0			! interrupt level 15 (a breakpoint, a crash keep the game's;
+	or	#0xF0, r0		! its interrupts ran in the middle of the debugger, and a
+	ldc	r0, sr			! second store breakpoint in one was a hang): only NMI now
+	mov.l	busy_p0, r0
+	mov.l	@r0, r0
+	tst	r0, r0
+	bf	ignore			! (the debugger running)
+	mov.l	busy_p0, r0
+	mov.l	r1, @r0			! mon_busy: which exception, until the way out has read mon_frame
+	mov	r1, r0
+	mov.l	frame_p0, r1
 	mov.l	r2, @(8, r1)
 	mov.l	r3, @(12, r1)
 	mov.l	r4, @(16, r1)
@@ -158,13 +407,13 @@ common:
 	sts	macl, r3
 	mov.l	r3, @(24, r2)
 	mov.l	r0, @(28, r2)		! which exception
-	mov.l	stack_p, r15
-	mov.l	main_p, r1
-	mov.l	frame_p, r4
+	mov.l	stack_p0, r15
+	mov.l	main_p0, r1
+	mov.l	frame_p0, r4
 	jsr	@r1
 	nop
 
-	mov.l	frame_p, r2		! back to the game
+	mov.l	frame_p0, r2		! back to the game
 	mov.l	@(60, r2), r15
 	add	#-8, r15
 	mov	r2, r1
@@ -196,18 +445,81 @@ common:
 	mov.l	@(4, r2), r1
 	mov.l	@r2, r0
 	mov.l	@(8, r2), r2
-	rte
+	mov.l	r0, @-r15		! mon_frame read: mon_busy cleared (r0, r1 a moment on the game's stack)
+	mov.l	r1, @-r15
+	mov.l	arm_p0, r0		! a watch (mon_arm_b): channel B armed only now, past
+	mov.l	@r0, r0			! this way out's writes to the game's stack (on the
+	tst	r0, r0			! 16 bytes below its stack pointer they'd match it,
+	bt	30f			! and the game stop again at once at its PC)
+	mov.l	bbrb_p0, r1
+	mov.w	r0, @r1
+30:
+	mov.l	busy_p0, r0
+	mov	#0, r1
+	mov.l	r1, @r0
+	! From here an NMI enters again (mon_busy 0) with its PC in this code:
+	! mon_main finishes this way out on its frame first (exit_unwind). The
+	! stack r1, r0, PC, SR, the game's (r0, r1 used) up to _mon_exit_last.
+	.global	_mon_exit_pop
+_mon_exit_pop:
+	mov.l	nmi_p, r0		! the reset button pressed while the debugger ran: taken now,
+	mov.l	@r0, r0			! as if it came at the game's PC
+	tst	r0, r0
+	bt	_mon_exit_last
+	mov.l	@(8, r15), r0		! (unless this goes back into the debugger's own code,
+	mov.l	self_m, r1		! where it came: meas_fast takes it at its end)
+	and	r1, r0
+	mov.l	self_lo, r1
+	cmp/hs	r1, r0
+	bf	5f
+	mov.l	self_hi, r1
+	cmp/hs	r1, r0
+	bt	5f
+	bra	_mon_exit_last
 	nop
-
-ignore:
+5:
+	bra	common_in		! (the stack as common makes it: r1, r0, PC, SR)
+	mov	#11, r0
+	.global	_mon_exit_last
+_mon_exit_last:
 	mov.l	@r15+, r1
 	mov.l	@r15+, r0
 	rte
 	nop
 
-	.align	2			! (ubr_entry's constants: the pool at the end is too far)
+ignore:					! (r1: which exception)
+	mov	r1, r0
+	cmp/eq	#11, r0
+	bf	1f
+	mov.l	nmi_p, r0		! the reset button while the debugger runs: taken
+	mov.l	r1, @r0			! when it's done (mon_nmi)
+1:
+	mov.l	@r15+, r1
+	mov.l	@r15+, r0
+	rte
+	nop
+
+	.align	2			! (the entries' constants: the pool at the end is too far)
 mf_p0:		.long	_mon_mf
 rec_fast_p0:	.long	_mon_rec_fast
+busy_p0:	.long	_mon_busy
+frame_p0:	.long	_mon_frame
+stack_p0:	.long	_mon_stack + 8192
+main_p0:	.long	_mon_main
+nmi_p:		.long	_mon_nmi
+self_m:		.long	0x1FFFFFFF		! (an address, cached or not)
+self_lo:	.long	0x02360000		! the debugger's code and data
+self_hi:	.long	_mon_bss_end
+self_brcr:	.long	0xFFFFFF78		! BRCR
+self_clr:	.long	0x00003F3F		! ~0xC0C0: the four match flags
+self_n:		.long	_mon_cap + 9 * 4	! mon_cap[9]: traps inside the debugger
+self_f:		.long	_mon_self
+arm_p0:		.long	_mon_arm_b
+bbrb_p0:	.long	0xFFFFFF68		! BBRB
+disp_p0:	.long	_mon_cap + 15 * 4	! mon_cap[15]: the BIOS's dispatcher (14: its traps)
+imsc_p0:	.long	0x06000348		! the BIOS's IMS copy
+tail_l:		.long	0x06000954		! B + j: the dispatcher's tail (B 0600092A-3C)
+vbl_p0:		.long	0x06000A80		! the BIOS's level table, VBLANK-IN's (SR half)
 
 ! r1-r14 back from R[], the frame dropped, r0 back from its push: the stack
 ! as ubr_entry found it (inline: a bsr would change the game's PR)
@@ -233,14 +545,26 @@ rec_fast_p0:	.long	_mon_rec_fast
 ! (channel B) and VDP1 (channel A) registers from the game's start comes
 ! here, on the game's stack, with r0 already pushed. Step 1: counted
 ! (mon_mf: by channel, by frame, by place in mon_mpc hashed on the PC) and
-! timed with the FRT from here to the rte. Step 2: the store is looked up by
-! the trap's PC in mon_capt (same hash), the address and value worked out
-! from the registers, and a VDP2 register write put in the shadow
-! (mon_capv, mon_capw). A PC not there (or whose code changed, or one the
-! debugger can't work out) goes to the full entry: cap_learn (mon.c). The
-! first trap in a new frame hands the last frame's numbers to
-! mon_mf_frame_end. The stack: R[0..15] (R[15] as before the exception),
-! R[16] = GBR, then the pushed r0, PC, SR.
+! timed with the FRT (from the first FRC read to the second: the register
+! saves and restores around them not included). Step 2: the store is looked
+! up by the trap's PC in mon_capt (same hash), the address and value worked
+! out from the registers, and a VDP2 register write put in the shadow
+! (mon_capv, mon_capw). Kind 3 (no store near the PC: a trap held while the
+! game masked interrupts) is only counted. Anything else goes to the full
+! entry, cap_learn (mon.c), with the match flags in mon_trap_flags: a PC not
+! learnt, or whose code or store changed, a trap without a match flag at a
+! learnt store (two stores close together: the full entry records what it
+! can work out and counts the rest, store breakpoints on the other stores),
+! an address the UBC doesn't watch, the wrong channel's, or not
+! aligned, a copy loop's store (cap_t.gen 0x80 | m) whose value isn't the
+! word (long) at R[m] - size in work RAM (not a later pass). Each trap taken
+! here at the slot's own place (counted, or its write recorded) stamps the
+! frame in mon_capu (a place in use keeps its slot from another's learn a
+! while). The first trap in a new frame hands the last frame's numbers to
+! mon_mf_frame_end. The FRT's TEMP byte (shared by FRC, OCR and FICR's two
+! byte accesses) is read first and put back, for a game between the two.
+! The stack: R[0..15] (R[15] as before the exception), R[16] = GBR, then
+! the pushed r0, PC, SR.
 meas_fast:
 	add	#-68, r15
 	mov.l	r1, @(4, r15)
@@ -273,15 +597,17 @@ meas_fast:
 	bra	mf_slow			! (the debugger running: as before)
 	nop
 0:
-	mov.w	frt_w, r11		! r11: the FRT; FRC upper byte first (it latches the lower)
-	mov.b	@(2, r11), r0
+	mov.w	frt_w, r11		! r11: the FRT
+	mov.b	@(3, r11), r0		! FRCL first, with no FRCH read before it: TEMP
+	mov	r0, r14			! r14: TEMP, for the game (put back at the end)
+	mov.b	@(2, r11), r0		! FRC: the upper byte first (it latches the lower)
 	extu.b	r0, r10
 	mov.b	@(3, r11), r0
 	extu.b	r0, r0
 	shll8	r10
 	or	r0, r10			! r10: the start
 	mov.l	mf_p, r9		! r9: mon_mf
-	mov.l	frames_p, r0
+	mov.l	frames_p1, r0
 	mov.l	@r0, r12		! r12: this frame (vbi_entry's count)
 	mov.l	@(36, r9), r0		! [9] started
 	tst	r0, r0
@@ -323,9 +649,11 @@ meas_fast:
 	add	#1, r0
 	mov.l	r0, @(16, r9)
 4:
-	mov.w	flags_w, r0		! no match flag at all: a write right after
-	tst	r0, r3			! another, whose trap came after that one's
-	bf	5f			! flags were cleared
+	mov.w	flags_w, r0		! r12: the match flags; none at all: a write
+	and	r3, r0			! right after another, whose trap came after
+	mov	r0, r12			! that one's flags were cleared
+	tst	r0, r0
+	bf	5f
 	mov.l	@(32, r9), r0		! [8]
 	add	#1, r0
 	mov.l	r0, @(32, r9)
@@ -368,6 +696,17 @@ meas_fast:
 	bt	10f
 	bra	cap_slow		! (not learnt)
 	nop
+	.align	2			! (the first loads' constants: the pool at the end
+busy_p:		.long	_mon_busy	! is too far for them)
+mf_p:		.long	_mon_mf
+frames_p1:	.long	_mon_frames
+frame_end_p:	.long	_mon_mf_frame_end
+mpc_p:		.long	_mon_mpc
+capt_p:		.long	_mon_capt
+frt_w:		.short	0xFE10		! (sign-extended: 0xFFFFFE10, the FRT)
+brcr_w:		.short	0xFF78		! 0xFFFFFF78
+flags_w:	.short	0x8080		! CMFCA, CMFCB
+clr_w:		.short	0x3F3F		! ~0xC0C0: the four match flags
 10:
 	mov.w	@(4, r4), r0		! the code there, as when it was learnt
 	mov	r0, r1
@@ -377,34 +716,127 @@ meas_fast:
 	bra	cap_slow		! (other code loaded there)
 	nop
 11:
-	mov.b	@(6, r4), r0		! kind: 1 word, 2 long, 0 not worked out
+	mov.b	@(6, r4), r0		! kind: 1 word, 2 long, 3 no store near, 0 not worked out
+	mov	r0, r6
+	cmp/eq	#3, r0
+	bf	19f
+	mov.l	cap_p, r7		! mon_cap[8]: no store near (held, or one in a delay
+	mov.l	@(32, r7), r0		! slot elsewhere): counted, not recorded
+	add	#1, r0
+	bra	cap_done
+	mov.l	r0, @(32, r7)
+19:
 	tst	r0, r0
-	bf	12f
+	bt	9f			! (kind 0: the full entry)
+	tst	r12, r12		! no match flag: two traps from stores close
+	bf	12f			! together (the full entry: recorded or counted)
+9:
 	bra	cap_slow
 	nop
 12:
-	mov	r0, r6
+	mov.b	@(14, r4), r0		! the store, at pc + soff * 2: its code as when learnt
+	shll	r0
+	add	r3, r0
+	mov.w	@r0, r0
+	mov	r0, r1
+	mov.w	@(12, r4), r0
+	cmp/eq	r1, r0
+	bf	9b			! (another store there now)
 	mov.b	@(7, r4), r0		! the address: R[base] + add (+ R[xreg])
 	shll2	r0
 	mov.l	@(r0, r15), r1
-	mov.l	@(8, r4), r0
+	mov.w	@(8, r4), r0
 	add	r0, r1
-	mov.b	@(13, r4), r0
+	mov.b	@(11, r4), r0
 	cmp/pz	r0
 	bf	13f			! (0xFF: no index register)
 	shll2	r0
 	mov.l	@(r0, r15), r0
 	add	r0, r1
 13:
-	mov.b	@(12, r4), r0		! r2: the value
+	mov.b	@(10, r4), r0		! r2: the value
 	shll2	r0
 	mov.l	@(r0, r15), r2
-	mov.l	v2m_l, r0		! a VDP2 register?
+	mov	r1, r0			! odd (a word), not on 4 (a long): not this store
+	tst	#1, r0
+	bf	9b
+	mov	r6, r0
+	cmp/eq	#2, r0
+	bf	14f
+	mov	r1, r0
+	tst	#2, r0
+	bf	9b
+14:
+	mov.b	@(15, r4), r0		! gen 0x80 | m: a copy loop's store, its value loaded
+	cmp/pz	r0			! from @Rm+ (the trap at its top: a later pass only
+	bt	24f			! if the value is still at R[m] - size, in work RAM)
+	and	#15, r0
+	shll2	r0
+	mov.l	@(r0, r15), r7
+	add	#-2, r7
+	mov	r6, r0
+	cmp/eq	#2, r0
+	bf	25f
+	add	#-2, r7			! (a long: R[m] - 4)
+25:
+	mov.l	wrm_l, r0
+	and	r7, r0
+	mov.l	wrh_l, r5
+	cmp/eq	r5, r0
+	bt	26f
+	mov.l	wrl_l, r5
+	cmp/eq	r5, r0
+	bf	9b
+26:
+	mov	r6, r0
+	cmp/eq	#2, r0
+	bt	27f
+	mov	r7, r0
+	tst	#1, r0
+	bf	9b
+	mov.w	@r7, r0
+	extu.w	r0, r0
+	extu.w	r2, r5
+	cmp/eq	r5, r0
+	bf	9b
+	bra	24f
+	nop
+27:
+	mov	r7, r0
+	tst	#3, r0
+	bf	9b
+	mov.l	@r7, r0
+	cmp/eq	r2, r0
+	bf	9b
+24:
+	mov.l	wbm_l, r0		! channel B's: (a & 0xDFF9FE00) == 0x05F80000
 	and	r1, r0
 	mov.l	v2_l, r7
 	cmp/eq	r7, r0
+	bf	20f
+	mov	r12, r0			! (and its match flag)
+	tst	#0x80, r0
+	bt	9b
+	mov.l	v2m_l, r0		! a VDP2 register (0x05F8xxxx)? else the SCU's (0x05FE)
+	and	r1, r0
+	cmp/eq	r7, r0
 	bf	cap_other
-	mov.w	c1ff_w, r0
+	bra	21f
+	nop
+20:
+	mov.l	wam_l, r0		! channel A's: (a & 0xDFFFFFE0) == 0x05D00000
+	and	r1, r0
+	mov.l	wa_l, r7
+	cmp/eq	r7, r0
+	bf	9b			! (an address the UBC doesn't watch: not this store)
+	mov	r12, r0
+	shlr8	r0
+	tst	#0x80, r0
+	bt	9b
+	bra	cap_other
+	nop
+21:
+	mov.w	c1fe_w, r0
 	and	r1, r0
 	mov	r0, r5			! r5: its offset
 	mov	r6, r0
@@ -477,33 +909,57 @@ cap_done:
 	mov.l	r0, @(12, r9)
 	mov.l	@(24, r9), r0		! [6] ticks
 	add	r3, r0
-	bra	18f
 	mov.l	r0, @(24, r9)
+	mov.l	@(48, r9), r0		! [12] traps timed
+	add	#1, r0
+	bra	18f
+	mov.l	r0, @(48, r9)
 15:
 	mov.l	@(44, r9), r0		! [11] timings dropped
 	add	#1, r0
 	mov.l	r0, @(44, r9)
 18:
+	mov.l	frames_p, r0		! the slot's place used now (mon_capu: a place in use
+	mov.l	@r0, r1			! keeps its slot from another's learn a while)
+	mov.l	capu_p, r7
+	mov	r13, r0
+	shll2	r0
+	mov.l	r1, @(r0, r7)
+	mov	r14, r0			! the FRT's TEMP back (an FRCH write only loads it)
+	mov.b	r0, @(2, r11)
+	mov.l	nmi_pf, r0		! the reset button came in the debugger's own code
+	mov.l	@r0, r0			! (mon_nmi): taken now, at the game's PC; past
+	.global	_mon_mf_tail		! here mon_stop finishes this end first (mf_unwind:
+_mon_mf_tail:				! 18 instructions to the rte)
+	tst	r0, r0
+	bf	22f
 	mf_restore
+	.global	_mon_mf_rte
+_mon_mf_rte:
 	rte
 	nop
+22:
+	mf_restore
+	mov.l	r0, @-r15
+	bra	common
+	mov	#11, r0
 cap_slow:
 	mov.l	cap_p, r7		! mon_cap[5]: traps to the full entry
 	mov.l	@(20, r7), r0
 	add	#1, r0
 	mov.l	r0, @(20, r7)
+	mov.l	flags_p, r7		! the match flags, for cap_learn
+	mov.l	r12, @r7
+	mov	r14, r0			! TEMP back
+	mov.b	r0, @(2, r11)
 mf_slow:
 	mf_restore
 	bra	ubr_old
 	nop
 
 	.align	1
-frt_w:		.short	0xFE10		! (sign-extended: 0xFFFFFE10, the FRT)
-brcr_w:		.short	0xFF78		! 0xFFFFFF78
-flags_w:	.short	0x8080		! CMFCA, CMFCB
-clr_w:		.short	0x3F3F		! ~0xC0C0: the four match flags
 big_w:		.short	0x1000
-c1ff_w:		.short	0x01FF
+c1fe_w:		.short	0x01FE
 c120_w:		.short	0x0120		! N_VREGS * 2
 	.align	2
 
@@ -597,10 +1053,20 @@ _vbi_entry:
 	mov.l	game_vbi_p, r0
 	mov.l	@r0, r0
 	mov.l	r0, @(8, r15)
+vbi_out:				! (vbi_exit's way out too: the stack r1, r0, PC, SR)
+	mov.l	nmi_pf, r0		! the reset button came in here (mon_nmi): taken now,
+	mov.l	@r0, r0			! at the PC this goes to
+	.global	_mon_vbi_pop		! (from the test on, mon_nmi read: mon_stop finishes
+_mon_vbi_pop:				! this way out first, as _mon_exit_last's)
+	tst	r0, r0
+	bf	8f
 	mov.l	@r15+, r1
 	mov.l	@r15+, r0
 	rte
 	nop
+8:
+	bra	common_in
+	mov	#11, r0
 
 ! the game's VBLANK handler returns here (background recording): channel B
 ! on again, and back to where the interrupt came
@@ -637,21 +1103,24 @@ _vbi_exit:
 	bra	_vbi_entry
 	mov.l	@r15+, r0
 5:
-	mov.l	@r15+, r1
-	mov.l	@r15+, r0
-	rte
+	bra	vbi_out
 	nop
 
 	.align	2
-mf_p:		.long	_mon_mf
-capt_p:		.long	_mon_capt
 capv_p:		.long	_mon_capv
 capw_p:		.long	_mon_capw
+capu_p:		.long	_mon_capu
 cap_p:		.long	_mon_cap
-v2m_l:		.long	0x1FFFFE00
+wrm_l:		.long	0xDFF00000		! a copy loop's source: work RAM, either cache area
+wrh_l:		.long	0x06000000
+wrl_l:		.long	0x00200000
+v2m_l:		.long	0xDFFFFE00		! (bit 29: either cache area, as the UBC's masks)
 v2_l:		.long	0x05F80000
-mpc_p:		.long	_mon_mpc
-frame_end_p:	.long	_mon_mf_frame_end
+wbm_l:		.long	0xDFF9FE00		! ~BAMRB
+wam_l:		.long	0xDFFFFFE0		! ~BAMRA
+wa_l:		.long	0x05D00000
+nmi_pf:		.long	_mon_nmi
+flags_p:	.long	_mon_trap_flags
 bg_on_p:	.long	_mon_bg_on
 vbi_save_p:	.long	_mon_vbi_save
 vbi_p:		.long	_mon_vbi
@@ -661,7 +1130,6 @@ game_vbi_p:	.long	_mon_game_vbi
 rec_fast_p:	.long	_mon_rec_fast
 rec_frames_p:	.long	_mon_rec_frames
 frames_p:	.long	_mon_frames
-busy_p:		.long	_mon_busy
 frame_p:	.long	_mon_frame
 stack_p:	.long	_mon_stack + 8192
 main_p:		.long	_mon_main

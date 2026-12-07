@@ -20,6 +20,7 @@
 typedef unsigned int   u32;
 typedef signed int     s32;
 typedef unsigned short u16;
+typedef signed short   s16;
 typedef unsigned char  u8;
 typedef signed char    s8;
 
@@ -75,15 +76,18 @@ typedef struct
                                                        at the stop: the mailbox, 3 spare, the slave's stack 0x06000FC0-0x06000FFF */
     u32  meas[92];                                 /* the trap count (see meas_snap): frames, first trap's frame, traps
                                                        VDP2 SCU VDP1 not known, most in a frame, its frame, most ticks
-                                                       in a frame, ticks, TCR, frames with traps, places not kept, on now,
-                                                       then 8 counts of frames by traps (0, 1-7, 8-15 ... 256+), 32 places
-                                                       (PC), their traps (block in bits 30-31), traps without a match flag, copy
-                                                       loops skipped, their ends seen, the exit waited for at the stop, 2 spare;
-                                                       ticks in clock/8 ticks */
+                                                       in a frame, ticks, TCR, frames with traps, traps not at the 32
+                                                       places, on now, then 8 counts of frames by traps (0, 1-7, 8-15
+                                                       ... 256+), 32 places (PC), their traps (bits 30-31 the capture
+                                                       there: 0.95 0 not learnt, 1 learnt, 2 the full entry, 3 no store
+                                                       near; before, the block), traps without a match flag, traps
+                                                       timed (0.95), 2 spare, timings dropped, traps in the stop's
+                                                       frame; ticks in clock/8 ticks */
     u32  cap_w[5];                                  /* the capture (step 2): VDP2 registers written since the start, a bit each */
-    u32  cap_n[8];                                  /* mon_cap */
+    u32  cap_n[8];                                  /* mon_cap[0-7] */
     u32  cap_diff[64];                              /* 0x80000000 | offset << 16 | the old ways' value, where the shadow
                                                        differed (0: the end) */
+    u32  cap_x[8];                                  /* mon_cap[8-15] (0.95) */
 } snap_t;
 typedef char snap_fits[sizeof(snap_t) <= 0x600 ? 1 : -1];  /* (below 0x223BF600: BIOSINT.BIN) */
 
@@ -91,7 +95,8 @@ typedef char snap_fits[sizeof(snap_t) <= 0x600 ? 1 : -1];  /* (below 0x223BF600:
 #define SNAP_MAGIC  0x534E4150u                     /* 'SNAP' */
 
 frame_t         mon_frame;
-volatile u32    mon_busy;
+volatile u32    mon_busy;                           /* crt.S: the exception the debugger is in (common sets it, the way
+                                                       out clears it once mon_frame is read); 0: the game runs */
 u32             mon_game_vbi;                       /* the game's VBLANK-IN handler, called by vbi_entry */
 u32             mon_stack[2048];
 extern u32      mon_bss_start[], mon_bss_end[];
@@ -182,14 +187,22 @@ static int readable(u32 a)
            (x >= 0x06000000u && x < 0x08000000u);   /* high work RAM */
 }
 
-static int patchable(u32 a)                         /* RAM a breakpoint can go in (never the SAROO's CS1) */
+static int patchable(u32 a)                         /* RAM a breakpoint can go in (never the SAROO's CS1, nor the debugger) */
 {
     u32 x = a & 0x0FFFFFFFu;
 
     if ((a & 0xF0000000u) != 0 && (a & 0xF0000000u) != 0x20000000u)
         return 0;
+    if (x >= 0x02360000u && x < 0x023C0000u)
+        return 0;                                   /* (its code, data, stack, the last stop) */
     return (x >= 0x00200000u && x < 0x00300000u) || (x >= 0x02000000u && x < 0x04000000u) ||
            (x >= 0x06000000u && x < 0x08000000u);
+}
+
+static int codeable(u32 a)                          /* memory code runs from, read without side effects (no registers) */
+{
+    return (a & 0x0FFFFFFFu) < 0x00080000u ? (a & 0xF0000000u) == 0 || (a & 0xF0000000u) == 0x20000000u :
+           patchable(a);
 }
 
 /* code goes in through the cached address: the CPU's cache is write-through and
@@ -599,44 +612,149 @@ static int vbi_count(int full)
     return 1;
 }
 
+/* the breakpoints (see ui, step_arm), here for real_code */
+#define MAX_BP      8
+
+static u32  bp[MAX_BP], start_bp;
+static u16  bp_old[MAX_BP];
+static int  nbp, bps_in;
+static u32  tmp[2];
+static u16  tmp_old[2];
+static int  ntmp;
+static u32  step_from;                              /* the instruction a step (or the pass over a breakpoint) runs */
+static u32  step_nx[2];                             /* where it goes next (step_record: stopped right after it) */
+static int  step_nn;
+
+/* store breakpoints (see sbp_put) */
+#define MAX_SBP     32
+#define SBP_TRIES   8                               /* hits without a watched write: taken out */
+#define SBP_AGE     60                              /* frames without a watched write: may give its place to another */
+static u32  sbp[MAX_SBP];
+static u16  sbp_old[MAX_SBP];
+static u8   sbp_hits[MAX_SBP], sbp_vdp[MAX_SBP];
+static u32  sbp_seen[MAX_SBP];                      /* mon_frames when planted or last hit by a watched write */
+static int  nsbp;
+static u8   sbp_gen = 1;                            /* counts the stops (sbps_remove): cap_t.gen */
+
 /* Full capture, step 2 (CAPTURE-DESIGN.md): the last value the game wrote
    to each VDP2 register since its start. meas_fast (crt.S) looks each trap's
    PC up in mon_capt (hashed as mon_mpc: PC >> 1 & 255) and puts a VDP2
    write in mon_capv / mon_capw itself. A PC not there goes through the full
-   entry, where cap_learn finds its store (rec_search) and puts it in;
-   stores it can't work out get store breakpoints, which record exactly
-   (sbp_hit). A stop puts back what's in the shadow (cap_merge). */
+   entry, where cap_learn looks at the stores that can have made the trap
+   (window): one it can work out, on a straight path to the trap, is learnt;
+   with none near, the trap is only counted (kind 3: held while the game
+   masked interrupts, or a store in a delay slot elsewhere); the rest get
+   store breakpoints, which record exactly (sbp_hit), and the writes it
+   could work out are recorded. Stores in delay slots can't have a store
+   breakpoint: recorded only where they can be worked out. A stop puts back
+   what's in the shadow (cap_merge). The shadow has only what was certain;
+   the old ways (rec_put: the reset button's frames, the game's RAM, its
+   copy) are kept apart, for DEBUG.LOG's list of where they differ. With
+   the capture on, the reset button's frames reach the old ways only
+   through store breakpoints (sbp_hit): their other writes go to the
+   shadow alone (meas_fast, cap_learn). */
 typedef struct
 {
     u32 pc;                                         /* 0: empty */
     u16 op;                                         /* the code at pc when learnt (meas_fast checks it) */
-    u8  kind, base;                                 /* kind 0: not worked out (the full entry), 1 word, 2 long; base 16: GBR */
-    s32 add;                                        /* the address: R[base] + add (+ R[xreg]) */
+    u8  kind, base;                                 /* kind 0: the full entry (store breakpoints), 1 word, 2 long, 3 no store
+                                                       near (counted); base 16: GBR */
+    s16 add;                                        /* the address: R[base] + add (+ R[xreg]) */
     u8  vreg, xreg;                                 /* the value's register; xreg 0xFF: none */
-    u16 pad;
+    u16 op_s;                                       /* the store's code, at pc + soff * 2 (meas_fast checks it) */
+    s8  soff;
+    u8  gen;                                        /* kind 0: store breakpoints planted for it since the last stop (sbp_gen);
+                                                       kinds 1, 2: 0x80 | m for a copy loop's store, its value loaded from
+                                                       @Rm+ (meas_fast: it must still be the word, the long, at R[m] - size,
+                                                       else the trap isn't from a later pass), else 0 */
 } cap_t;
+typedef char cap_t_fits[sizeof(cap_t) == 16 && __builtin_offsetof(cap_t, add) == 8 && __builtin_offsetof(cap_t, vreg) == 10 &&
+                        __builtin_offsetof(cap_t, xreg) == 11 && __builtin_offsetof(cap_t, op_s) == 12 &&
+                        __builtin_offsetof(cap_t, soff) == 14 ? 1 : -1];    /* (meas_fast's offsets) */
 #define CAP_N       256
+#define CAP_KEEP    60                              /* frames a learnt place keeps its slot from another, unused */
 cap_t       mon_capt[CAP_N];
+u32         mon_capu[CAP_N];                        /* the frame each slot's place was last taken by meas_fast (or learnt) */
 u16         mon_capv[N_VREGS];
 u8          mon_capw[N_VREGS];
-u32         mon_cap[8];                             /* [0] VDP2 writes recorded by meas_fast, [1] its writes to the other
-                                                       blocks (SCU, VDP1: step 3), [2] places learnt, [3] writes missed
-                                                       (store breakpoints planted), [4] recorded at store breakpoints,
-                                                       [5] traps sent to the full entry, [6] pauses (the break unit used
-                                                       for something else), [7] registers put back from the shadow at
-                                                       the last stop */
+u32         mon_cap[16];                            /* [0] VDP2 writes recorded by meas_fast, [1] its writes to the other
+                                                       blocks (SCU, VDP1: step 3), [2] times a place was learnt, [3]
+                                                       traps (full entry, self, step, a stop) with a store not worked
+                                                       out (counted; store breakpoints on the stores where they can
+                                                       go, once a stop), [4] recorded at store breakpoints, [5]
+                                                       traps sent to the full entry, [6] pauses (the break unit used for
+                                                       something else, from the game's start too: a desktop load
+                                                       waiting; a state load, the shadow then what the state knew), [7]
+                                                       registers put back from the shadow at the
+                                                       last stop, [8] traps with no store near that wrote a watched
+                                                       address (held, a store in a delay slot elsewhere, a learnt
+                                                       place's store that wrote work RAM this time), [9] traps that came
+                                                       inside the debugger's own entry (crt.S), [10] store breakpoints
+                                                       refused (the table full), [11] held traps seen at the full entry
+                                                       (after an ldc to SR, a return), or held at a stop's entry (their
+                                                       flags cleared there: they may never come), [12] VDP2 writes
+                                                       recorded at full entries (worked out from the registers), [13]
+                                                       learns refused: the slot another place's, in use (CAP_KEEP; a
+                                                       place's first trap in a frame there, a second takes it), [14]
+                                                       the BIOS dispatcher's last IMS write's traps, held to the PC
+                                                       its interrupt came at (crt.S ubr_entry: skipped, not in the
+                                                       trap counts), [15] 1: its code the BIOS's (disp_known) */
+u32         mon_trap_flags;                         /* meas_fast: the trap's match flags (BRCR & 0x8080), for cap_learn */
+u32         mon_self;                               /* crt.S: a capture trap came inside the debugger's own entry
+                                                       (the stack pointer there) */
+u32         mon_arm_b;                              /* crt.S's way out: BBRB to set after its own writes to the game's
+                                                       stack (a watch: they'd match it), else 0 */
+u32         mon_nmi;                                /* crt.S: the reset button came while the debugger ran (or in its own
+                                                       code): taken when it's done */
 static u32  cap_diff[64];                           /* at that stop: 0x80000000 | offset << 16 | the value the old ways gave */
-static int  ncap_diff, rec_any, cap_was_on;
+static int  ncap_diff, cap_was_on;
 static int  meas_on(void);
+static int  sbp_find(u32 a);
+static int  bp_find(u32 a);
 
-static void rec_put(u32 a, u16 v)
+static int watched(u32 a)                           /* an address the capture's break channels match (crt.S: the same masks) */
+{
+    return (a & 0xDFF9FE00u) == 0x05F80000u ||      /* channel B: 0x25F8/0x25FA/0x25FC/0x25FE xxxx, the first 0x200 bytes */
+           (a & 0xDFFFFFE0u) == 0x05D00000u;        /* channel A: VDP1's 0x25D00000-1F */
+}
+
+static int is_vreg(u32 a)                           /* a VDP2 register the shadow keeps */
+{
+    return (a & 0xDFFFFE00u) == 0x05F80000u && (a & 0x1FFu) < N_VREGS * 2u;
+}
+
+/* the game's code at a, under any of the debugger's breakpoints */
+static u16 real_code(u32 a)
+{
+    u16 o = CODE(a);
+    int i;
+
+    if (o != BP_OP)
+        return o;
+    if ((i = sbp_find(a)) >= 0)
+        return sbp_old[i];
+    if (bps_in && (i = bp_find(a)) >= 0)
+        return bp_old[i];
+    for (i = 0; i < ntmp; i++)
+        if (tmp[i] == (a & ~1u))
+            return tmp_old[i];
+    return o;
+}
+
+static void cap_set(u32 a, u16 v)                   /* the shadow: VDP2 register at a written with v */
+{
+    if (!is_vreg(a))
+        return;
+    mon_capv[(a & 0x1FFu) / 2] = v;
+    mon_capw[(a & 0x1FFu) / 2] = 1;
+}
+
+static void rec_put(u32 a, u16 v)                   /* the old ways: recorded (not the shadow) */
 {
     u32 o = (a & 0x1FFu) / 2;
 
     if ((a & 0x1FFFFE00u) != 0x05F80000u || o >= N_VREGS)
         return;
-    mon_capv[o] = v;                                /* (the capture's shadow too) */
-    mon_capw[o] = 1;
     if (!(rec_have[o >> 5] & (1u << (o & 31))))
     {
         rec_have[o >> 5] |= 1u << (o & 31);
@@ -666,6 +784,8 @@ static int reg_effect(u16 op, u32 r, s32 *imm)
     switch (op >> 12)
     {
     case 0x0:
+        if (lo == 0xF && (n == r || m == r))        /* mac.l @Rm+,@Rn+ */
+            return 1;
         if (n != r)                                 /* mov.x @(R0,Rm),Rn; stc; sts; movt */
             return 0;
         return lo == 0xC || lo == 0xD || lo == 0xE || lb == 0x02 || lb == 0x12 || lb == 0x22 ||
@@ -680,6 +800,8 @@ static int reg_effect(u16 op, u32 r, s32 *imm)
     case 0x3:
         return n == r && (lo == 4 || lo == 8 || lo == 0xA || lo == 0xB || lo == 0xC || lo == 0xE || lo == 0xF);
     case 0x4:
+        if (lo == 0xF && m == r)                    /* mac.w @Rm+,@Rn+ */
+            return 1;
         if (n != r)
             return 0;
         if (lb == 0x02 || lb == 0x03 || lb == 0x12 || lb == 0x13 || lb == 0x22 || lb == 0x23)
@@ -723,7 +845,7 @@ static int reg_effect(u16 op, u32 r, s32 *imm)
     }
 }
 
-static int replay(u32 from, u32 to, u32 base, int vreg, int xreg, s32 *delta)    /* 0: can't tell */
+static int replay(u32 from, u32 to, u32 base, int vreg, int xreg, s32 *delta)    /* 0: can't tell (vreg -1: not looked at) */
 {
     u32 pc;
 
@@ -735,7 +857,9 @@ static int replay(u32 from, u32 to, u32 base, int vreg, int xreg, s32 *delta)   
 
         if (!readable(pc) || pc - from > 64)
             return 0;
-        o = CODE(pc);
+        o = real_code(pc);
+        if (base == 16 && ((o & 0xF0FF) == 0x401E || (o & 0xF0FF) == 0x4017))
+            return 0;                               /* (ldc Rm,GBR; ldc.l @Rm+,GBR: the base changed) */
         if (base < 16)
         {
             e = reg_effect(o, base, &imm);
@@ -744,7 +868,7 @@ static int replay(u32 from, u32 to, u32 base, int vreg, int xreg, s32 *delta)   
             if (e == 2)
                 *delta += imm;
         }
-        if (reg_effect(o, (u32)vreg, &imm) || (xreg >= 0 && reg_effect(o, (u32)xreg, &imm)))
+        if ((vreg >= 0 && reg_effect(o, (u32)vreg, &imm)) || (xreg >= 0 && reg_effect(o, (u32)xreg, &imm)))
             return 0;
     }
     return 1;
@@ -766,8 +890,9 @@ typedef struct
 
 /* the store at s, then the instructions from..to and from2..to2 (not
    including the ends): 1 if it is a word or long store whose registers
-   weren't changed since (other than the base moved by a known amount) */
-static int rec_decode(u32 s, u16 op, u32 from, u32 to, u32 from2, u32 to2, memo_t *d)
+   weren't changed since (other than the base moved by a known amount;
+   val 0: the address's registers only, its value's may have changed) */
+static int rec_decode(u32 s, u16 op, u32 from, u32 to, u32 from2, u32 to2, int val, memo_t *d)
 {
     u32 n, m, x, base;
     int lng, vreg, xreg;
@@ -819,7 +944,7 @@ static int rec_decode(u32 s, u16 op, u32 from, u32 to, u32 from2, u32 to2, memo_
     default:
         return 0;
     }
-    if (!replay(from, to, base, vreg, xreg, &delta) || !replay(from2, to2, base, vreg, xreg, &delta))
+    if (!replay(from, to, base, val ? vreg : -1, xreg, &delta) || !replay(from2, to2, base, val ? vreg : -1, xreg, &delta))
         return 0;                                   /* (replayed: what changed the registers since) */
     d->op_s = op;
     d->s = s;
@@ -832,20 +957,25 @@ static int rec_decode(u32 s, u16 op, u32 from, u32 to, u32 from2, u32 to2, memo_
     return 1;
 }
 
+static u32 store_addr(const memo_t *d, const u32 *r, u32 gbr)   /* where the decoded store wrote, with these registers */
+{
+    return (d->base < 16 ? r[(int)d->base] : gbr) - (u32)d->delta + d->x + (d->xreg >= 0 ? r[0] : 0u);
+}
+
 /* the decoded store with these register values (r0-r15, gbr): 1 if it
-   wrote a VDP2 register. Recorded only in the background (rec_record): in
-   the frames after the reset button the store breakpoints, which are
-   exact, record instead. A trap held while the game masked interrupts
-   lands where it unmasks them (an ldc to SR just before): not recorded
-   (trap_late), as the replay can't see how far the game went meanwhile. */
+   wrote a VDP2 register. Recorded (the old ways) only in the background
+   (rec_record): in the frames after the reset button the store
+   breakpoints, which are exact, record instead. A trap held while the game
+   masked interrupts lands where it unmasks them (an ldc to SR just before):
+   not recorded (trap_late), as the replay can't see how far the game went
+   meanwhile. */
 static int rec_apply(const memo_t *d, const u32 *r, u32 gbr)
 {
     u32 a, v;
 
-    a = (d->base < 16 ? r[(int)d->base] : gbr) - (u32)d->delta + d->x + (d->xreg >= 0 ? r[0] : 0u);
+    a = store_addr(d, r, gbr);
     if ((a & 0x1FFFFE00u) != 0x05F80000u || (a & 0x1FFu) >= N_VREGS * 2u)
-        return rec_any && ((a & 0x0FF00000u) == 0x05F00000u || (a & 0x0FFF0000u) == 0x05D00000u);
-                                                    /* (cap_learn: a store to another watched block is learnt too) */
+        return 0;
     if (rec_record)
     {
         v = r[(int)d->vreg];
@@ -860,14 +990,35 @@ static int rec_apply(const memo_t *d, const u32 *r, u32 gbr)
     return 1;
 }
 
-static int trap_late(u32 t)                         /* the trap came as the game unmasked interrupts (ldc Rm,SR; ldc.l @Rm+,SR) */
+static int is_ldc_sr(u16 o)                         /* ldc Rm,SR; ldc.l @Rm+,SR */
 {
-    u16 o;
-
-    if (!readable(t - 2) || (t & 1))
-        return 1;
-    o = CODE(t - 2);
     return (o & 0xF0FF) == 0x400E || (o & 0xF0FF) == 0x4007;
+}
+
+/* The trap was held while the game masked interrupts and came as it
+   unmasked them: the CPU takes no interrupt right after an ldc to SR, so
+   one instruction after it; after the BIOS's rts; ldc r1,sr one after the
+   return (pr: the trap at the return address + 2, or at it). Its store
+   may be anywhere before (Virtua Fighter 2, 06056F2E). The trap of the
+   BIOS's interrupt dispatcher's last IMS write, held until its rte, lands
+   at any PC of the game: crt.S skips it there (its frame below the stack
+   pointer, mon_cap[14]; also a frame an interrupt nested in the
+   dispatcher's last instructions overwrote in part, only its whole words
+   compared; counted in mon_cap[11] too while VBLANK-IN's level entry is
+   15), never seen here while the dispatcher is the BIOS's (mon_cap[15]);
+   else it is taken as the stores near that PC,
+   recorded again after the handler's writes (one to the same register
+   lost), or counted (none near). The same with a game handler's own rte
+   (one it put in its vector, the VBLANK handler too): its trap, held
+   until the rte or a store just before it, lands at the interrupted PC
+   and is taken as the stores there (meas_fast's too at a learnt place):
+   the handler's write lost, not counted (CAPTURE-DESIGN.md: not seen at
+   all). */
+static int trap_late(u32 t, u32 pr)
+{
+    if (!readable(t - 4) || (t & 1))
+        return 1;
+    return is_ldc_sr(real_code(t - 2)) || is_ldc_sr(real_code(t - 4)) || pr == t || pr == t - 2;
 }
 
 /* What was found for each trap PC (or that nothing was): games write their
@@ -885,24 +1036,28 @@ static memo_t *memo_find(u32 t)
         {
             memo_t *d = &memo[i];
 
-            if (CODE(t) == d->op_t && (!d->s || CODE(d->s) == d->op_s))
+            if (real_code(t) == d->op_t && (!d->s || real_code(d->s) == d->op_s))
                 return d;
             d->pc = 0;                              /* the code there changed (another part of the game loaded) */
-            return 0;
         }
     return 0;
 }
 
 static void memo_put(u32 t, const memo_t *d)
 {
-    memo_t *e = &memo[memo_next];
+    memo_t *e;
+    int i;
 
+    for (i = 0; i < REC_MEMO; i++)                  /* (one entry a PC: the newest) */
+        if (memo[i].pc == t)
+            memo[i].pc = 0;
+    e = &memo[memo_next];
     memo_next = (memo_next + 1) % REC_MEMO;
     if (d)
         *e = *d;
     else
         e->s = 0;
-    e->op_t = CODE(t);
+    e->op_t = real_code(t);
     e->pc = t;
 }
 
@@ -910,7 +1065,7 @@ static int rec_try(const frame_t *f, u32 s, u32 from, u32 to, u32 from2, u32 to2
 {
     memo_t d;
 
-    if (!readable(s) || (s & 1) || !rec_decode(s, CODE(s), from, to, from2, to2, &d) || !rec_apply(&d, f->r, f->gbr))
+    if (!readable(s) || (s & 1) || !rec_decode(s, real_code(s), from, to, from2, to2, 1, &d) || !rec_apply(&d, f->r, f->gbr))
         return 0;
     memo_put(f->pc, &d);
     return 1;
@@ -931,13 +1086,13 @@ static int rec_search(const frame_t *f)             /* the store behind this tra
         s = t + (u32)k * 2;
         for (b = s + 2; b < s + 12 && readable(b + 3); b += 2)
         {
-            o = CODE(b);
+            o = real_code(b);
             if ((o & 0xFD00) == 0x8D00 || (o & 0xFD00) == 0x8900 || (o >> 12) == 0xA)
                 break;                              /* bt(/s), bf(/s), bra: a branch with its target known */
         }
         if (b >= s + 12 || !readable(b + 3))
             continue;
-        o = CODE(b);
+        o = real_code(b);
         if ((o >> 12) == 0xA)
             top = b + 4 + (u32)(((s32)((u32)o << 20)) >> 19);
         else
@@ -975,13 +1130,8 @@ static int rec_trap(const frame_t *f)               /* the store behind this tra
    around the trap get a breakpoint: when one is reached the registers are
    exact; the store is done by the debugger and the game goes on after it. */
 #define REC_FRAMES  4                               /* the first finds the stores, the rest record them exactly */
-#define MAX_SBP     32
-#define SBP_TRIES   8                               /* hits without a VDP2 write: taken out */
 u32         mon_rec_frames;                         /* counted down by vbi_entry (crt.S): 0 = stop */
-static u32  sbp[MAX_SBP];
-static u16  sbp_old[MAX_SBP];
-static u8   sbp_hits[MAX_SBP], sbp_vdp[MAX_SBP];
-static int  nsbp;
+extern u32  mon_frames;
 
 static int delayed_branch(u16 o)
 {
@@ -1009,21 +1159,50 @@ static int store_size(u16 o)                        /* word or long stores the d
     }
 }
 
+static int writes_mem(u16 o)                        /* the stores the capture looks at: 1 byte, 2 word, 4 long, else 0 */
+{
+    switch (o >> 12)
+    {
+    case 0x2:
+        return (o & 15) == 0 || (o & 15) == 4 ? 1 : store_size(o);
+    case 0x0:
+        return (o & 15) == 4 ? 1 : store_size(o);
+    case 0x8:
+    case 0xC:
+        return (o & 0x0F00) == 0 ? 1 : store_size(o);
+    default:
+        return store_size(o);
+    }
+}
+
+static int store_base(u16 o)                        /* a store's base register (16: GBR) */
+{
+    return (o >> 12) == 0xC ? 16 : (o >> 12) == 0x8 ? (int)((o >> 4) & 15) : (int)((o >> 8) & 15);
+}
+
+static void sbp_forget(int i)                       /* out of the table (the code there the game's again) */
+{
+    nsbp--;
+    sbp[i] = sbp[nsbp];
+    sbp_old[i] = sbp_old[nsbp];
+    sbp_hits[i] = sbp_hits[nsbp];
+    sbp_vdp[i] = sbp_vdp[nsbp];
+    sbp_seen[i] = sbp_seen[nsbp];
+}
+
 static int sbp_find(u32 a)
 {
     int i;
 
     for (i = 0; i < nsbp; i++)
         if (sbp[i] == a)
-            return i;
+        {
+            if (CODE(a) == BP_OP)
+                return i;
+            sbp_forget(i);                          /* the game loaded other code over it: not one any more */
+            return -1;
+        }
     return -1;
-}
-
-static u16 code_at(u32 a)                           /* the game's code, under any store breakpoint */
-{
-    int i = sbp_find(a);
-
-    return i >= 0 ? sbp_old[i] : CODE(a);
 }
 
 /* A VDP2 register store at s (registers exact, before it runs) whose value
@@ -1042,7 +1221,7 @@ static void rec_learn(const frame_t *f, u32 s, const memo_t *d, u32 a, int size)
 
         if (!readable(l))
             return;
-        o = code_at(l);
+        o = real_code(l);
         if (delayed_branch(o) || (o & 0xFD00) == 0x8900)
             return;                                 /* (only a straight path: no branch in between) */
         n = (o >> 8) & 15;
@@ -1055,7 +1234,7 @@ static void rec_learn(const frame_t *f, u32 s, const memo_t *d, u32 a, int size)
                 dm = size;                          /* @Rm+ */
             for (p = l + 2; p < s; p += 2)
             {
-                u16 q = code_at(p);
+                u16 q = real_code(p);
                 int e = reg_effect(q, m, &imm);
 
                 if (e == 1 || reg_effect(q, n, &imm))
@@ -1077,20 +1256,24 @@ static void rec_learn(const frame_t *f, u32 s, const memo_t *d, u32 a, int size)
     }
 }
 
-static void sbp_drop(int i)                         /* the game's instruction put back */
+static void sbp_drop(int i)                         /* the game's instruction put back (if the breakpoint is still there) */
 {
-    CODE(sbp[i]) = sbp_old[i];
-    nsbp--;
-    sbp[i] = sbp[nsbp];
-    sbp_old[i] = sbp_old[nsbp];
-    sbp_hits[i] = sbp_hits[nsbp];
-    sbp_vdp[i] = sbp_vdp[nsbp];
+    if (CODE(sbp[i]) == BP_OP)
+        CODE(sbp[i]) = sbp_old[i];
+    sbp_forget(i);
 }
+
+static void gen_wrap(void);
 
 static void sbps_remove(void)
 {
     while (nsbp)
         sbp_drop(nsbp - 1);
+    if (++sbp_gen == 0)                             /* (the places' store breakpoints planted again at their next trap) */
+    {
+        sbp_gen = 1;
+        gen_wrap();                                 /* (wrapped: what holds an old count forgotten) */
+    }
 }
 
 static int ends_path(u16 o)                         /* bra, braf, jmp, rts, rte: what follows (after the slot) may be data */
@@ -1098,43 +1281,1185 @@ static int ends_path(u16 o)                         /* bra, braf, jmp, rts, rte:
     return (o >> 12) == 0xA || (o & 0xF0FF) == 0x0023 || (o & 0xF0FF) == 0x402B || o == 0x000B || o == 0x002B;
 }
 
-static void sbp_put(u32 s)
+static int is_call(u16 o)                           /* bsr, bsrf, jsr */
+{
+    return (o >> 12) == 0xB || (o & 0xF0FF) == 0x0003 || (o & 0xF0FF) == 0x400B;
+}
+
+static int branch_to(u32 p, u16 o, u32 *to)         /* bt, bf, bt/s, bf/s, bra, bsr at p: 1, and where to */
+{
+    if ((o & 0xF900) == 0x8900)
+        *to = p + 4 + (u32)((s32)(s8)(o & 255) * 2);
+    else if ((o >> 12) == 0xA || (o >> 12) == 0xB)
+        *to = p + 4 + (u32)(((s32)((u32)o << 20)) >> 19);
+    else
+        return 0;
+    return 1;
+}
+
+/* A store breakpoint on the store at s (the game's code, a word or long
+   store, not in a delay slot: the debugger couldn't go on after it). The
+   table full: the one longest without a watched write gives its place, if
+   that's SBP_AGE frames; else refused (counted). 1: in. */
+static int sbp_put(u32 s)
 {
     u16 o;
+    int i, old = -1;
 
-    if (nsbp >= MAX_SBP || !patchable(s) || !patchable(s - 2) || sbp_find(s) >= 0)
-        return;
+    if (sbp_find(s) >= 0)
+        return 1;
+    if (!patchable(s) || !patchable(s - 2) || (s & 1))
+        return 0;
     o = CODE(s);
-    if (!store_size(o) || delayed_branch(CODE(s - 2)))
-        return;                                     /* (not in a delay slot: the debugger couldn't go on after it) */
+    if (!store_size(o) || delayed_branch(real_code(s - 2)))
+        return 0;                                   /* (or another of the debugger's breakpoints there) */
+    if (nsbp >= MAX_SBP)
+    {
+        for (i = 0; i < nsbp; i++)
+            if (mon_frames - sbp_seen[i] > SBP_AGE && (old < 0 || mon_frames - sbp_seen[i] > mon_frames - sbp_seen[old]))
+                old = i;
+        if (old < 0)
+        {
+            mon_cap[10]++;
+            return 0;
+        }
+        sbp_drop(old);
+    }
     sbp[nsbp] = s;
     sbp_old[nsbp] = o;
     sbp_hits[nsbp] = 0;
     sbp_vdp[nsbp] = 0;
+    sbp_seen[nsbp] = mon_frames;
     nsbp++;
     CODE(s) = BP_OP;
+    return 1;
 }
 
-/* on the stores around a trap the replay couldn't explain: only on the
-   straight path into and out of it, never past a jump (literal data) */
-static void sbp_plant(u32 t)
+/* The stores that can have made the trap at f->pc (cap_learn, mon_self, the
+   frames after the reset button): in cand[]. The trap comes 2-3
+   instructions after its store (REC_LAT: up to 5 allowed), never between a
+   branch and its delay slot. Looked at:
+   - before the trap, the straight code into it: from after a call, or
+     after a jump only from a branch's target (what follows a jump may be
+     literal data: a word there that looks like a call is one only if code
+     reaches it, or PR came from it), and not a word a PC-relative load
+     reads; in the first 64 instructions of a called function (PR: the
+     call, before it calls anything) or of the game's VBLANK handler
+     (vbi_entry's rte goes there, PR left as the code the interrupt came in
+     had it), from the nearer start; at a called function's first
+     instructions, the caller's last ones too: the call's delay slot (where
+     compilers put a store) and before it;
+   - from the trap on, a short loop's store (the trap at the loop's top,
+     the store before its branch back: Metal Slug's copy loop).
+   Each is worked out with the registers now (the instructions since
+   replayed): one that wrote somewhere else isn't a candidate (nor one
+   whose value's register changed since but whose address wasn't watched).
+   known: it wrote a watched address (a word or long store, aligned);
+   straight: nothing goes into the code between it and the trap (a bt/bf
+   from 256 bytes, a bra/bsr from 4 KB, a long near holding the address: a
+   jmp's literal, a jump table), else it may not have run just before. The
+   caller's: nothing into the function's start up to the trap (a long
+   holding the start too, unless the call is known to go there: a bsr, a
+   jsr or bsrf whose register a literal loaded just before, call_lit; a
+   bsr sets PR, so it's not this trap's way), nor into its own code from
+   the store to the call, and no code falling into the start (falls_into:
+   falling in leaves PR as an earlier call to it set it). Where a jsr's
+   register was computed, the function is where it points now (it may
+   have changed it); if that's not near the trap, where the call went
+   isn't known: when the code into the trap begins within 4 instructions
+   (not at a call's return), it may be that function's start, so a store
+   in the call's slot or just before it is counted and the place never
+   learnt (another caller's may make a later trap: us). A loop's store is
+   straight only if nothing goes into the loop from the trap on (but its
+   own branch back), its top can't have been reached by falling in with a
+   store, a call or an ldc to SR just before (its first pass: its store
+   hasn't run yet), the trap isn't within 4 instructions of a called
+   function's start or the VBLANK handler's, the code from it running
+   into the trap (the call's slot, the code before: the first pass's
+   trap), nor us, and only a copy's, its value
+   loaded from @Rm+ and still the word (long) at R[m] - size (loop_src:
+   meas_fast checks the same for a learnt one; it tells a later pass from
+   a trap from elsewhere at the first, the BIOS's held ones). A held trap
+   (late) keeps only known ones (its own store may be anywhere), a loop's
+   not straight. A candidate on the code into the trap that a PC-relative
+   load reads too (most likely a literal's half read as one) is dropped:
+   counted, never learnt. The other ways into the code just before the
+   trap (win_ways: a loop's own branch back too, its slot and the rest of
+   its pass; at a function's first instructions, into the caller's before
+   its call too): a store on one soon enough before the trap may have made
+   it (win_slot: counted), or may make a later one there (win_other: never
+   learnt); the ways into that way's code too (a while loop's test, a
+   join: 2 deep; one from where not known, a long, a bsr: counted), and
+   past the called function's start, PR's call's slot and before (another
+   caller's: win_other); so may another caller's slot store there, or a
+   store in the code falling into a start (the VBLANK handler's, or a
+   called function's that code can fall into: this trap's too, fall_in).
+   Jumps worked out at run time (braf, jmp @Rn from a register computed)
+   into the code can't be seen, nor ways into a way's code from a branch
+   further than the targets scanned (t - 160 .. t + 32). */
+#define REC_LAT     5                               /* instructions from a store to its trap, at most (6 or 8 bytes seen) */
+#define WIN_JUMP    64                              /* instructions looked back for the jump before the trap */
+#define WIN_TLO     160                             /* the branch targets that matter: t - 160 .. t + 32 */
+#define WIN_THI     32
+#define WIN_BLO     418                             /* branches looked at in t - 418 .. t + 286 (a bt/bf reaches 258 on, */
+#define WIN_BHI     288                             /* 252 back) */
+#define WIN_LIT     1056                            /* PC-relative loads looked at from t - 1056 (a mov.l reaches 1024 on) */
+#define WIN_FLO     4258                            /* bra/bsr further away: from t - 4258 .. t + 4124 (they reach 4 KB) */
+#define WIN_FHI     4124
+#define MAX_CAND    12
+#define MAX_TGT     40
+#define MAX_OTH     4
+
+typedef struct
 {
-    u32 s;
+    u32    s;
+    u8     known, straight, plant, fixed;           /* fixed: at a set place from the trap (it can be learnt) */
+    u32    lb, le, ltop;                            /* a loop's store: its branch back, the end of its slot, its top */
+    s8     lsrc;                                    /* a copy loop's: its value loaded from @R[lsrc]+ (loop_src; -1: none) */
+    memo_t d;
+} cand_t;
+
+static cand_t cand[MAX_CAND];
+static int    ncand;
+static u32    tgt[MAX_TGT], tgt_from[MAX_TGT];      /* branch targets near a place, where from (odd: a long holding it) */
+static int    ntgt, tgt_over;
+static u32    lit_at, lit;                          /* words lit_at - 32 .. lit_at + 30 a PC-relative load reads: a bit each */
+static int    win_else, win_slot, win_other;        /* a store near that isn't a candidate but may write a watched address
+                                                       another time (it wrote somewhere else; a held trap's not worked
+                                                       out; where the code starts not known): not kind 3; a store on
+                                                       another way into the code just before the trap that may have made
+                                                       it (counted, win_ways); another way in a store may make a later
+                                                       trap there from (never learnt, not counted) */
+static int    win_kept;                             /* the far branches around the trap or PR's call: a list kept from
+                                                       before */
+static u32    oth_s[MAX_OTH];                       /* stores near that wrote somewhere else, their address worked out
+                                                       (cap_same) */
+static memo_t oth_d[MAX_OTH];
+static int    noth;
+
+#define TGT_MANY    0xFFFFFFFEu                     /* tgt_from: more than one branch (into() counts it whatever it skips) */
+#define TGT_BSRS    0xFFFFFFFCu                     /* tgt_from: more than one far bsr (their slots not known: win_ways) */
+
+/* a branch target near t: one into the code just before t (t - 10 .. t)
+   kept for each branch (its slot and the code before it matter, win_slot),
+   another once (a switch's join: TGT_MANY), a bsr's only with another
+   bsr's (TGT_BSRS: a called function's start, its callers' slots not
+   known; a branch back to the start beside them is walked, src_walk), a
+   long's only with another long's (one kept: any is from where not known) */
+static int tgt_bsr(u32 from)                        /* a bsr's entry (one, or more: TGT_BSRS) */
+{
+    return from == TGT_BSRS || (!(from & 1) && from != TGT_MANY && (real_code(from) >> 12) == 0xB);
+}
+
+static void tgt_add(u32 to, u32 from, u32 t)
+{
+    int i;
+
+    if (to + REC_LAT * 2 < t || to > t)
+        for (i = 0; i < ntgt; i++)
+            if (tgt[i] == to && (tgt_from[i] & 1) == (from & 1) && tgt_bsr(tgt_from[i]) == tgt_bsr(from))
+            {
+                if (tgt_from[i] != from && !(from & 1))
+                    tgt_from[i] = tgt_bsr(from) ? TGT_BSRS : TGT_MANY;
+                return;
+            }
+    if (ntgt < MAX_TGT)
+    {
+        tgt[ntgt] = to;
+        tgt_from[ntgt++] = from;
+    }
+    else
+        tgt_over = 1;
+}
+
+/* the branches near into t - 160 .. t + 32 (bt/bf, bra/bsr from t - 418 ..
+   t + 286), the literals near t (loads from t - 1056: a bit each in lit).
+   Memory code can't run from isn't looked at (no branch from it). */
+static void win_scan(u32 t)
+{
+    u32 p, to, lo = t > WIN_LIT ? t - WIN_LIT : 0, hi = t + WIN_BHI;
+    int k, ok = 0;
+
+    ntgt = 0;
+    tgt_over = 0;
+    lit_at = t;
+    lit = 0;
+    for (p = lo; p < hi; p += 2)
+    {
+        u16 o;
+
+        if (p == lo || !(p & 0xFFF))
+            ok = codeable(p) && codeable(p | 0xFFE);
+        if (!ok)
+            continue;
+        o = CODE(p);
+        if (o == BP_OP)
+            o = real_code(p);
+        if (p + WIN_BLO >= t && branch_to(p, o, &to) && to + WIN_TLO >= t && to <= t + WIN_THI)
+            tgt_add(to, p, t);
+        if ((o >> 12) == 0xD || (o & 0xFF00) == 0xC700)     /* mov.l @(disp,PC),Rn; mova */
+        {
+            to = (p & ~3u) + 4 + (u32)(o & 255) * 4;
+            k = 2;
+        }
+        else if ((o >> 12) == 0x9)                  /* mov.w @(disp,PC),Rn */
+        {
+            to = p + 4 + (u32)(o & 255) * 2;
+            k = 1;
+        }
+        else
+            continue;
+        for (; k > 0; k--, to += 2)
+            if (to + 32 >= t + 2 && to < t + 32)    /* (t - 30 .. t + 30) */
+                lit |= 1u << ((to + 32 - t) / 2);
+    }
+}
+
+static int is_lit(u32 a)                            /* a word a PC-relative load reads (near the place scanned) */
+{
+    return a + 30 >= lit_at && a < lit_at + 32 && ((lit >> ((a + 32 - lit_at) / 2)) & 1);
+}
+
+/* bra/bsr from further away (4 KB) into t - 160 .. t + 32, and the longs
+   within that reach holding an address there (a literal for a jmp @Rn, a
+   jump table): added to tgt[]. A long scan, so kept for each place until
+   the next stop (more than FAR_TG: tgt_over; a learn looks again: code may
+   have been loaded since, cap_learn). A target reached by more longs is
+   kept once, by more bsr once (a function called from many places; from
+   different ones, TGT_BSRS), by more bra once (a switch's join: from more
+   than one, TGT_MANY, counted where a way's walk meets it, as near ones) unless
+   it's in t - 10 .. t (each bra's slot and the code before it matter
+   there: win_slot); never one kind for another (a bra's entry would hide
+   a long's, a bsr's way in). 1: the list kept from before. */
+#define FAR_N       16
+#define FAR_TG      8
+static u32  far_pc[FAR_N], far_tg[FAR_N][FAR_TG], far_src[FAR_N][FAR_TG];
+static u16  far_op[FAR_N];
+static u8   far_n[FAR_N], far_gen[FAR_N];           /* far_n 0xFF: more than FAR_TG */
+static int  far_next;
+
+static int far_kind(u32 from)                       /* 2: a long's, 1: a bsr's (more: TGT_BSRS), 0: a bra's (more:
+                                                       TGT_MANY) */
+{
+    return (from & 1) ? 2 : tgt_bsr(from);
+}
+
+static void far_put(int i, int *n, u32 to, u32 from, int once)
+{
     int k;
 
-    for (k = 1; k <= REC_BACK && readable(t - (u32)k * 2 - 2); k++)
+    for (k = 0; once && k < *n && k < FAR_TG; k++)
+        if (far_tg[i][k] == to && far_kind(far_src[i][k]) == far_kind(from))
+        {
+            if (far_src[i][k] != from && far_kind(from) != 2)
+                far_src[i][k] = far_kind(from) ? TGT_BSRS : TGT_MANY;
+            return;
+        }
+    if (*n < FAR_TG)
+    {
+        far_tg[i][*n] = to;
+        far_src[i][*n] = from;
+    }
+    (*n)++;
+}
+
+static void far_forget(u32 t)                       /* t's list scanned again at its next use */
+{
+    int i;
+
+    for (i = 0; i < FAR_N; i++)
+        if (far_pc[i] == t)
+            far_pc[i] = 0;
+}
+
+static int win_far(u32 t)
+{
+    u32 lo = t > WIN_FLO ? (t - WIN_FLO) & ~3u : 0, hi = t + WIN_FHI, p, to, v, tc = t & 0xDFFFFFFFu;
+    int i, k, n, ok = 0, kept = 1;
+    u16 h[2];
+
+    for (i = 0; i < FAR_N; i++)
+        if (far_pc[i] == t && far_gen[i] == sbp_gen && far_op[i] == real_code(t))
+            break;
+    if (i == FAR_N)
+    {
+        kept = 0;
+        i = far_next;
+        far_next = (far_next + 1) % FAR_N;
+        for (p = lo, n = 0; p <= hi && n <= FAR_TG; p += 4)
+        {
+            if (p == lo || !(p & 0xFFF))
+                ok = codeable(p) && codeable(p | 0xFFE);
+            if (!ok)
+                continue;                           /* (code can't run there: no branch from it) */
+            for (k = 0; k < 2; k++)
+            {
+                u32 a = p + (u32)k * 2;
+
+                h[k] = CODE(a);
+                if (h[k] == BP_OP)
+                    h[k] = real_code(a);
+                if ((h[k] >> 12) >= 0xA && (h[k] >> 12) <= 0xB && (a + WIN_BLO < t || a >= t + WIN_BHI) &&
+                    branch_to(a, h[k], &to) && to + WIN_TLO >= t && to <= t + WIN_THI)
+                    far_put(i, &n, to, a, (h[k] >> 12) == 0xB || to + REC_LAT * 2 < t || to > t);
+                                                    /* (the near ones: win_scan; a bsr's source doesn't
+                                                       matter: win_ways) */
+            }
+            v = ((u32)h[0] << 16 | h[1]) & 0xDFFFFFFFu;
+            if (v + WIN_TLO >= tc && v <= tc + WIN_THI && !(v & 1))
+                far_put(i, &n, v | (t & 0x20000000u), p | 1, 1);  /* (either cache area, as t's) */
+        }
+        far_pc[i] = t;
+        far_op[i] = real_code(t);
+        far_gen[i] = sbp_gen;
+        far_n[i] = (u8)(n > FAR_TG ? 0xFF : n);
+    }
+    if (far_n[i] == 0xFF)
+        tgt_over = 1;
+    else
+        for (k = 0; k < far_n[i]; k++)
+            tgt_add(far_tg[i][k], far_src[i][k], t);
+    return kept;
+}
+
+static int into(u32 lo, u32 hi, u32 skip)           /* a branch (but the one at skip) going into lo + 2 .. hi */
+{
+    int i;
+
+    if (tgt_over)
+        return 1;
+    for (i = 0; i < ntgt; i++)
+        if (tgt[i] > lo && tgt[i] <= hi && tgt_from[i] != skip)
+            return 1;
+    return 0;
+}
+
+/* where the straight code into t begins (not below stop): after a call, or
+   after a jump from a branch's target only. A word after a jump that looks
+   like a call may be literal data (0x0603xxxx reads as bsrf r6, 0xBxxx as
+   bsr): it ends the code only if code reaches it (a target, or stop,
+   between the jump and it, or it's the call PR came from: pr4, it ran);
+   else the code begins at the first target. */
+static u32 code_from(u32 t, u32 stop, u32 pr4)
+{
+    u32 p, x, call = 0;
+    int i;
+
+    for (p = t - 2; p >= stop && p + WIN_JUMP * 2 >= t; p -= 2)
+    {
+        u16 o;
+
+        if (!codeable(p))
+            break;
+        o = real_code(p);
+        if (ends_path(o))
+        {
+            if (tgt_over)
+                return t;
+            for (x = t, i = 0; i < ntgt; i++)       /* after a jump: only from a branch's target */
+                if (tgt[i] >= p + 4 && tgt[i] < x)
+                    x = tgt[i];
+            return call && (x <= call || call == pr4) ? call + 4 : x;
+        }
+        if (is_call(o) && !call)
+            call = p;                               /* (code from its return on: its slot ran before the call) */
+    }
+    return call ? call + 4 : p + 2;
+}
+
+/* the store at s (its code o) worked out with the instructions from..to,
+   from2..to2 replayed, and the address it wrote with f's registers in *a:
+   1, or 0 if it can't be (val 0: the address only). A byte store as the
+   word one, the displacement halved (d->lng -1). */
+static int win_decode(const frame_t *f, u32 s, u16 o, u32 from, u32 to, u32 from2, u32 to2, int val, memo_t *d, u32 *a)
+{
+    u16 w = o;
+    int sz = writes_mem(o);
+
+    memset(d, 0, sizeof(*d));
+    if (sz == 1)
+        w = (o >> 12) == 0x8 || (o >> 12) == 0xC ? (u16)(o | 0x0100) : (u16)(o + 1);
+    if (!rec_decode(s, w, from, to, from2, to2, val, d))
+        return 0;
+    if (sz == 1)
+    {
+        d->lng = -1;
+        d->op_s = o;
+        if ((o >> 12) == 0x8 || (o >> 12) == 0xC)
+            d->x /= 2;
+    }
+    *a = store_addr(d, f->r, f->gbr);
+    return 1;
+}
+
+/* a loop's top can't have been reached by falling in with a store that may
+   have made the trap just before (its first pass, the loop's store not run
+   yet): before top, back to a jump's slot (past it only a branch comes in:
+   into() looks), no call, no ldc to SR right before, no store but to the
+   stack. Not worked out with the registers now: the place is learnt, and
+   a first pass another time may have other registers (a pointer the loop
+   moves on, an argument): meas_fast would take the store before the loop
+   as the loop's, its value check passing by chance (a zero word). */
+static int fall_ok(u32 top)
+{
+    u32 p;
+    int k;
+
+    for (k = 1; k <= REC_LAT + 1; k++)
+    {
+        u16 o;
+
+        p = top - (u32)k * 2;
+        if (!codeable(p) || !codeable(p - 2))
+            return 0;
+        if (ends_path(real_code(p - 2)))
+            return 1;                               /* (p its slot: nothing falls in past it) */
+        o = real_code(p);
+        if (is_call(o) || (k <= 2 && is_ldc_sr(o)))
+            return 0;
+        if (k <= REC_LAT && writes_mem(o) && store_base(o) != 15)
+            return 0;
+    }
+    return 1;
+}
+
+/* the call at c (o: a jsr @Rn, a bsrf Rn) whose Rn a mov.l @(disp,PC),Rn
+   loaded on the straight code just before it: 1, where it went in *to
+   (the literal; bsrf: from c + 4), whatever Rn holds now (the function may
+   have changed it); 2 if a branch from outside the load .. the call comes
+   into the code after the load (a join: the literal one way's only; a
+   loop's branch back to its call, Rn loaded before the loop: both may
+   carry it; a bt/bf between them passes the load both ways): trusted only
+   while Rn holds it now (window). 0 if a PC-relative load reads the word
+   (data), or it's in a jump's slot, or just after one with no branch to
+   it (a pool word, a jump not seen to the call: a bra jumping over a pool
+   to the call reads its last word as the load); else where it went isn't
+   known for sure (Rn computed: now it may hold anything). (tgt[], lit:
+   scanned around c here, far ways in too, the far list kept scanned again
+   before a learn; window scans around the trap again before it uses them.) */
+static int call_join(u32 p, u32 c)                  /* a branch from outside p .. c into p + 2 .. c */
+{
+    int i;
+
+    if (tgt_over)
+        return 1;
+    for (i = 0; i < ntgt; i++)
+        if (tgt[i] > p && tgt[i] <= c && ((tgt_from[i] & 1) || tgt_from[i] == TGT_MANY || tgt_from[i] == TGT_BSRS ||
+                                          tgt_from[i] < p || tgt_from[i] >= c))
+            return 1;
+    return 0;
+}
+
+static int call_lit(u32 c, u16 o, u32 *to)
+{
+    u32 p, l, n = (o >> 8) & 15;
+    s32 imm;
+    int k;
+
+    if ((o & 0xF0FF) != 0x400B && (o & 0xF0FF) != 0x0003)
+        return 0;
+    for (k = 1; k <= 8; k++)
+    {
+        u16 q;
+
+        p = c - (u32)k * 2;
+        if (!codeable(p))
+            return 0;
+        q = real_code(p);
+        if (is_call(q) || ends_path(q))
+            return 0;
+        if ((q >> 12) == 0xD && ((q >> 8) & 15) == n)
+        {
+            l = (p & ~3u) + 4 + (u32)(q & 255) * 4;
+            if (!codeable(l))
+                return 0;
+            win_scan(c);
+            win_kept |= win_far(c);
+            if (is_lit(p) || !codeable(p - 4) || ends_path(real_code(p - 2)) ||
+                (ends_path(real_code(p - 4)) && !into(p - 2, p, 0)))
+                return 0;                           /* (data; the load in a jump's slot, or after one with no branch to it:
+                                                       maybe a pool word, a jump not seen to the call) */
+            *to = ((u32)real_code(l) << 16 | real_code(l + 2)) + ((o & 0xF0FF) == 0x0003 ? c + 4 : 0);
+            return call_join(p, c) ? 2 : 1;
+        }
+        if (reg_effect(q, n, &imm))
+            return 0;
+    }
+    return 0;
+}
+
+static int is_cand(u32 p)                           /* a store in cand[] (recorded, or counted as unsure, itself) */
+{
+    int k;
+
+    for (k = 0; k < ncand; k++)
+        if (cand[k].s == p)
+            return 1;
+    return 0;
+}
+
+/* the call at c's slot n instructions before the trap, then the code
+   before the call: a store there but to the stack (not a candidate:
+   recorded or counted itself), a call or a jump (what ran before it isn't
+   known): 1 */
+static int caller_store(u32 c, int n)
+{
+    u32 p;
+
+    for (p = c + 2; n <= REC_LAT; p -= 2, n++)
+    {
+        u16 o;
+
+        if (!codeable(p))
+            return 1;
+        o = real_code(p);
+        if (p < c && (is_call(o) || ends_path(o)))
+            return 1;
+        if (writes_mem(o) && store_base(o) != 15 && !is_cand(p))
+            return 1;
+    }
+    return 0;
+}
+
+/* a store that may have written a watched address runs so soon before the
+   trap on the way in through the branch at b (the instruction before its
+   end n instructions before the trap) that it may have made it (REC_LAT):
+   in the branch's slot, or on the straight code before it (to: worked out
+   with the registers now, that way in replayed, to..ref on to the trap;
+   0: any store but to the stack), a candidate not (a loop's own store,
+   before its branch back); a call or a jump there (what ran just before it
+   not known): 1 too. Another branch into that code (a while loop's test,
+   a join): its own way looked at as well (depth: how many more deep), but
+   one from where not known (a long, several branches, a bsr): 1. A branch
+   into fs (the called function's start; with PR's call's target not
+   known, where the code into the trap may start: window) is such a join
+   too (a loop's back edge to it, its slot); a call into fs isn't (PR's
+   call: below; another caller's: win_other): a bsr (it sets PR), a long
+   only when PR's call is known to go to fs (else it may be a sibcall's
+   jmp literal, PR left: from where not known, 1). Below fs, on a walk from
+   code past it (what ran before fs there is the call's slot and the
+   caller's code, or another caller's): 1 (another caller's may make a
+   later trap), dec: 1 if PR's call's slot or the code before it has a
+   store (caller_store), or code before fs can fall into it (falls_into:
+   that code's, not looked at). Ways into the code near a branch further
+   than the targets scanned around the trap (t - 160 .. t + 32) aren't
+   seen. */
+static int falls_into(u32 start);
+static int win_fsd;                                 /* window: PR's call known to go to fs (direct) */
+
+static int src_walk(const frame_t *f, u32 b, int n, u32 to, u32 ref, u32 fs, int dec, int depth)
+{
+    u32 e = b + (delayed_branch(real_code(b)) ? 4u : 2u), p, a;
+    int i;
+    memo_t d;
+
+    for (p = e - 2; n <= REC_LAT; p -= 2, n++)
+    {
+        u16 o;
+
+        for (i = 0; p < b && i < ntgt; i++)         /* another way into p + 2: what ran just before it there */
+            if (tgt[i] == p + 2 && tgt_from[i] != b)
+            {
+                u32 j = tgt_from[i];
+
+                if (fs && p + 2 == fs && ((j & 1) ? win_fsd : j == TGT_BSRS || (j != TGT_MANY && (real_code(j) >> 12) == 0xB)))
+                    continue;                       /* (a call into fs: PR's, caller_store below; another caller's,
+                                                       win_other; a long only with PR's call known to go to fs, else
+                                                       maybe a jmp's literal, PR left as it was: from where not known) */
+                if ((j & 1) || j == TGT_MANY || j == TGT_BSRS || (real_code(j) >> 12) == 0xB || !depth ||
+                    src_walk(f, j, n, 0, 0, fs, dec, depth - 1))
+                    return 1;
+            }
+        if (fs && p < fs && e > fs)
+            return dec ? caller_store(f->pr - 4, n) || falls_into(fs) : 1;
+        if (!codeable(p))
+            return 1;
+        o = real_code(p);
+        if (p < b && (is_call(o) || ends_path(o)))
+            return 1;
+        if (writes_mem(o) && store_base(o) != 15 && !is_cand(p) &&
+            (!dec || !to || !win_decode(f, p, o, p + 2, e, to, ref, 0, &d, &a) || watched(a)))
+            return 1;
+    }
+    return 0;
+}
+
+static int src_store(const frame_t *f, u32 b, u32 to, u32 ref, int base, u32 fs, int dec)
+{
+    return src_walk(f, b, base + (int)((ref - to) / 2) + 1, to, ref, fs, dec, 2);
+}
+
+/* The other ways into the straight code just before ref (base: ref's
+   place, in instructions before the trap; tgt[] scanned around ref, lo
+   where code_from said that code begins), each coming to ref straight:
+   - a branch (a loop's own back too: its slot, the rest of its pass), with
+     a store but to the stack (not a candidate) in its slot or on the
+     straight code before it, soon enough before the trap: a later trap may
+     come from it (win_other: never learnt), this one too if it may have
+     written a watched address (own: worked out with the registers now;
+     win_slot: counted);
+   - a bsr: another caller (win_other); in the trap's own code (own) not
+     this trap's way (PR tells: the caller's stores looked at), but for
+     PR's call over the VBLANK handler's start (ovr: where it went) its
+     slot and before as a branch's; in the caller's, several far ones
+     (TGT_BSRS): win_slot;
+   - a long holding an address there (a jmp's, a call's, from where not
+     known): win_other, and win_slot unless it holds start and start's way
+     in is known (way);
+   - a call's return (lo): its function's last instructions, unseen
+     (win_slot), soon enough before the trap straight or past a forward
+     branch in that code (one hop). */
+static int straight_to(u32 to, u32 ref)             /* the code from to runs into ref (no call, no jump) */
+{
+    u32 p;
+
+    for (p = to; p < ref; p += 2)
+        if (is_call(real_code(p)) || ends_path(real_code(p)))
+            return 0;
+    return 1;
+}
+
+static void way_store(const frame_t *f, u32 b, u32 to, u32 ref, int base, int own, u32 fs)
+{
+    if (src_store(f, b, to, ref, base, fs, 0))
+    {
+        win_other = 1;
+        if (!own || src_store(f, b, to, ref, base, fs, 1))
+            win_slot = 1;
+    }
+}
+
+/* the function the call at c went to, its last instructions (its rts's
+   slot n instructions before the trap, the code before it on): a store
+   but to the stack there, or not known (not a bsr, its code not straight
+   to an rts within 32 instructions): 1 */
+static int tail_store(u32 c, int n)
+{
+    u32 g, p, r = 0;
+    u16 o = real_code(c);
+
+    if ((o >> 12) != 0xB || !branch_to(c, o, &g))
+        return 1;
+    for (p = g; p < g + 64; p += 2)
+    {
+        if (!codeable(p))
+            return 1;
+        o = real_code(p);
+        if (o == 0x000B)
+        {
+            r = p;
+            break;
+        }
+        if (is_call(o) || ends_path(o) || (o & 0xF900) == 0x8900)
+            return 1;
+    }
+    if (!r)
+        return 1;
+    for (p = r + 2; p >= g && n <= REC_LAT; p -= 2, n++)
+    {
+        o = real_code(p);
+        if (writes_mem(o) && store_base(o) != 15)
+            return 1;
+    }
+    return 0;
+}
+
+/* (fs: the called function's start, if the trap is in its first
+   instructions: src_walk) */
+static void win_ways(const frame_t *f, u32 ref, int base, u32 lo, u32 start, int way, int own, u32 ovr, u32 fs)
+{
+    int i;
+
+    for (i = 0; i < ntgt; i++)
+    {
+        u32 to = tgt[i], b = tgt_from[i];
+
+        if (to > ref || base + (int)((ref - to) / 2) + 1 > REC_LAT || !straight_to(to, ref))
+            continue;
+        if ((b & 1) || b == TGT_MANY)
+        {
+            win_other = 1;
+            if (!(way && to == start))
+                win_slot = 1;
+            continue;
+        }
+        if (b == TGT_BSRS || (real_code(b) >> 12) == 0xB)
+        {
+            win_other = 1;
+            if (own)
+                continue;
+            if (b == TGT_BSRS)
+            {
+                win_slot = 1;                       /* (their slots not known) */
+                continue;
+            }
+        }
+        way_store(f, b, to, ref, base, own, fs);    /* (a loop's own back too: its slot, the rest of its pass) */
+    }
+    if (ovr && ovr <= ref && base + (int)((ref - ovr) / 2) + 1 <= REC_LAT && straight_to(ovr, ref))
+    {
+        win_other = 1;
+        way_store(f, f->pr - 4, ovr, ref, base, own, 0);
+    }
+    if (lo != start && lo >= 4 && lo <= ref && codeable(lo - 4) && is_call(real_code(lo - 4)))
+    {
+        if (base + (int)((ref - lo) / 2) + 1 <= REC_LAT)
+            win_slot = 1;
+        else
+            for (i = 0; i < ntgt; i++)              /* a forward branch in the code from lo: a shorter way to ref */
+            {
+                u32 b = tgt_from[i];
+                int n;
+
+                if (!(b & 1) && b < TGT_BSRS && b >= lo && b < tgt[i] && tgt[i] <= ref)
+                {
+                    n = base + (int)((b - lo) / 2) + (delayed_branch(real_code(b)) ? 2 : 1) + (int)((ref - tgt[i]) / 2) + 1;
+                    if (n <= REC_LAT && tail_store(lo - 4, n))
+                        win_slot = 1;
+                }
+            }
+    }
+}
+
+/* code before the VBLANK handler's start (where the code into the trap at
+   t starts; nothing tells how it came there: PR is the code the interrupt
+   came in's), or before a called function's start that code can fall into
+   (falls_into: PR may be left from an earlier call), that falls into it,
+   not past a jump's slot nor a literal (data): a store but to the stack
+   soon enough before the trap to make one there may make a later trap
+   (win_other), and may have made this one if it may have written a
+   watched address (win_slot: worked out with the registers now, the code
+   from it to the trap replayed); a call (its function's last
+   instructions, unseen), a jump: both. (At a called function's start
+   nothing falls into, PR tells the call was the way in; another caller's
+   is another way: win_other, set for any start that near. With PR's call
+   into the code falling into the handler, ovr, its stores are these
+   too.) */
+static void fall_in(const frame_t *f, u32 start, u32 t)
+{
+    u32 p, a;
+    int n;
+    memo_t d;
+
+    for (p = start - 2, n = (int)((t - start) / 2) + 1; n <= REC_LAT; p -= 2, n++)
+    {
+        u16 o;
+
+        if (!codeable(p) || !codeable(p - 2) || ends_path(real_code(p - 2)) || is_lit(p))
+            return;
+        o = real_code(p);
+        if (is_call(o) || ends_path(o))
+        {
+            win_other = win_slot = 1;
+            return;
+        }
+        if (writes_mem(o) && store_base(o) != 15)
+        {
+            win_other = 1;
+            if (!straight_to(start, t) || !win_decode(f, p, o, p + 2, t, t, t, 0, &d, &a) || watched(a))
+                win_slot = 1;
+        }
+    }
+}
+
+/* code before a called function's start can run into it (lit: scanned
+   around the trap): not after a jump's slot (padding nops passed over),
+   nor data (a literal; 0x0000, no instruction). Falling in leaves PR as an
+   earlier call to it set it: that call may not be this trap's way in. */
+static int falls_into(u32 start)
+{
+    u32 p = start - 2;
+    int k;
+
+    for (k = 0; k < 8; k++, p -= 2)                 /* (16-byte alignment's padding at most) */
+    {
+        u16 o;
+
+        if (!codeable(p) || !codeable(p - 2) || ends_path(real_code(p - 2)) || is_lit(p))
+            return 0;
+        o = real_code(p);
+        if (o == 0x0000)
+            return 0;
+        if (o != 0x0009)
+            return 1;
+    }
+    return 1;
+}
+
+/* into(entry - 2, t, 0) for the caller's stores, but a long holding entry
+   (the call is known to go there: a bsr, call_lit; the call's own literal
+   is one) and a bsr (it sets PR: not this trap's way in, PR the call at
+   c) */
+static int into_call(u32 entry, u32 t)
+{
+    int i;
+
+    if (tgt_over)
+        return 1;
+    for (i = 0; i < ntgt; i++)
+    {
+        u32 b = tgt_from[i];
+
+        if (tgt[i] > entry - 2 && tgt[i] <= t && !((b & 1) && tgt[i] == entry) &&
+            b != TGT_BSRS && ((b & 1) || b == TGT_MANY || (real_code(b) >> 12) != 0xB))
+            return 1;
+    }
+    return 0;
+}
+
+/* a copy loop's source register (cand_t.lsrc): the store's value loaded by
+   mov @Rm+ between the trap and the store, and R[m] not changed again on
+   the way round to the trap (so R[m] - size still points at it there);
+   -1 if not */
+static int loop_src(u32 t, const cand_t *x)
+{
+    u32 p, l = 0, m;
+    s32 imm;
+    u16 o;
+
+    for (p = x->s; p > t; )
+    {
+        p -= 2;
+        if (reg_effect(real_code(p), (u32)x->d.vreg, &imm))
+        {
+            l = p;
+            break;
+        }
+    }
+    if (!l)
+        return -1;
+    o = real_code(l);
+    if ((o & 0xF00F) != (x->d.lng ? 0x6006 : 0x6005))
+        return -1;                                  /* (mov.l @Rm+,Rn; mov.w @Rm+,Rn) */
+    m = (o >> 4) & 15;
+    if (m == (u32)x->d.vreg || m == 15 || (s32)m == x->d.base || (s32)m == x->d.xreg)
+        return -1;
+    for (p = l + 2; p < x->le; p += 2)
+        if (reg_effect(real_code(p), m, &imm))
+            return -1;
+    for (p = x->ltop; p < t; p += 2)
+        if (reg_effect(real_code(p), m, &imm))
+            return -1;
+    return (int)m;
+}
+
+/* a copy loop's store: its value still the word (long) at R[lsrc] - size,
+   in work RAM (meas_fast: the same check) */
+static int src_ok(const frame_t *f, const cand_t *x)
+{
+    u32 z = x->d.lng ? 4u : 2u, a;
+
+    if (x->lsrc < 0)
+        return 0;
+    a = f->r[(int)x->lsrc] - z;
+    if (((a & 0xDFF00000u) != 0x06000000u && (a & 0xDFF00000u) != 0x00200000u) || (a & (z - 1)))
+        return 0;
+    return x->d.lng ? R32(a) == f->r[(int)x->d.vreg] : R16(a) == (u16)f->r[(int)x->d.vreg];
+}
+
+static void win_add(const frame_t *f, u32 s, u32 from, u32 to, u32 from2, u32 to2, int fixed, int late)
+{
+    u16 o;
+    int sz, ok, known;
+    memo_t d;
+    cand_t *c;
+    u32 a = 0;
+
+    if (!codeable(s) || (s & 1))
+        return;
+    o = real_code(s);
+    sz = writes_mem(o);
+    if (!sz || ncand >= MAX_CAND || store_base(o) == 15)
+        return;                                     /* (not a store; the stack) */
+    ok = win_decode(f, s, o, from, to, from2, to2, 1, &d, &a);
+    if (ok ? !watched(a) : win_decode(f, s, o, from, to, from2, to2, 0, &d, &a) && !watched(a))
+    {                                               /* it wrote somewhere else (its address worked out, its value
+                                                       too or not) */
+        win_else = 1;
+        if (noth < MAX_OTH)
+        {
+            oth_s[noth] = s;
+            oth_d[noth++] = d;
+        }
+        return;
+    }
+    if (!ok)
+        memset(&d, 0, sizeof(d));
+    known = ok && sz > 1 && !(a & (u32)(sz - 1));
+    if (late && !known)
+    {
+        win_else = 1;                               /* (a store near all the same: not kind 3) */
+        return;
+    }
+    c = &cand[ncand++];
+    c->s = s;
+    c->d = d;
+    c->known = (u8)known;
+    c->straight = 1;
+    c->fixed = (u8)fixed;
+    c->plant = (u8)(sz > 1 && patchable(s) && patchable(s - 2) && (CODE(s) == o || sbp_find(s) >= 0) &&
+                    !delayed_branch(real_code(s - 2)));
+    c->lb = 0;
+    c->lsrc = -1;
+}
+
+static int mid_fn(u32 lo)                           /* a bt/bf from before lo goes to it: inside a function, not a start */
+{
+    int i;
+
+    for (i = 0; i < ntgt; i++)
+        if (tgt[i] == lo && !(tgt_from[i] & 1) && tgt_from[i] < lo && (real_code(tgt_from[i]) & 0xF900) == 0x8900)
+            return 1;
+    return 0;
+}
+
+static void window(const frame_t *f, int late)
+{
+    u32 t = f->pc, c = f->pr - 4, entry = 0, start, s, b, e, top = 0, to, lo, p, ovr = 0;
+    int k, i, n, direct = 0, way, fell, unres = 0, us;
+    u16 o;
+
+    ncand = noth = 0;
+    win_else = win_slot = win_other = win_kept = 0;
+    if (codeable(c) && codeable(c + 2) && !(c & 1))  /* a called function's first instructions: PR - 4 the call */
+    {
+        o = real_code(c);
+        to = 1;
+        if ((o >> 12) == 0xB)                       /* bsr */
+            direct = branch_to(c, o, &to);
+        else if ((k = call_lit(c, o, &to)) && (to == f->r[(o >> 8) & 15] + ((o & 0xF0FF) == 0x0003 ? c + 4 : 0) ||
+                                               (k == 1 && !(to & 1) && to <= t && to + WIN_JUMP * 2 >= t && to != c + 4)))
+            direct = 1;                             /* jsr @Rn, bsrf Rn: Rn from a literal just before, the literal
+                                                       Rn now or (no join after the load) near the trap */
+        else if ((o & 0xF0FF) == 0x400B || (o & 0xF0FF) == 0x0003)
+        {                                           /* else Rn now (jsr; bsrf: from c + 4), unless the function changed
+                                                       it: if it doesn't point here, where the call went isn't known;
+                                                       but a literal with no join after its load is where it went: far
+                                                       from the trap, not the trap's function (Rn changed since) */
+            to = f->r[(o >> 8) & 15] + ((o & 0xF0FF) == 0x0003 ? c + 4 : 0);
+            unres = k != 1;
+        }
+        if (!(to & 1) && to <= t && to + WIN_JUMP * 2 >= t && to != c + 4)
+        {
+            entry = to;
+            unres = 0;
+        }
+        else
+            direct = 0;
+    }
+    start = entry;                                  /* where the code into the trap starts, if known */
+    way = direct;                                   /* (the way into start known) */
+    if (mon_game_vbi && !(mon_game_vbi & 1) && mon_game_vbi <= t && mon_game_vbi + WIN_JUMP * 2 >= t &&
+        mon_game_vbi > entry)
+    {                                               /* the VBLANK handler's first instructions, nearer than a call's
+                                                       start: PR is the code the interrupt came in's (no caller) */
+        start = mon_game_vbi;
+        ovr = entry;                                /* (PR's call, if it went just before: win_ways) */
+        entry = 0;
+        unres = 0;
+        way = 1;                                    /* (vbi_entry's rte) */
+    }
+    for (k = 1; k <= REC_LAT; k++)                  /* before the trap */
     {
         s = t - (u32)k * 2;
-        if (ends_path(CODE(s)) || ends_path(CODE(s - 2)))
+        if ((start && s < start) || !codeable(s))
             break;
-        sbp_put(s);
+        o = real_code(s);
+        if (is_call(o) || ends_path(o))
+            break;
+        win_add(f, s, s + 2, t, t, t, 1, late);
     }
-    for (s = t; s < t + REC_AHEAD * 2 + 8 && readable(s); s += 2)
+    if (entry && t - entry <= REC_LAT * 2)          /* the caller: the call's slot, then before the call */
     {
-        if (ends_path(CODE(s)))
-            break;
-        sbp_put(s);
+        n = (int)((t - entry) / 2);                 /* (instructions run in the function) */
+        if (n + 1 <= REC_LAT)
+            win_add(f, c + 2, c + 4, c + 4, entry, t, 0, late);
+        for (k = 1; n + 2 + k <= REC_LAT; k++)
+        {
+            s = c - (u32)k * 2;
+            if (!codeable(s))
+                break;
+            o = real_code(s);
+            if (is_call(o) || ends_path(o))
+                break;                              /* (past a bt or bf: it fell into the call) */
+            win_add(f, s, s + 2, c + 4, entry, t, 0, late);
+        }
     }
+    for (k = 0; k < REC_AHEAD; k++)                 /* from the trap on: a short loop's store */
+    {
+        s = t + (u32)k * 2;
+        if (!codeable(s) || !codeable(s + 14))
+            break;
+        o = real_code(s);
+        if (is_call(o) || ends_path(o) || (o & 0xF900) == 0x8900)
+            break;
+        if (!writes_mem(o))
+            continue;
+        for (b = s + 2; b < s + 12; b += 2)         /* its branch back to the top, at or before the trap */
+        {
+            o = real_code(b);
+            if (is_call(o) || (ends_path(o) && (o >> 12) != 0xA))
+                b = s + 12;
+            else if ((o >> 12) != 0xB && branch_to(b, o, &top))
+                break;
+        }
+        if (b >= s + 12 || top > t || top + 64 < t)
+            continue;
+        e = b + (delayed_branch(o) ? 4u : 2u);
+        if ((e - s - 2) / 2 + (t - top) / 2 > REC_LAT - 1)
+            continue;                               /* (too far from the trap) */
+        for (p = top; p < t; p += 2)                /* the loop's top up to the trap: straight */
+            if (is_call(real_code(p)) || ends_path(real_code(p)))
+                break;
+        if (p < t)
+            continue;
+        i = ncand;
+        win_add(f, s, s + 2, e, top, t, 1, late);
+        if (ncand > i)
+        {
+            cand[i].lb = b;
+            cand[i].le = e;
+            cand[i].ltop = top;
+            cand[i].lsrc = (s8)(cand[i].known ? loop_src(t, &cand[i]) : -1);
+        }
+    }
+    if (!ncand)
+        return;
+    win_scan(t);                                    /* the code around the trap */
+    win_kept |= win_far(t);                         /* (and PR's call's, call_lit) */
+    fell = entry && falls_into(entry);              /* code before the function's start runs into it: PR may be left
+                                                       from an earlier call (the caller's stores not straight; the
+                                                       fall-in, fall_in) */
+    lo = code_from(t, start ? start : t - WIN_JUMP * 2, f->pr - 4);
+    us = unres && t - lo <= (REC_LAT - 1) * 2 && !(codeable(lo - 4) && is_call(real_code(lo - 4))) && !mid_fn(lo);
+    if (us)                                         /* where PR's call went isn't known, and the code into the trap begins
+                                                       so near (not at a call's return, nor at a label a bt/bf from the
+                                                       code before reaches) it may be that function's first
+                                                       instructions: another caller's slot store may make a later trap
+                                                       here (never learnt; a loop's first pass's too), and a store in
+                                                       the call's slot or just before it may have made this one
+                                                       (counted) */
+    {
+        win_other = 1;
+        if (caller_store(c, (int)((t - lo) / 2) + 1))
+            win_slot = 1;
+    }
+    for (i = 0; i < ncand; i++)
+    {
+        cand_t *x = &cand[i];
+
+        if (x->lb)                                  /* a loop's: no other way into its rest from the trap on (to its
+                                                       slot) nor its top up to the trap, nor the code falling into the
+                                                       top; not after an ldc to SR; not near a called function's start
+                                                       nor the VBLANK handler's, the code from it running into the
+                                                       trap (the call's slot, the caller's code, the code the
+                                                       interrupt came in may have made its first pass's trap), nor
+                                                       where PR's call went isn't known (us); a copy's, its value still
+                                                       at its source */
+            x->straight = (u8)(!late && !into(t, x->le - 2, x->lb) &&
+                               !into(x->ltop - 2 - REC_LAT * 2, t, x->lb) && fall_ok(x->ltop) && src_ok(f, x) &&
+                               !(start && lo == start && t - start <= (REC_LAT - 1) * 2) && !us);
+        else if (x->fixed)
+            x->straight = (u8)!into(x->s, t, 0);
+        else                                        /* the caller's: straight from the function's start (a branch back
+                                                       to it included; a long holding it too, unless the call is known
+                                                       to go there), nothing falling into it */
+            x->straight = (u8)(!fell && !(direct ? into_call(entry, t) : into(entry - 2, t, 0)));
+        if (x->fixed && !x->lb && x->s < lo)
+        {
+            if (tgt_over)
+                win_else = 1;                       /* (where the code starts not known: not kind 3) */
+            else if (!is_lit(x->s) && (!ends_path(real_code(x->s - 2)) || is_lit(x->s - 2)))
+                win_other = win_slot = 1;           /* (code after a jump, a way into it not seen: a braf or jmp
+                                                       table's case, a caller further than 4 KB; it may have run:
+                                                       counted, never learnt, not planted; a jump's slot goes to its
+                                                       target, not here; a literal's word that decodes as a jump is
+                                                       data, not one) */
+            x->s = 0;                               /* (not code on the way to the trap) */
+        }
+        else if (x->fixed && (is_lit(x->s) || (x->lb && is_lit(x->lb))))
+        {                                           /* code on the way to the trap, yet a word a PC-relative load reads:
+                                                       most likely data read as one (a literal's half), so it may have
+                                                       run: not recorded (nor planted: it may be data), counted, never
+                                                       learnt */
+            win_other = win_slot = 1;
+            x->s = 0;
+        }
+    }
+    win_fsd = direct;
+    win_ways(f, t, 0, lo, start, way, 1, ovr,           /* the other ways into the code just before the trap; where PR's */
+             entry ? entry : unres && !(codeable(lo - 4) && is_call(real_code(lo - 4))) && !mid_fn(lo) ? lo : 0);
+                                                    /* call went not known, lo (not a call's return, nor a bt/bf's
+                                                       target from before) may be its start:
+                                                       a way's walk past it looks at the call's slot and before, by
+                                                       the way's own count (not t - lo: a branch in the code from lo
+                                                       may make it shorter) */
+    if (entry && t - entry <= (REC_LAT - 1) * 2)
+        win_other = 1;                              /* (another caller's slot store may make a later trap here) */
+    if (start && (!entry || fell) && t - start <= (REC_LAT - 1) * 2)
+        fall_in(f, start, t);                       /* (the VBLANK handler's, a function's: code before it falling in) */
+    if (entry && t - entry <= (REC_LAT - 3) * 2)    /* the caller's code just before its call (the call the trap's
+                                                       REC_LAT - 2 instructions on at most): its stores from straight
+                                                       code there too, and its other ways in */
+    {
+        win_scan(c);
+        win_far(c);
+        if (tgt_over)
+            win_slot = 1;                           /* (too many ways into the caller's code to know) */
+        lo = code_from(c, c - WIN_JUMP * 2, 0);
+        for (i = 0; i < ncand; i++)
+            if (!cand[i].fixed && cand[i].s && cand[i].s < c)
+            {
+                if (cand[i].s < lo)
+                {
+                    if (!tgt_over && !is_lit(cand[i].s) && (!ends_path(real_code(cand[i].s - 2)) || is_lit(cand[i].s - 2)))
+                        win_other = win_slot = 1;   /* (as above: the caller's start a way not seen reaches) */
+                    cand[i].s = 0;
+                }
+                else if (is_lit(cand[i].s))
+                {
+                    win_other = win_slot = 1;       /* (as above) */
+                    cand[i].s = 0;
+                }
+                else if (into(cand[i].s, c + 2, 0))
+                    cand[i].straight = 0;
+            }
+        win_ways(f, c, (int)((t - entry) / 2) + 2, lo, 0, 0, 0, 0, 0);
+    }
+    for (i = k = 0; i < ncand; i++)                 /* the ones dropped out */
+        if (cand[i].s)
+            cand[k++] = cand[i];
+    ncand = k;
+}
+
+/* the decoded store d, with these registers (after it ran): its write put
+   in the shadow if it went to a VDP2 register (mon_cap[12]) */
+static void cap_record(const memo_t *d, const u32 *r, u32 gbr)
+{
+    u32 a = store_addr(d, r, gbr), v = r[(int)d->vreg];
+
+    if (d->lng < 0 || (a & (d->lng ? 3u : 1u)) || !is_vreg(a))
+        return;
+    if (d->lng)
+    {
+        cap_set(a, (u16)(v >> 16));
+        cap_set(a + 2, (u16)v);
+    }
+    else
+        cap_set(a, (u16)v);
+    mon_cap[12]++;
+}
+
+/* on the stores around a trap the replay couldn't explain (the frames after
+   the reset button with the capture off): the window's */
+static void sbp_plant(const frame_t *f)
+{
+    int i;
+
+    window(f, 0);
+    for (i = 0; i < ncand; i++)
+        if (cand[i].plant)
+            sbp_put(cand[i].s);
 }
 
 /* the game reached a store breakpoint: the store recorded (if it's to the
@@ -1146,31 +2471,35 @@ static void sbp_hit(frame_t *f, int i)
     memo_t d;
     u32 a, v;
 
-    if (!rec_decode(f->pc, op, f->pc, f->pc, f->pc, f->pc, &d))
+    if (!rec_decode(f->pc, op, f->pc, f->pc, f->pc, f->pc, 1, &d))
     {
         sbp_drop(i);                                /* (can't happen) the game runs it itself */
         return;
     }
     a = (d.base < 16 ? f->r[(int)d.base] : f->gbr) + d.x + (d.xreg >= 0 ? f->r[0] : 0u) - (predec ? (u32)size : 0u);
     v = f->r[(int)d.vreg];
+    if (predec && d.vreg == d.base)
+        v -= (u32)size;                             /* (mov.l rn,@-rn stores rn already decremented) */
     if ((a & (u32)(size - 1)) || ((a & 0x0F000000u) == 0x04000000u && (a >> 28) <= 2))
     {
         sbp_drop(i);                                /* an address error, or the SAROO's CS1: the game runs it itself */
         return;
     }
-    if ((a & 0x1FFFFE00u) == 0x05F80000u && (a & 0x1FFu) < N_VREGS * 2u)
+    if (is_vreg(a))
     {
-        rec_put(a, size == 4 ? (u16)(v >> 16) : (u16)v);
+        cap_set(a, size == 4 ? (u16)(v >> 16) : (u16)v);
         if (size == 4)
-            rec_put(a + 2, (u16)v);
-        sbp_vdp[i] = 1;
-        nrec_writes++;
-        if (meas_on())
-            mon_cap[4]++;
+            cap_set(a + 2, (u16)v);
+        if (rec_on)                                 /* (the old ways: the reset button's frames) */
+        {
+            rec_put(a, size == 4 ? (u16)(v >> 16) : (u16)v);
+            if (size == 4)
+                rec_put(a + 2, (u16)v);
+            nrec_writes++;
+        }
+        mon_cap[4]++;
         rec_learn(f, f->pc, &d, a, size);
     }
-    else if (meas_on() && ((a & 0x0FF00000u) == 0x05F00000u || (a & 0x0FFF0000u) == 0x05D00000u))
-        sbp_vdp[i] = 1;                             /* (the capture: the other watched blocks' stores stay too) */
     if (size == 4)
         R32(a) = v;
     else
@@ -1178,70 +2507,362 @@ static void sbp_hit(frame_t *f, int i)
     if (predec)
         f->r[(int)d.base] -= (u32)size;
     f->pc += 2;
-    if (!sbp_vdp[i] && ++sbp_hits[i] >= SBP_TRIES)
+    if (watched(a))
+    {                                               /* stays while it writes the watched registers */
+        sbp_vdp[i] = 1;
+        sbp_hits[i] = 0;
+        sbp_seen[i] = mon_frames;
+    }
+    else if (++sbp_hits[i] >= SBP_TRIES)            /* (a store to work RAM most of the time: out) */
         sbp_drop(i);
 }
 
-static void cap_put(u32 t, const memo_t *d)
+/* the window's known, straight stores recorded (cap_record) in the order
+   they ran: the caller's, a loop's (its last pass), the ones before the
+   trap (cand[] has each group nearest first, but a loop's): 1 if any;
+   *unsure: one isn't known and straight, or a slot store may have made
+   the trap (win_slot) */
+static int win_record(const frame_t *f, int *unsure)
 {
-    cap_t *e = &mon_capt[(t >> 1) & (CAP_N - 1)];
+    int i, n = 0;
 
-    e->pc = 0;
-    e->op = CODE(t);
-    e->kind = d ? (u8)(d->lng ? 2 : 1) : 0;
-    e->base = d ? (u8)d->base : 0;
-    e->add = d ? (s32)d->x - d->delta : 0;
-    e->vreg = d ? (u8)d->vreg : 0;
-    e->xreg = (d && d->xreg >= 0) ? (u8)d->xreg : 0xFF;
-    e->pc = t;
+    *unsure = win_slot;
+    for (i = 0; i < ncand; i++)
+        if (!cand[i].known || !cand[i].straight)
+            *unsure = 1;
+    for (i = ncand - 1; i >= 0; i--)
+        if (!cand[i].fixed && cand[i].known && cand[i].straight)
+        {
+            cap_record(&cand[i].d, f->r, f->gbr);
+            n++;
+        }
+    for (i = 0; i < ncand; i++)
+        if (cand[i].lb && cand[i].known && cand[i].straight)
+        {
+            cap_record(&cand[i].d, f->r, f->gbr);
+            n++;
+        }
+    for (i = ncand - 1; i >= 0; i--)
+        if (cand[i].fixed && !cand[i].lb && cand[i].known && cand[i].straight)
+        {
+            cap_record(&cand[i].d, f->r, f->gbr);
+            n++;
+        }
+    return n > 0;
 }
 
-/* a capture trap meas_fast couldn't take (full entry): the store behind it
-   found and learnt (and this write recorded), or store breakpoints planted
-   around it (one it can't work out: a trap held while the game masked
-   interrupts, a register changed since the store) */
-static void cap_learn(const frame_t *f)
+/* the slot holds another place's learnt store that meas_fast took lately
+   (CAP_KEEP frames): it isn't given up for t */
+static int cap_busy(const cap_t *e, int ix, u32 t)
+{
+    return e->pc && e->pc != t && (e->kind == 1 || e->kind == 2) && mon_frames - mon_capu[ix] < CAP_KEEP;
+}
+
+/* t's slot another place's in use (cap_busy; or a place with no store
+   near, kind 3, that meas_fast counted lately: its traps would all take
+   the full entry), and t not refused yet in this frame: cap_put refuses it
+   for now */
+#define CAP_RN      16
+static u32 cap_rpc[CAP_RN], cap_rfr[CAP_RN];        /* places refused lately, the frame */
+static int cap_rnext;
+
+static int cap_held(u32 t)
+{
+    int ix = (int)((t >> 1) & (CAP_N - 1)), k;
+    const cap_t *e = &mon_capt[ix];
+
+    if (!cap_busy(e, ix, t) && !(e->pc && e->pc != t && e->kind == 3 && mon_frames - mon_capu[ix] < CAP_KEEP))
+        return 0;
+    for (k = 0; k < CAP_RN; k++)
+        if (cap_rpc[k] == t && cap_rfr[k] == mon_frames)
+            return 0;
+    return 1;
+}
+
+/* the store learnt for t (e) is the decoded store at s */
+static int cap_fits(const cap_t *e, u32 t, u32 s, const memo_t *d)
+{
+    return s == t + (u32)((s32)e->soff * 2) && d->lng >= 0 && (d->lng ? 2 : 1) == e->kind && (u8)d->base == e->base &&
+           (s32)d->x - d->delta == e->add && (u8)d->vreg == e->vreg &&
+           (d->xreg >= 0 ? (u8)d->xreg : 0xFF) == e->xreg && d->op_s == e->op_s;
+}
+
+static int cap_same(const cap_t *e, u32 t)          /* t's learnt store among the window's (it ran, wherever it wrote) */
+{
+    int i;
+
+    for (i = 0; i < ncand; i++)
+        if (cand[i].known && cap_fits(e, t, cand[i].s, &cand[i].d))
+            return 1;
+    for (i = 0; i < noth; i++)
+        if (cap_fits(e, t, oth_s[i], &oth_d[i]))
+            return 1;
+    return 0;
+}
+
+/* the store learnt for the trap at t (kind 1, 2): 1; 0: it doesn't fit;
+   -1: the slot another place's, in use, and this t's first trap there in
+   this frame (cap_held): refused for now (its store recorded by the full
+   entry, no store breakpoints: they'd take its stores from then on, and it
+   would never come here again). Its second trap in the frame (a hot place,
+   a loop) takes the slot, whatever other places were refused meanwhile:
+   the other place, if it's as hot, takes it back the same way. */
+static int cap_put(u32 t, const cand_t *c)
+{
+    int ix = (int)((t >> 1) & (CAP_N - 1));
+    cap_t *e = &mon_capt[ix];
+    s32 add = (s32)c->d.x - c->d.delta, so = ((s32)c->s - (s32)t) / 2;
+
+    if (add < -32768 || add > 32767 || so < -128 || so > 127)
+        return 0;
+    if (cap_held(t))
+    {
+        cap_rpc[cap_rnext] = t;
+        cap_rfr[cap_rnext] = mon_frames;
+        cap_rnext = (cap_rnext + 1) % CAP_RN;
+        mon_cap[13]++;
+        return -1;
+    }
+    e->pc = 0;
+    e->op = real_code(t);
+    e->kind = (u8)(c->d.lng ? 2 : 1);
+    e->base = (u8)c->d.base;
+    e->add = (s16)add;
+    e->vreg = (u8)c->d.vreg;
+    e->xreg = c->d.xreg >= 0 ? (u8)c->d.xreg : 0xFF;
+    e->op_s = c->d.op_s;
+    e->soff = (s8)so;
+    e->gen = (u8)(c->lb ? 0x80 | c->lsrc : 0);
+    e->pc = t;
+    mon_capu[ix] = mon_frames;
+    mon_cap[2]++;
+    return 1;
+}
+
+static cap_t *cap_kind(u32 t, int kind, int again)  /* kind 0 (again: it records something) or 3 for t; never over another
+                                                       place's learnt store in use (0) */
+{
+    int ix = (int)((t >> 1) & (CAP_N - 1));
+    cap_t *e = &mon_capt[ix];
+
+    if (cap_busy(e, ix, t))
+        return 0;
+    if (e->pc != t || e->kind != kind)
+        e->gen = 0;
+    e->pc = 0;
+    e->op = real_code(t);
+    e->kind = (u8)kind;
+    e->vreg = (u8)again;
+    e->pc = t;
+    return e;
+}
+
+/* places whose store breakpoints were planted since the last stop, their
+   slot another place's (cap_kind 0), or learnt (the other stores there):
+   planted once a stop all the same */
+#define PL_N        16
+static u32 pl_pc[PL_N];
+static u8  pl_gen[PL_N];
+static int pl_next;
+
+static int pl_find(u32 t)
+{
+    int i;
+
+    for (i = 0; i < PL_N; i++)
+        if (pl_pc[i] == t && pl_gen[i] == sbp_gen)
+            return 1;
+    return 0;
+}
+
+static void pl_add(u32 t)
+{
+    pl_pc[pl_next] = t;
+    pl_gen[pl_next] = sbp_gen;
+    pl_next = (pl_next + 1) % PL_N;
+}
+
+static void gen_wrap(void)                          /* sbp_gen wrapped (sbps_remove): an old count would match again */
+{
+    int i;
+
+    for (i = 0; i < FAR_N; i++)
+        far_pc[i] = 0;
+    for (i = 0; i < PL_N; i++)
+        pl_pc[i] = 0;
+    for (i = 0; i < CAP_N; i++)
+        if (!mon_capt[i].kind)
+            mon_capt[i].gen = 0;
+}
+
+/* the window's one store can be learnt (cap_learn's test, before its
+   recording) */
+static int win_learnable(int late, u32 flags)
+{
+    return !late && flags && !win_slot && !win_other && ncand == 1 && cand[0].fixed && cand[0].known && cand[0].straight;
+}
+
+/* A capture trap meas_fast couldn't take (the full entry; flags: its match
+   flags, 0 for a trap right after another's): what the window can tell is
+   recorded; one store it can work out, on a straight path, not a held trap,
+   is learnt (meas_fast takes its traps from now on; its slot another
+   place's in use: at its second trap in a frame, cap_put; the far
+   branches scanned again first if the list was kept from an earlier trap:
+   code may have been loaded since); none near: kind 3, counted (meas_fast
+   counts them too), unless a store near wrote somewhere else (it may write
+   a watched address next time); else kind 0: store breakpoints on the
+   stores (once a stop), and the traps through here. A learnt place stays
+   learnt while its store is in the window (the trap came from another
+   store, or meas_fast's checks failed): the known straight stores there
+   recorded; only when one can't be worked out or isn't straight, or
+   another way's store may have made the trap (unsure), the trap counted
+   and the other stores given store breakpoints, once a stop; else it's
+   worked out again. */
+static void cap_learn(const frame_t *f, u32 flags)
 {
     u32 t = f->pc;
     cap_t *e = &mon_capt[(t >> 1) & (CAP_N - 1)];
-    memo_t *d;
+    int late, i, unsure, again, learnt;
 
     if (!readable(t) || (t & 1))
     {
         mon_cap[3]++;
         return;
     }
-    if (e->pc == t && e->op == CODE(t) && !e->kind)
-    {                                               /* known as one it can't work out: its store breakpoints again */
-        mon_cap[3]++;                               /* (they go at each stop) */
-        sbp_plant(t);
+    if (e->pc == t && e->op == real_code(t) && !e->kind && !e->vreg && e->gen == sbp_gen)
+    {                                               /* nothing to work out there, its store breakpoints in */
+        mon_cap[3]++;
         return;
     }
-    if (!trap_late(t))
+    late = trap_late(t, f->pr);
+    if (late)
+        mon_cap[11]++;
+    window(f, late);
+    learnt = e->pc == t && e->op == real_code(t) && (e->kind == 1 || e->kind == 2);
+    if (win_kept && win_learnable(late, flags) && !(learnt && cap_same(e, t)) && !cap_held(t))
     {
-        rec_any = 1;
-        rec_record = 1;
-        if (rec_search(f) && (d = memo_find(t)) != 0 && d->s)
-        {
-            rec_any = 0;
-            rec_record = 0;
-            mon_cap[2]++;
-            cap_put(t, d);
-            return;
-        }
-        rec_any = 0;
-        rec_record = 0;
+        far_forget(t);                              /* (about to learn on a far list kept from an earlier trap: t's, PR's
+                                                       call's) */
+        far_forget(f->pr - 4);
+        window(f, late);
     }
-    mon_cap[3]++;
-    sbp_plant(t);
-    cap_put(t, 0);
+    if (!ncand)
+    {
+        mon_cap[8]++;
+        if (learnt ? !cap_same(e, t) : !win_else)
+            cap_kind(t, learnt ? 0 : 3, 0);         /* (a learnt place whose store isn't there: worked out again) */
+        return;
+    }
+    again = win_record(f, &unsure);
+    if (learnt && cap_same(e, t))
+    {
+        if (unsure)
+        {
+            mon_cap[3]++;
+            if (!pl_find(t))                        /* the other stores there: store breakpoints (the learnt one left
+                                                       to meas_fast, and one at t: its code there checked) */
+            {
+                for (i = 0; i < ncand; i++)
+                    if (cand[i].plant && cand[i].s != t + (u32)((s32)e->soff * 2) && cand[i].s != t)
+                        sbp_put(cand[i].s);
+                pl_add(t);
+            }
+        }
+        return;
+    }
+    if (!late && flags && !unsure && !win_other && ncand == 1 && cand[0].fixed && cap_put(t, &cand[0]))
+        return;                                     /* (learnt; or refused for now, recorded above) */
+    if (unsure)
+        mon_cap[3]++;
+    e = cap_kind(t, 0, again);
+    if (e ? e->gen == sbp_gen : pl_find(t))
+        return;                                     /* (planted already since the last stop) */
+    for (i = 0; i < ncand; i++)
+        if (cand[i].plant)
+            sbp_put(cand[i].s);
+    if (e)
+        e->gen = sbp_gen;
+    else
+        pl_add(t);
+}
+
+/* A capture trap came inside the entry of the exception at f (crt.S:
+   mon_self, cleared there): the stores just before t recorded from the
+   registers now, where they can be worked out; the rest counted, as
+   cap_learn does. plant (a store breakpoint at t): store breakpoints on
+   them, so the next pass records exactly; t's own store hasn't run there
+   (sbp_hit runs it next): not one of them. */
+static void self_record(const frame_t *f, u32 t, int plant)
+{
+    frame_t g = *f;
+    int i, k, late, unsure;
+
+    g.pc = t;
+    late = trap_late(t, f->pr);
+    if (late)
+        mon_cap[11]++;
+    window(&g, late);
+    for (i = k = 0; i < ncand; i++)
+        if (!plant || cand[i].s != t)
+            cand[k++] = cand[i];
+    ncand = k;
+    if (!ncand)
+    {
+        mon_cap[8]++;
+        return;
+    }
+    win_record(&g, &unsure);
+    if (unsure)
+        mon_cap[3]++;
+    for (i = 0; plant && i < ncand; i++)
+        if (cand[i].plant)
+            sbp_put(cand[i].s);
+}
+
+/* A step ran a store (or a pass over a breakpoint, a step in ROM): its
+   trap, if the capture was on, came in the step's breakpoint's entry and
+   was cleared there (or the capture was off). The store at step_from (or
+   in the slot after it: a branch) from the registers now, if the step
+   stopped right after it (step_nx: a step in ROM waits while the game
+   masks interrupts, and may stop much later); else counted. 1: a store
+   there (but to the stack), recorded or counted. */
+static int step_record(const frame_t *f)
+{
+    u32 s = step_from;
+    int k, at = 0;
+
+    for (k = 0; k < step_nn; k++)
+        if (f->pc == step_nx[k])
+            at = 1;
+    for (k = 0; k < 2; k++, s += 2)
+    {
+        memo_t d;
+        u32 a;
+        u16 o;
+
+        if (!readable(s) || (s & 1))
+            return 0;
+        o = real_code(s);
+        if (k == 0 && delayed_branch(o))
+            continue;                               /* (a branch: the store in its slot ran too) */
+        if (!writes_mem(o) || store_base(o) == 15)
+            return 0;
+        if (!at || !win_decode(f, s, o, s, s, s, s, 1, &d, &a))
+            mon_cap[3]++;
+        else if (d.lng >= 0)
+            cap_record(&d, f->r, f->gbr);
+        else if (watched(a))
+            mon_cap[3]++;                           /* (a byte store to a watched register: not recorded) */
+        return 1;
+    }
+    return 0;
 }
 
 static void rec_start(void)
 {
     int i;
 
-    for (i = 0; i < REC_MEMO; i++)                  /* (searched again: the store breakpoints went at the last stop) */
+    for (i = 0; i < REC_MEMO; i++)                  /* (searched again) */
         memo[i].pc = 0;
     for (i = 0; i < (N_VREGS + 31) / 32; i++)
         rec_win[i] = 0;
@@ -1263,28 +2884,29 @@ static void rec_end(void)
    game's stack: counted (by channel, by frame, by place in a table hashed on
    the PC) and timed with the FRT, then straight back to the game. No copy
    loop is skipped: every write is one trap. Paused while the user break
-   controller has another use (a watch, the frames after the reset button, a
-   step in ROM, a load from the desktop waiting). 0.77-0.88 counted in C
-   through the full entry (about 25 us a trap). */
+   controller has another use (a watch, a step in ROM, a load from the
+   desktop waiting); 0.95 on in the frames after the reset button too.
+   0.77-0.88 counted in C through the full entry (about 25 us a trap). */
 #ifndef MEAS
 #define MEAS        1                               /* 1: on (0.77-0.88 the C count; 0.93 the assembly one) */
 #endif
 #define MEAS_PCS    32
 #define MPC_N       256
 u32         mon_frames;                             /* VBLANK-INs (vbi_entry) */
-u32         mon_mf[12];                             /* meas_fast (crt.S): [0] on, [1] the current frame, [2] its traps,
+u32         mon_mf[16];                             /* meas_fast (crt.S): [0] on, [1] the current frame, [2] its traps,
                                                        [3] its ticks, [4] channel B traps (VDP2, SCU), [5] channel A
                                                        (VDP1), [6] ticks, [7] traps at places not kept, [8] traps
                                                        without a match flag, [9] started, [10] the first trap's
-                                                       frame, [11] timings dropped (the FRC cleared meanwhile) */
+                                                       frame, [11] timings dropped (the FRC cleared meanwhile),
+                                                       [12] traps timed (those sent to the full entry aren't) */
 u32         mon_mpc[MPC_N * 2];                     /* meas_fast: PC, its traps (entry PC >> 1 & 255) */
 static u32  ms_max, ms_max_at, ms_tmax, ms_busy;
 static u32  ms_hist[8];
 static u32  dl_cd;                                  /* after a desktop load: CD block accesses still to note (see dl_note) */
 
-static int meas_on(void)
+static int meas_on(void)                            /* (the frames after the reset button too: recorded in the shadow) */
 {
-    return MEAS && !watch_on && !rec_on && !ubc_step && !(auto_slot && auto_vec) && !dl_cd;
+    return MEAS && !watch_on && !ubc_step && !(auto_slot && auto_vec) && !dl_cd;
 }
 
 /* from meas_fast (crt.S), the first trap in a new frame: the last one's
@@ -1406,30 +3028,50 @@ static u32 __attribute__((unused)) loop_exit(const u32 *r, u32 pc, int *cls)    
 
 static void meas_snap(volatile u32 *m)
 {
-    u32 used[MPC_N / 32];
+    u32 used[MPC_N / 32], hist[8], n = mon_mf[2], max = ms_max, max_at = ms_max_at, tmax = ms_tmax, busy = ms_busy;
+    u32 listed = 0;
     int i, k;
 
+    for (i = 0; i < 8; i++)
+        hist[i] = ms_hist[i];
+    if (n)                                          /* the stop's frame so far, as if it ended (mon_mf_frame_end; the game's
+                                                       own numbers left alone: the frame goes on) */
+    {
+        busy++;
+        if (n > max)
+        {
+            max = n;
+            max_at = mon_mf[1];
+        }
+        if (mon_mf[3] > tmax)
+            tmax = mon_mf[3];
+        for (k = 1; k < 7 && n >= (1u << (k + 2)); k++)
+            ;
+        hist[k]++;
+    }
     m[0] = mon_frames;
     m[1] = mon_mf[10];
     m[2] = 0;                                       /* (the fast path doesn't tell VDP2 from the SCU: */
     m[3] = 0;                                       /* both are channel B, counted as not known) */
     m[4] = mon_mf[5];
     m[5] = mon_mf[4];
-    m[6] = ms_max;
-    m[7] = ms_max_at;
-    m[8] = ms_tmax;
+    m[6] = max;
+    m[7] = max_at;
+    m[8] = tmax;
     m[9] = mon_mf[6];
     m[10] = R8(0xFFFFFE16u);                        /* TCR: the FRT's clock */
-    m[11] = ms_busy;
-    m[12] = mon_mf[7];
-    m[13] = (u32)meas_on() | (mon_mf[9] ? 2u : 0u) | 4u;    /* 4: counted by meas_fast (0.93) */
+    m[11] = busy;
+    m[13] = (u32)meas_on() | (mon_mf[9] ? 2u : 0u) | 4u | 8u;   /* 4: counted by meas_fast (0.93); 8: 0.95 (traps
+                                                                   timed, the places' capture, [12] all the rest) */
     for (i = 0; i < 8; i++)
-        m[14 + i] = ms_hist[i];
+        m[14 + i] = hist[i];
     for (i = 0; i < MPC_N / 32; i++)
         used[i] = 0;
     for (i = 0; i < MEAS_PCS; i++)                  /* the 32 busiest places */
     {
         int best = -1;
+        u32 pc, how;
+        const cap_t *e;
 
         for (k = 0; k < MPC_N; k++)
             if (mon_mpc[k * 2] && !(used[k >> 5] & (1u << (k & 31))) &&
@@ -1440,15 +3082,20 @@ static void meas_snap(volatile u32 *m)
         if (best < 0)
             continue;
         used[best >> 5] |= 1u << (best & 31);
-        m[22 + i] = mon_mpc[best * 2];
-        m[54 + i] = (mon_mpc[best * 2 + 1] & 0x3FFFFFFFu) | (mon_mpc[best * 2] >= 0x80000000u ? 0u : 3u << 30);
+        pc = mon_mpc[best * 2];
+        e = &mon_capt[(pc >> 1) & (CAP_N - 1)];     /* (the same hash) */
+        how = e->pc != pc ? 0u : e->kind == 3 ? 3u : e->kind ? 1u : 2u;
+        m[22 + i] = pc;
+        m[54 + i] = (mon_mpc[best * 2 + 1] & 0x3FFFFFFFu) | how << 30;
+        listed += mon_mpc[best * 2 + 1];
     }
+    m[12] = mon_mf[4] + mon_mf[5] - listed;         /* traps elsewhere: the other places, and those not kept */
     m[86] = mon_mf[8];
-    m[87] = 0;
+    m[87] = mon_mf[12];
     m[88] = 0;
     m[89] = 0;
     m[90] = mon_mf[11];
-    m[91] = mon_mf[2];                              /* traps in the frame of the stop, so far */
+    m[91] = n;                                      /* traps in the frame of the stop, so far */
 }
 
 /* From ubr_entry (crt.S), before anything else: a trap for a VDP2 register
@@ -1460,6 +3107,8 @@ int mon_rec_fast(const u32 *r, u32 pc)
     memo_t *d;
     u16 brcr = R16(0xFFFFFF78u);                    /* BRCR */
 
+    if (mon_mf[0] || mon_nmi)
+        return 0;                                   /* (the capture: cap_learn; the reset button waiting: taken there) */
     if (dl_cd && !rec_on)
         return 0;                                   /* (a CD block access: noted by mon_main) */
     if (mon_busy || !(rec_on || rec_bg) || watch_on || ubc_step || !(brcr & 0x0080) || (pc & 1) || (nrec_writes & 63) == 63)
@@ -1470,7 +3119,7 @@ int mon_rec_fast(const u32 *r, u32 pc)
     d = memo_find(pc);
     if (!d)
         return 0;
-    rec_record = !rec_on && !trap_late(pc);
+    rec_record = !rec_on && !trap_late(pc, r[19]);  /* (r[19]: PR) */
     if (d->s && !rec_apply(d, r, r[16]))
     {
         rec_record = 0;
@@ -1484,9 +3133,14 @@ int mon_rec_fast(const u32 *r, u32 pc)
     return 1;
 }
 
+static int cap_has(u32 k)                           /* the shadow has VDP2 register k (word index; not the status ones) */
+{
+    return k < N_VREGS && mon_capw[k] && (k < 2 || k > 5);
+}
+
 static int reg_known(u32 k)                         /* the game's value of VDP2 register k (word index) is known */
 {
-    return k == 0 || k == 7 || vreadable > 0 || (rec_have[k >> 5] & (1u << (k & 31))) || src_of[k];
+    return k == 0 || k == 7 || vreadable > 0 || cap_has(k) || (rec_have[k >> 5] & (1u << (k & 31))) || src_of[k];
 }
 
 static int nsrc(void)
@@ -1512,7 +3166,9 @@ static void sreg_count(int *nr, int *nm, int *ng, u16 *g)
 
         if (!sreg_on[i] || k == 7)
             continue;
-        if (src_of[k] && !(rec_win[k >> 5] & (1u << (k & 31))))
+        if (cap_has(k))                             /* (the shadow: over the rest, see cap_merge) */
+            (*nr)++;
+        else if (src_of[k] && !(rec_win[k >> 5] & (1u << (k & 31))))
             (*nm)++;
         else if (rec_have[k >> 5] & (1u << (k & 31)))
             (*nr)++;
@@ -1527,29 +3183,36 @@ static void sreg_count(int *nr, int *nm, int *ng, u16 *g)
 
 /* The capture's shadow: every VDP2 register the game wrote since its start
    (not the status ones) beats the old ways (the frames after the reset
-   button, the game's RAM, its copy, a guess); where they differ, the old
-   value is kept for DEBUG.LOG. Marked recorded, so the screen puts them back. */
-static void cap_merge(void)
+   button, the game's RAM, its copy, a guess). diff (the screen just up):
+   where they differ, the old value kept for DEBUG.LOG; else (the screen
+   stayed up through a step) only what the step wrote comes over. The old
+   ways' own records are left as they are (reg_known, sreg_count and
+   screen_off look at the shadow itself). */
+static void cap_merge(int diff)
 {
-    int i;
+    u32 i;
 
-    ncap_diff = 0;
+    if (diff)
+        ncap_diff = 0;
     mon_cap[7] = 0;
     for (i = 0; i < N_VREGS; i++)
-        if (mon_capw[i] && (i < 2 || i > 5))
+        if (cap_has(i))
         {
-            if (vregs[i] != mon_capv[i] && ncap_diff < 64)
-                cap_diff[ncap_diff++] = 0x80000000u | (u32)i * 2u << 16 | vregs[i];
+            if (diff && vregs[i] != mon_capv[i] && ncap_diff < 64)
+                cap_diff[ncap_diff++] = 0x80000000u | i * 2u << 16 | vregs[i];
             vregs[i] = mon_capv[i];
-            rec[i] = mon_capv[i];
-            if (!(rec_have[i >> 5] & (1u << (i & 31))))
-            {
-                rec_have[i >> 5] |= 1u << (i & 31);
-                nrec++;
-            }
-            rec_win[i >> 5] |= 1u << (i & 31);
             mon_cap[7]++;
         }
+}
+
+static int cap_any(void)                            /* the shadow has a register */
+{
+    u32 i;
+
+    for (i = 0; i < N_VREGS; i++)
+        if (cap_has(i))
+            return 1;
+    return 0;
 }
 
 static void screen_on(void)
@@ -1572,7 +3235,7 @@ static void screen_on(void)
                 if (src_of[i] && !(rec_win[i >> 5] & (1u << (i & 31))))
                     vregs[i] = R16(src_of[i]);      /* not written in the last frames: the game's value now, where it copies it from */
             }
-        cap_merge();                                /* the capture's shadow over all of that */
+        cap_merge(1);                               /* the capture's shadow over all of that */
         for (i = 0x78 / 2; i <= 0x7C / 2; i += 2)   /* NBG0's zoom guessed as 0 (never set so: no copy of it): 1.0, as most games have it */
             if (!reg_known(i) && !reg_known(i + 1) && vregs[i] == 0 && vregs[i + 1] == 0)
                 vregs[i] = 1;
@@ -1597,7 +3260,9 @@ static void screen_on(void)
         SMPC_IREG(0) = 0x40;                        /* the game's own pad read, if one was going on: ended */
         screen_up = 1;
     }
-    x0 = clock ? 3 : 1;                             /* the 38 columns in the middle of 40 (320 dots) or 44 (352) */
+    else                                            /* up through a step: a register it wrote, from the shadow, put back */
+        cap_merge(0);                               /* at screen_off (the screen's own set again below) */
+    x0 = clock ? 3 : 1;                            /* the 38 columns in the middle of 40 (320 dots) or 44 (352) */
     screen_regs();
     if (vreadable < 0)
     {
@@ -1625,7 +3290,8 @@ static void screen_off(void)
         R16(VRAM + SAVE_OFF + i * 2) = save_vram[i];
     for (i = 0; i < CRAM_LEN / 2; i++)
         R16(0x25F00000u + CRAM_OFF + i * 2) = save_cram[i];
-    if (vreadable > 0 || vcopy || nrec || nsrc())   /* the game's own values back, only where the screen wrote; the mode last */
+    if (vreadable > 0 || vcopy || nrec || nsrc() || cap_any())  /* the game's own values back, only where the screen wrote;
+                                                                   the mode last */
     {
         for (i = 0; i < (u32)N_SREGS; i++)
             if (sreg_on[i])
@@ -1701,7 +3367,7 @@ static void cd_rec(const frame_t *f)
     for (k = 1; k <= 6; k++)
     {
         s = f->pc - k * 2;
-        if (!rec_decode(s, CODE(s), s + 2, f->pc, f->pc, f->pc, &d))
+        if (!rec_decode(s, CODE(s), s + 2, f->pc, f->pc, f->pc, 1, &d))
             continue;
         a = (d.base < 16 ? f->r[(int)d.base] : f->gbr) - (u32)d.delta + d.x + (d.xreg >= 0 ? f->r[0] : 0u);
         v = f->r[(int)d.vreg] & 0xFFFFu;
@@ -2068,16 +3734,8 @@ static int next_pcs(const frame_t *f, u32 pc, u32 *out)
     return 1;
 }
 
-/* ---- breakpoints, steps, the watchpoint ---- */
+/* ---- breakpoints, steps, the watchpoint (their tables: before real_code) ---- */
 
-#define MAX_BP      8
-
-static u32  bp[MAX_BP], start_bp;
-static u16  bp_old[MAX_BP];
-static int  nbp, bps_in;
-static u32  tmp[2];
-static u16  tmp_old[2];
-static int  ntmp;
 static int  mode;                                   /* what the temporary breakpoints are for */
 enum { M_NONE, M_STEP, M_PASS };                     /* M_PASS: past a breakpoint, then on without stopping */
 static u32  watch;
@@ -2095,6 +3753,7 @@ static void ubc_apply(void)
 {
     u16 brcr = 0x1000;
 
+    mon_arm_b = 0;
     if (ubc_step)                                   /* channel A: after the instruction at ubc_step_pc */
     {
         BARA = ubc_step_pc;
@@ -2116,11 +3775,15 @@ static void ubc_apply(void)
         BAMRB = 0x200601FFu;                        /* 0x25F8, 0x25FA, 0x25FC, 0x25FE (and 0x05..), the first 0x200 bytes */
         BBRB = 0x0068;
     }
-    else if (watch_on)                              /* channel B: a CPU write in the 8 bytes at watch */
+    else if (watch_on)                              /* channel B: a CPU write in the 8 bytes at watch, armed by crt.S's
+                                                       way out after its own writes to the game's stack (mon_arm_b:
+                                                       on the game's 16 bytes below its stack pointer they'd match,
+                                                       and the game stop at once again at its PC) */
     {
         BARB = watch;
         BAMRB = 7;
-        BBRB = 0x0068;
+        BBRB = 0;
+        mon_arm_b = 0x0068;
     }
     else if (rec_on || rec_bg)                      /* or: any CPU write to the VDP2 registers, recorded */
     {
@@ -2146,9 +3809,9 @@ static void ubc_apply(void)
         BBRB = 0;
     mon_bg_on = !watch_on && !rec_on && rec_bg;     /* (vbi_entry turns it off for the VBLANK handler, vbi_exit on) */
     mon_mf[0] = (u32)meas_on();                     /* (ubr_entry: the trap count's traps to meas_fast) */
-    if (MEAS && cap_was_on && !meas_on() && !rec_on)
+    if (MEAS && cap_was_on && !meas_on())
         mon_cap[6]++;                               /* the capture paused (a watch, a step in ROM): writes may be missed */
-    cap_was_on = meas_on() || rec_on;
+    cap_was_on = meas_on();
     BRCR = brcr;
 }
 
@@ -2156,6 +3819,7 @@ static void ubc_off(void)
 {
     mon_mf[0] = 0;
     mon_bg_on = 0;
+    mon_arm_b = 0;
     BBRA = 0;
     BBRB = 0;
     BRCR = 0;
@@ -2192,7 +3856,8 @@ static void bps_remove(void)
     if (!bps_in)
         return;
     for (i = nbp - 1; i >= 0; i--)
-        CODE(bp[i]) = bp_old[i];
+        if (CODE(bp[i]) == BP_OP)                   /* (else the game loaded other code there: left alone) */
+            CODE(bp[i]) = bp_old[i];
     bps_in = 0;
 }
 
@@ -2202,7 +3867,8 @@ static int tmps_remove(u32 pc)                      /* 1 if the game stopped on 
 
     for (i = ntmp - 1; i >= 0; i--)
     {
-        CODE(tmp[i]) = tmp_old[i];
+        if (CODE(tmp[i]) == BP_OP)
+            CODE(tmp[i]) = tmp_old[i];
         if (tmp[i] == pc)
             hit = 1;
     }
@@ -2239,6 +3905,10 @@ static void step_arm(const frame_t *f, int m)
 
     mode = m;
     ntmp = 0;
+    step_from = f->pc;                              /* (step_record: a store it runs, recorded) */
+    step_nn = k;
+    for (i = 0; i < k; i++)
+        step_nx[i] = nx[i];
     for (i = 0; i < k; i++)
         if (!patchable(nx[i]))
         {
@@ -2313,7 +3983,7 @@ static void draw(const frame_t *f)
     {
         if (vreadable > 0)
             p = s_cpy(b, "VDP2 REGISTERS: READ BACK");
-        else if (nrec_writes || nsrc())             /* the screen's registers: recorded, from the game's RAM, guessed */
+        else if (nrec_writes || nsrc() || cap_any())    /* the screen's registers: recorded, from the game's RAM, guessed */
         {
             int nr, nm, ng;
 
@@ -2903,7 +4573,10 @@ static void snapshot(const frame_t *f)
         if (mon_capw[i])
             s->cap_w[i >> 5] |= 1u << (i & 31);
     for (i = 0; i < 8; i++)
+    {
         s->cap_n[i] = mon_cap[i];
+        s->cap_x[i] = mon_cap[8 + i];
+    }
     for (i = 0; i < 64; i++)
         s->cap_diff[i] = i < ncap_diff ? cap_diff[i] : 0;
     s->slave[4] = sj_mbox ?R32((sj_mbox & 0x07FFFFFFu) | 0x20000000u) : 0;
@@ -2957,16 +4630,55 @@ void mon_install(u32 vbr)
         auto_vec = vbr + 0x100;
         mon_rec_frames = AUTO_FRAMES;
     }
+    cap_was_on = MEAS;                              /* (the game's start: a capture off from it, a desktop load waiting,
+                                                       is a pause, mon_cap[6]) */
     ubc_apply();
+}
+
+/* The BIOS's interrupt dispatcher in RAM (each vector's entry from
+   0x06000840: mov.l r0,@-r15; bra; mov #vector,r0; then this common code):
+   it pushes r1, r2, r3, the BIOS's IMS copy (0x06000348), r4-r7, PR, GBR,
+   writes IMS, calls the game's handler, pops them, raises the level to 15,
+   writes IMS back (from the copy it puts back) and returns with rte. The
+   user break is level 15: that last write's trap is held until the rte and
+   taken at the PC the interrupt came at, with nothing of the game's to
+   record, the dispatcher's frame just below the game's stack pointer (the
+   registers it popped). crt.S (ubr_entry) tells it by that frame and skips
+   it (mon_cap[14]) when mon_cap[15] says the code here is the BIOS's,
+   also under an interrupt nested in its tail (0x0600092A .. 0x0600093C,
+   the nested frame over the words already popped: only the whole ones
+   compared), and spoils the frame's r3 word so it is taken once. */
+static const u16 disp_code[45] =
+{
+    0x2F16, 0xD118, 0x2F26, 0x6212, 0x2F36, 0x2F26, 0x2F46, 0xD317, 0x2F56, 0x4008, 0x033E, 0xD514, 0x6433, 0x4329,
+    0x430E, 0x644F, 0x224B, 0x2122, 0x2522, 0xD313, 0x2F66, 0x063E, 0x2F76, 0x4F22, 0x460B, 0x4F13, 0x4F17, 0x4F26,
+    0x67F6, 0x9011, 0x66F6, 0xD309, 0x65F6, 0xD109, 0x64F6, 0x62F6, 0x400E, 0x2322, 0x63F6, 0x2122, 0x62F6, 0x61F6,
+    0x60F6, 0x002B, 0x0009                          /* 0x060008F4 .. its rte's slot at 0x0600094C */
+};
+
+static int disp_known(void)
+{
+    int i;
+
+    if (!readable(0x06000840u) || !readable(0x0600095Cu) || real_code(0x06000840u) != 0x2F06 ||
+        R16(0x06000954u) != 0x00F0 || R32(0x06000958u) != 0x06000348u || R32(0x0600095Cu) != 0x25FE00A0u)
+        return 0;                                   /* (its literals: level 15, the IMS copy, IMS) */
+    for (i = 0; i < 45; i++)
+        if (real_code(0x060008F4u + (u32)i * 2) != disp_code[i])
+            return 0;
+    return 1;
 }
 
 /* The game's VBLANK-IN handler (vector 0x40) run through vbi_entry (crt.S)
    at interrupt level 14, so the VDP2 register writes it makes can be trapped
-   as they happen: put back in place whenever the game sets its own. */
+   as they happen: put back in place whenever the game sets its own. (The
+   BIOS's dispatcher looked at here too, at the start and each entry;
+   mon_stop looks again as a stop ends, after a state load.) */
 static void vbi_hook(u32 vbr)
 {
     u32 v;
 
+    mon_cap[15] = (u32)disp_known();
     if (!readable(vbr + 0x100) || (vbr & 3))
         return;
     v = R32(vbr + 0x100);
@@ -2975,8 +4687,11 @@ static void vbi_hook(u32 vbr)
        SR in the top half, SCU mask bits ORed in below) before it calls the
        game. VBLANK-IN is 00F0FFFF there: level 15, every SCU interrupt
        masked. 00E0FFFF is level 14 with still every SCU interrupt masked. */
-    if (v == 0x06000840u && CODE(0x06000840u) == 0x2F06 && CODE(0x06000844u) == 0xE040 &&
+    if ((v == 0x06000840u || (v == (u32)vbi_entry && mon_game_vbi == 0x06000840u)) &&
+        CODE(0x06000840u) == 0x2F06 && CODE(0x06000844u) == 0xE040 &&
         CODE(0x060008F4u) == 0x2F16 && R32(0x06000960u) == 0x06000980u)
+                                                    /* (hooked already: set back to 15 since, put right again; until
+                                                       then its traps counted as held, crt.S) */
     {
         u32 e = R32(0x06000A80u);
 
@@ -2989,24 +4704,234 @@ static void vbi_hook(u32 vbr)
     R32(vbr + 0x100) = (u32)vbi_entry;
 }
 
-/* from crt.S, with the game's state in f */
-void mon_main(frame_t *f)
+/* ---- the reset button while the debugger runs ---- */
+
+extern const u16 mon_exit_pop[], mon_exit_last[];   /* crt.S: the way out once mon_busy is cleared, up to its rte */
+extern const u16 mon_vbi_pop[];                     /* crt.S: vbi_entry's (and vbi_exit's) end from its mon_nmi test on
+                                                       (mon_nmi already read): tst, bf, then the pops and rte as
+                                                       mon_exit_last's */
+extern const u16 mon_mf_tail[], mon_mf_rte[];       /* crt.S: meas_fast's end from its mon_nmi test (the value already
+                                                       loaded) up to its rte */
+
+static int in_debugger(u32 a)                       /* the debugger's own code and data (crt.S's test: cached or not) */
+{
+    a &= 0x1FFFFFFFu;
+    return a >= 0x02360000u && a < ((u32)mon_bss_end & 0x1FFFFFFFu);
+}
+
+/* The reset button's NMI sets DMAOR's NMIF, which halts the CPU's DMA: a
+   transfer under way stopped where it was, and a game that waits for it
+   (Virtua Fighter 2, in its VBLANK handler and its main loop) hung in the
+   frames run after the button, and stopped there every time. NMIF cleared
+   (read as 1, then 0): the transfer goes on. */
+static void nmif_clear(void)
+{
+    u32 d = R32(0xFFFFFFB0u);
+
+    if (d & 2u)
+        R32(0xFFFFFFB0u) = d & ~2u;
+}
+
+static void nmi_drop(void)                          /* the reset button pressed on a stop's screen: not another stop */
+{
+    nmif_clear();
+    mon_nmi = 0;
+}
+
+/* The reset button came on the way out (crt.S, _mon_exit_pop up to its
+   rte), mon_busy already cleared, or in vbi_entry's end from its mon_nmi
+   test on (mon_nmi already read; its tst and bf, then the pops as
+   _mon_exit_last's, the stack the same): that way out finished on f first
+   (the game's r1, r0, PC and SR from its stack), so it's taken at the
+   game's PC. */
+static void exit_unwind(frame_t *f)
+{
+    u32 p = f->pc & 0x1FFFFFFFu, pop = (u32)mon_exit_pop & 0x1FFFFFFFu, last = (u32)mon_exit_last & 0x1FFFFFFFu;
+    u32 vpop = (u32)mon_vbi_pop & 0x1FFFFFFFu, sp = f->r[15];
+
+    if (p >= vpop && p <= vpop + 8)
+        p = last + (p < vpop + 4 ? 0u : p - vpop - 4);
+    if (p < pop || p > last + 4)
+        return;
+    if (p <= last)                                  /* the stack: r1, r0, PC, SR */
+    {
+        f->r[1] = R32(sp);
+        sp += 4;
+    }
+    if (p <= last + 2)                              /* r0, PC, SR (r1 popped) */
+    {
+        f->r[0] = R32(sp);
+        sp += 4;
+    }
+    f->pc = R32(sp);                                /* PC, SR: the rte's */
+    f->sr = R32(sp + 4);
+    f->r[15] = sp + 8;
+}
+
+/* The reset button came in meas_fast's last instructions (crt.S,
+   _mon_mf_tail up to its rte), from its mon_nmi test on (the value already
+   loaded): that end finished on f first (r1-r14 from R[], r0 from its
+   push, then the rte's PC and SR), so it's taken at the game's PC. */
+static void mf_unwind(frame_t *f)
+{
+    u32 p = f->pc & 0x1FFFFFFFu, a = (u32)mon_mf_tail & 0x1FFFFFFFu, b = (u32)mon_mf_rte & 0x1FFFFFFFu;
+    u32 sp = f->r[15];
+    int k;
+
+    if (p < a || p > b || b - a != 36)              /* (tst, bf, then mf_restore: 16 instructions) */
+        return;
+    if (p < b - 2)                                  /* the stack: R[0..15], GBR, the pushed r0, PC, SR */
+    {
+        for (k = 1; k <= 14; k++)
+            f->r[k] = R32(sp + (u32)k * 4);
+        sp += 68;
+    }
+    if (p < b)                                      /* the pushed r0, PC, SR */
+    {
+        f->r[0] = R32(sp);
+        sp += 4;
+    }
+    f->pc = R32(sp);
+    f->sr = R32(sp + 4);
+    f->r[15] = sp + 8;
+}
+
+/* A capture trap came inside this entry (crt.S: mon_self, the stack
+   pointer where it came, after the exception's PC and SR and maybe r0 and
+   r1: in this entry's first instructions, not in one nested in it from a
+   game interrupt, which leaves it): 1, its store recorded from the
+   registers here. (A game interrupt taken in those first instructions,
+   whose handler's last store traps after its rte, back in them, comes with
+   the same stack pointer: taken as this entry's, a gap.) With the watch on
+   (the capture off: crt.S doesn't count it in mon_cap[9], nor an older note
+   it writes over) it was the watch's break, a write the game made just
+   before this exception, its flag cleared in crt.S: *brcr gets it back (a
+   watch stop), 0; but not on the 16 bytes below the game's stack pointer,
+   where this entry wrote (PC, SR, r0, r1: own_push). With neither the
+   capture nor the watch (a desktop load's vector watch, a step in ROM): 0,
+   nothing, unless the reset button's frames trap the VDP2 registers. */
+static int own_push(u32 s)                          /* the watch on the 16 bytes below the game's stack pointer s, where an
+                                                       entry writes before it can turn the watch off */
+{
+    u32 w = watch & ~7u;
+
+    return w < s && w + 8 > s - 16;
+}
+
+static int self_take(const frame_t *f, u16 *brcr)
+{
+    u32 s = f->r[15];
+
+    if (!mon_self || mon_self + 8 > s || mon_self + 16 < s)
+        return 0;
+    mon_self = 0;
+    if (watch_on)
+    {
+        if (!own_push(s))
+            *brcr |= 0x0080;
+        return 0;
+    }
+    return mon_mf[0] || rec_on || rec_bg;           /* channel B on the VDP2 registers: the capture, or with it off the
+                                                       reset button's frames (a step in ROM pending): its store recorded
+                                                       below; else a desktop load's vector watch, a ROM step's break:
+                                                       nothing, not counted */
+}
+
+/* the watch on the 16 bytes below the game's stack pointer: its flag at an
+   entry came from the entry's own writes there (the exception's PC and SR,
+   crt.S's r0 and r1, before it turns the watch off: own_push; with the
+   game's interrupts masked the trap was held, so no self trap took it):
+   cleared, the stop what the entry was (a breakpoint, a step) and not a
+   WATCH stop; not at the watch's own break (a user break with no step's
+   flag: the game's write). A game write there, below its own stack
+   pointer, is lost. */
+static u16 step_own(const frame_t *f, u16 brcr)
+{
+    if (watch_on && own_push(f->r[15]) && (f->type != 12 || (ubc_step && (brcr & 0x8000))))
+        brcr &= (u16)~0x0080u;
+    return brcr;
+}
+
+/* an entry not a capture trap's with a capture trap's match flag set: it
+   was held (the game's interrupts masked before), and ubc_off's clear may
+   drop it: counted (a trap that came in the entry's first instructions had
+   its flags cleared there, crt.S: one still set is another trap) */
+static void held_count(const frame_t *f, u16 brcr)
+{
+    if (f->type != 12 && meas_on() && (brcr & 0x8080))
+        mon_cap[11]++;
+}
+
+/* the store a trap that came inside this entry (self) came from: a step's
+   (was_tmp; its instruction no store, an ldc or rte letting a held one in,
+   from anywhere: counted), else worked out at the PC */
+static void stop_record(const frame_t *f, int was_tmp, int self)
+{
+    if (was_tmp)
+    {
+        if (!step_record(f) && self)
+            mon_cap[3]++;
+    }
+    else if (self)
+        self_record(f, f->pc, 0);
+}
+
+static void self_drop(u32 cap_on)                   /* stopping: a trap inside an entry this stop came in (nested in its
+                                                       first instructions), never recorded: counted (as crt.S, only
+                                                       with the capture on: else a note is no capture trap) */
+{
+    if (mon_self && cap_on)
+        mon_cap[3]++;
+    mon_self = 0;
+}
+
+/* the game reached the store breakpoint i at f->pc: a store just before it
+   whose trap came in this entry recorded first (self: its sbp_put may move
+   this one in the table, or put it out: then the game runs its store
+   itself), then this one */
+static void sbp_take(frame_t *f, int i, int self)
+{
+    if (self)
+    {
+        self_record(f, f->pc, 1);
+        i = sbp_find(f->pc);
+    }
+    if (i >= 0)
+        sbp_hit(f, i);
+}
+
+/* one exception (mon_main) */
+static void mon_stop(frame_t *f)
 {
     u16 brcr = BRCR;
-    int was_tmp, was_bp;
+    u32 cap_on = mon_mf[0];                         /* the capture as crt.S saw it (ubc_off clears it) */
+    int was_tmp, was_bp, self, wh, i;
 
-    mon_busy = 1;
+    if (f->type == 11)                              /* the reset button */
     {
-        /* The reset button's NMI sets DMAOR's NMIF, which halts the CPU's
-           DMA: a transfer under way stopped where it was, and a game that
-           waits for it (Virtua Fighter 2, in its VBLANK handler and its main
-           loop) hung in the frames run after the button, and stopped there
-           every time. NMIF cleared (read as 1, then 0): the transfer goes on. */
-        u32 d = R32(0xFFFFFFB0u);
-
-        if (d & 2u)
-            R32(0xFFFFFFB0u) = d & ~2u;
+        exit_unwind(f);
+        mf_unwind(f);
+        if (in_debugger(f->pc))
+        {                                           /* in the debugger's own code (meas_fast, an entry before it set
+                                                       mon_busy): taken once that's done (mon_nmi: meas_fast's end,
+                                                       the way out, mon_main) */
+            mon_nmi = 11;
+            return;
+        }
+        mon_nmi = 0;
     }
+    if (f->type == 13 && in_debugger(f->pc))
+    {                                               /* the reset button's frames ended in one of the debugger's entries
+                                                       (VBLANK-IN before it raised the interrupt level): the game's
+                                                       VBLANK handler, the entry on after it, the stop at the next */
+        vbi_into(f);
+        mon_rec_frames = 1;
+        return;
+    }
+    self = self_take(f, &brcr);                     /* a capture trap came inside this entry: its store recorded below */
+    held_count(f, brcr);
+    brcr = step_own(f, brcr);
+    wh = watch_on && (brcr & 0x0080);               /* the watch's address written */
     ubc_off();
     vbi_hook(f->vbr);
     if (f->type == 12 && dl_cd && !rec_on && !watch_on && !(ubc_step && (brcr & 0x8000)))
@@ -3016,7 +4941,6 @@ void mon_main(frame_t *f)
         dl_cdlast = f->pc;
         cd_rec(f);
         ubc_apply();
-        mon_busy = 0;
         return;
     }
     if (f->type == 13 && auto_slot && !rec_on && auto_wait < AUTO_WAIT && !cd_quiet())
@@ -3025,7 +4949,6 @@ void mon_main(frame_t *f)
         vbi_into(f);
         mon_rec_frames = 1;
         ubc_apply();
-        mon_busy = 0;
         return;
     }
     if (dl_on && f->type != 12 && !(f->type == 4 && own_trap(f->pc)))  /* after a load from the desktop: a note in
@@ -3043,43 +4966,40 @@ void mon_main(frame_t *f)
             if (++dl_beat > 3)
                 dl_beat = 0;
             ubc_apply();
-            mon_busy = 0;
             return;
         }
     }
     if (f->type == 12 && auto_slot && !watch_on && !rec_on && !ubc_step && (brcr & 0x0080))
     {                                               /* the game set its VBLANK vector: hooked again above, on */
         ubc_apply();
-        mon_busy = 0;
         return;
     }
     if (f->type == 12 && meas_on())
     {                                               /* (a capture trap meas_fast didn't take: learnt, on) */
-        cap_learn(f);
+        cap_learn(f, mon_trap_flags);
         ubc_apply();
-        mon_busy = 0;
+        return;
+    }
+    if (f->type == 12 && !(brcr & 0x8080) && !watch_on && !ubc_step)
+    {                                               /* no match flag: a write right after another, whose trap was taken
+                                                       (0.94 stopped there as USER BREAK, as in the frames after the
+                                                       reset button with the capture off), on */
+        ubc_apply();
         return;
     }
     if (f->type == 11 && auto_slot)                 /* the reset button before the load from the desktop: no load */
         auto_slot = 0;
-    if (f->type == 4 && (rec_on || meas_on()))      /* a store breakpoint: recorded, done, and on */
+    if (f->type == 4 && (i = sbp_find(f->pc)) >= 0) /* a store breakpoint: recorded, done, and on */
     {
-        int i = sbp_find(f->pc);
-
-        if (i >= 0)
-        {
-            sbp_hit(f, i);
-            ubc_apply();
-            mon_busy = 0;
-            return;
-        }
+        sbp_take(f, i, self);
+        ubc_apply();
+        return;
     }
     if (f->type == 11 && !rec_on && mon_game_vbi && (f->vbr & 3) == 0 && readable(f->vbr + 0x100) &&
         R32(f->vbr + 0x100) == (u32)vbi_entry)
     {
         rec_start();                                /* the reset button: the VDP2 writes recorded for a few frames, then the stop */
         ubc_apply();
-        mon_busy = 0;
         return;
     }
     if (f->type == 13)                              /* those frames are over (vbi_entry, at the next VBLANK-IN) */
@@ -3096,13 +5016,13 @@ void mon_main(frame_t *f)
     }
     if (f->type == 12 && (brcr & 0x0080) && !watch_on && (rec_on || rec_bg))    /* the game wrote a VDP2 register: noted, and on */
     {
-        int found, i;
+        int found;
 
-        rec_record = !rec_on && !trap_late(f->pc);  /* (background: the replay records) */
+        rec_record = !rec_on && !trap_late(f->pc, f->pr);   /* (background: the replay records) */
         found = rec_trap(f);
         rec_record = 0;
         if (rec_on)
-            sbp_plant(f->pc);                       /* after the reset button the store breakpoints take it: exact, and where from */
+            sbp_plant(f);                           /* after the reset button the store breakpoints take it: exact, and where from */
         for (i = 0; i < nrec_pc && rec_pc[i] != (f->pc | (u32)found); i++)
             ;
         if (i == nrec_pc && nrec_pc < 8)
@@ -3115,7 +5035,6 @@ void mon_main(frame_t *f)
             ubc_apply();
             if (off && mon_bg_on)
                 BBRB = 0;                           /* the rest of this VBLANK handler */
-            mon_busy = 0;
             return;
         }
     }
@@ -3129,19 +5048,23 @@ void mon_main(frame_t *f)
     if (f->type == 12 && ubc_step && (brcr & 0x8000))
         was_tmp = 1;
     ubc_step = 0;
-    if (mode == M_PASS && was_tmp)                  /* past the breakpoint: on, without stopping */
+    stop_record(f, was_tmp, self);                  /* a store the step ran (its trap, if any, came in its entry) */
+    if (mode == M_PASS && was_tmp && !wh)           /* past the breakpoint: on, without stopping (not past a
+                                                       watch's write) */
     {
         mode = M_NONE;
         bps_insert();
         ubc_apply();
-        mon_busy = 0;
         return;
     }
     rec_end();                                      /* stopping: no more recording, the store breakpoints out */
+    self_drop(cap_on);
     if (f->type == 13 && auto_slot)
         why = "LOAD FROM THE DESKTOP";
     else if (f->type == 11 || f->type == 13)
         why = "RESET BUTTON";
+    else if (wh && (was_tmp || was_bp))             /* (its write just before the step's or the breakpoint's stop) */
+        why = "WATCH: WRITE";
     else if (f->type == 4 && was_tmp)
         why = "STEP";
     else if (f->type == 4 && f->pc == start_bp)
@@ -3165,8 +5088,7 @@ void mon_main(frame_t *f)
     mode = M_NONE;
     if (f->pc == start_bp && start_bp)              /* the start breakpoint is used once */
     {
-        int i = bp_find(start_bp);
-
+        i = bp_find(start_bp);
         if (i >= 0)
         {
             for (; i < nbp - 1; i++)
@@ -3213,17 +5135,20 @@ void mon_main(frame_t *f)
             dl_notes = 0;
             dl_beat = 1;
             mon_rec_frames = dl_wait[0];
-            dl_cd = !st_cdst_on;                    /* and the game's CD commands kept (cd_rec), unless the whole
+            dl_cd = !MEAS && !st_cdst_on;           /* and the game's CD commands kept (cd_rec), unless the whole
                                                        drive came back (CDST): each is a trap through the full entry,
                                                        and Metal Slug's (~20 a frame while its helicopter's sprites
-                                                       came from the CD buffer) slowed it to a crawl in 0.91 */
+                                                       came from the CD buffer) slowed it to a crawl in 0.91. Not
+                                                       with the capture, which it turned off for good (CDST, 0.92
+                                                       on, fixed what the trace was for) */
             CDR[0] = 0;
             dl_cdn = 0;
             dl_cdlast = 0;
             screen_off();
             bps_insert();
+            mon_cap[15] = (u32)disp_known();        /* (the state may have brought other code there) */
+            nmi_drop();
             ubc_apply();
-            mon_busy = 0;
             return;
         }
         s_cpy(msg, e);
@@ -3239,6 +5164,26 @@ void mon_main(frame_t *f)
         else
             bps_insert();
     }
+    mon_cap[15] = (u32)disp_known();                /* (after a state load, a memory edit: looked at again) */
+    nmi_drop();
     ubc_apply();
-    mon_busy = 0;
+}
+
+/* from crt.S, with the game's state in f (common: at interrupt level 15,
+   mon_busy set, so an exception now returns at once: the reset button
+   noted in mon_nmi) */
+void mon_main(frame_t *f)
+{
+    u8 temp = R8(0xFFFFFE13u);                      /* the FRT's TEMP (an FRCL read with no FRCH read before it) */
+
+    nmif_clear();
+    mon_stop(f);
+    while (mon_nmi && !in_debugger(f->pc))          /* the reset button came meanwhile: taken now, at the game's PC */
+    {
+        nmif_clear();
+        f->type = 11;
+        mon_stop(f);
+    }
+    R8(0xFFFFFE12u) = temp;                         /* back for the game, which may be between its two byte accesses
+                                                       (an FRCH write only loads TEMP) */
 }

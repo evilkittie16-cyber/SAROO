@@ -378,6 +378,8 @@ static void st_sec(const char *id, u32 size, u32 addr)
 
 static u32 vreg_how(u32 k)                          /* VD2R: how register k is known */
 {
+    if (cap_has(k))                                 /* the capture's shadow (vregs has its value: cap_merge) */
+        return 2;
     if (k == 0 || k == 7 || vreadable > 0)
         return 1;
     if (src_of[k] && !(rec_win[k >> 5] & (1u << (k & 31))))
@@ -1132,6 +1134,8 @@ static const char *st_load(frame_t *f, int n)
 
     st_read("HWRM", 0, 0x100000, 0x26000000u);      /* (cache-through: purged below) */
     st_read("LWRM", 0, 0x100000, 0x20200000u);
+    for (i = 0; i < CAP_N; i++)                     /* the capture's learnt places: worked out again in the code loaded */
+        mon_capt[i].pc = 0;
     if (st_find("CRT0") && cart_mb() == 1)          /* the RAM cart, if the state and the game both have it */
     {
         st_read("CRT0", 0, 0x80000, 0x22400000u);
@@ -1224,6 +1228,8 @@ static const char *st_load(frame_t *f, int n)
             mon_capw[i] = (u8)(st_vhow[i] != 0);
         }
     }
+    mon_cap[6]++;                                   /* the shadow not this capture's writes now (what the state knew, or
+                                                       none: the old game's): counted as a pause, no SHADOW EXACT */
 
     /* the sound: the SCSP registers that read back, RAM, then the sound CPU
        started where it was. Read back: the 32 slots (Virtua Fighter 2's differ
