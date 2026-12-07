@@ -311,7 +311,13 @@ reset is needed to read the result.
   DEBUG.LOG.
 - **Card changes:** KERNEL.BIN only. The debugger is built into it.
 
-**Built 2026-12-07 (Saturn OS 1.01, os122; not tested on hardware yet):**
+**Hardware 2026-12-07, os122 + `debug = 8`: WORKS.** Metal Slug booted from
+the disc, then the reset button: `watch` showed the whole stop summary (5
+`DBG>` lines: reason, game, PC, the other registers, R0-R15, code), lines not
+sent 0, among the MCU's own log. No desktop load was done, so no `dl_note`
+lines were expected. Cost still not measured.
+
+**Built 2026-12-07 (Saturn OS 1.01, os122):**
 - **Finding: slot 0x3C is silent by default.** It is the resident `printk`,
   which only calls stm32_puts when `res_to_stm32` is set, which is
   `debug_flag & 8` (Firm_Saturn/main.c:1077), from `debug = 8` in
