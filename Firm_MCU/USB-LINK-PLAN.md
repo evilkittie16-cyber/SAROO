@@ -258,7 +258,7 @@ moving the card.
 `mcuapp.bin` (services table, API 2) and `mcuusb.bin`. `ssfirm.bin` and
 KERNEL.BIN are unchanged, but ssfirm is still copied with mcuapp as a pair.
 
-## U3 design: live debugger link (planned 2026-12-07, not built)
+## U3 design: live debugger link (planned 2026-12-07; U3a built, os122)
 
 Goal: while a game runs under the Saturn OS debugger, the PC sees what the
 debugger sees as it happens, and can then drive a stop. No card moves, and no
@@ -310,6 +310,36 @@ reset is needed to read the result.
   line, at stops and notes only. Measure it with saroo_time_us and put it in
   DEBUG.LOG.
 - **Card changes:** KERNEL.BIN only. The debugger is built into it.
+
+**Built 2026-12-07 (Saturn OS 1.01, os122; not tested on hardware yet):**
+- **Finding: slot 0x3C is silent by default.** It is the resident `printk`,
+  which only calls stm32_puts when `res_to_stm32` is set, which is
+  `debug_flag & 8` (Firm_Saturn/main.c:1077), from `debug = 8` in
+  /SAROO/saroocfg.txt (Firm_MCU saturn_utils.c, SYSINFO+8). Without it the call
+  returns at once, prints nothing, and costs nothing. So **U3a needs
+  `debug = 8` in saroocfg.txt.** With it, the OS's own printk lines at game
+  start go to the MCU's log too.
+- **mon.c:**
+  - `link_puts(f, s)` splits text into lines and pieces of at most 105
+    characters (printk's buffer is 128). The first piece starts `@D `, the rest
+    of a long line `@D+ `.
+  - Dropped and counted (`link_drop`) when the SAROO isn't there, `SS_CMD`
+    (0x25897010) isn't 0, or the stopped PC is in 0x02000000-0x04FFFFFF (the
+    cart: the SAROO's resident code).
+  - `dl_note` sends its line too (after its saroo.log write). Its buffer grew
+    from 320 to 480 bytes: the first note with a long name could pass 320.
+  - `link_stop(f, why)` at every full stop, before `ui()`: stop reason, game,
+    lines not sent so far, PC, SR/PR/GBR/VBR/MACH/MACL, R0-R15, the 9 code
+    words PC-8..PC+8.
+  - The store or watch breakpoint's address isn't in the summary yet.
+- **sarlink.py `watch [file]`:** prints everything, the debugger's lines
+  joined and marked `DBG>`, appends to the file, waits for the port when it's
+  gone.
+- **Tests (PC):** pctest rt+mt 0 wrong; `link_puts` splitting and the 2 drop
+  cases checked in a stub build; `Watch` joining checked with 50 random
+  chunkings; sarlink_test still OK.
+- **Cost not measured yet.** Each piece is one SSCMD_PRINTF round trip plus
+  the MCU's UART print of it.
 
 ### U3b: PC commands at a stop (mcuapp hook + mcuusb + KERNEL.BIN)
 - **mcuapp:** in `ss_cmd_handle`'s default case,

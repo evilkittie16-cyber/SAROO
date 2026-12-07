@@ -3600,13 +3600,106 @@ static void cd_dump(st_file_fn w)                   /* the commands kept, to sar
 }
 static u32  auto_wait;                              /* VBLANKs the load waited for a quiet CD drive (see cd_quiet) */
 
+/* [USB_LINK U3a] Live text for the PC (sarlink.py watch): "@D " lines through
+   the SAROO's printk (table slot 0x3C), which sends them to the MCU (SSCMD
+   PRINTF), which prints them on its UART and its USB serial. Seen only with
+   "debug = 8" in saroocfg.txt: otherwise that printk prints nothing (harmless).
+   Its buffer is 128 bytes, so a long line goes in pieces, the rest as "@D+ ".
+   Dropped (counted) when the SAROO is busy (SS_CMD set: it waits for it) or
+   the game stopped in the cart's code (the SAROO's own code, maybe halfway
+   through filling TMPBUFF). Never from the fast paths: notes and stops only. */
+typedef int (*pk_fn)(const char *fmt, ...);
+static u32 link_drop;                               /* lines not sent */
+
+static void link_puts(const frame_t *f, const char *s)
+{
+    char piece[112];
+    u32 b = f->pc & 0x0FFFFFFFu;
+    pk_fn pk;
+    int n;
+
+    if (!saroo_ok() || R16(0x25897010u) || (b >= 0x02000000u && b < 0x05000000u))
+    {
+        link_drop++;
+        return;
+    }
+    pk = (pk_fn)SAROO_FN(0x3C);
+    s_cpy(piece, "@D ");
+    n = 3;
+    while (*s)
+    {
+        int cut;
+
+        while (*s && *s != '\r' && *s != '\n' && n < 108)
+            piece[n++] = *s++;
+        cut = *s && *s != '\r' && *s != '\n';       /* the line goes on in the next piece */
+        while (*s == '\r' || *s == '\n')
+            s++;
+        piece[n++] = '\n';
+        piece[n] = 0;
+        pk("%s", piece);
+        s_cpy(piece, cut ? "@D+ " : "@D ");
+        n = cut ? 4 : 3;
+    }
+}
+
+static char *s_regs(char *p, const char *name, const u32 *v, int n)
+{
+    int i;
+
+    p = s_cpy(p, name);
+    for (i = 0; i < n; i++)
+    {
+        *p++ = ' ';
+        p = s_hex(p, v[i], 8);
+    }
+    *p++ = '\n';
+    *p = 0;
+    return p;
+}
+
+static void link_stop(const frame_t *f, const char *what)    /* a full stop: what and where, for the PC */
+{
+    static char t[420];
+    char *p = t;
+    int i;
+
+    p = s_cpy(p, "STOP ");
+    p = s_cpy(p, what);
+    p = s_cpy(p, " IN ");
+    for (i = 0; i < 31 && HDR->game[i]; i++)
+        *p++ = HDR->game[i];
+    p = s_cpy(p, ", LINES NOT SENT ");
+    p = s_dec(p, (s32)link_drop);
+    *p++ = '\n';
+    p = s_cpy(p, "PC ");
+    p = s_hex(p, f->pc, 8);
+    p = s_regs(p, " SR/PR/GBR/VBR/MACH/MACL", &f->sr, 6);
+    p = s_regs(p, "R0-R7", f->r, 8);
+    p = s_regs(p, "R8-R15", f->r + 8, 8);
+    p = s_cpy(p, "CODE PC-8..PC+8");
+    for (i = -4; i <= 4; i++)
+    {
+        u32 a = (f->pc & ~1u) + (u32)(i * 2);
+
+        *p++ = ' ';
+        if (readable(a))
+            p = s_hex(p, CODE(a), 4);
+        else
+            p = s_cpy(p, "----");
+    }
+    *p = 0;
+    link_puts(f, t);
+}
+
 /* Written even with CD data waiting in the FIFO (0.82's notes stopped
    after the game's first CD read, the reset button's too: the SAROO refuses
    a file call with a transfer open). The transfer is ended first, as the
    game's own End Data Transfer would, and the note says so. */
 static void dl_note(const frame_t *f, const char *what)
 {
-    static char line[320];
+    static char line[480];                          /* (320 until 1.01: the first note, with a 31-letter
+                                                       name, the CD writes and an ended transfer, is ~420) */
     st_file_fn w = (st_file_fn)SAROO_FN(0x0C);
     char *p = line;
     u32 fifo;
@@ -3667,6 +3760,8 @@ static void dl_note(const frame_t *f, const char *what)
     if (fifo)
         st_cd_end();
     w("/SAROO/saroo.log", -2, (int)(p - line), line);
+    *p = 0;
+    link_puts(f, line + 10);                        /* [USB_LINK] (without "DEBUGGER: ") */
     if (f->type < 12 && dl_cd)                      /* the reset button, a crash */
         cd_dump(w);
 }
@@ -5551,6 +5646,7 @@ static void mon_stop(frame_t *f)
         s_cpy(msg, e);
         dtop = (f->pc & ~1u) - 8;
     }
+    link_stop(f, why);                              /* [USB_LINK U3a] */
     if (ui(f) == A_STEP)
         step_arm(f, M_STEP);                        /* the screen stays up */
     else

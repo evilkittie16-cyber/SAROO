@@ -9,6 +9,13 @@ changed. Windows only (opens \\\\.\\COMn directly; no extra packages).
   python sarlink.py COM6 get  /SAROO/saroo.log  saroo.log
   python sarlink.py COM6 vhdget DEBUG.LOG  DEBUG.LOG     (a file inside DISK.VHD)
   python sarlink.py COM6 vhdls                           (DISK.VHD's root folder)
+  python sarlink.py COM6 watch [log.txt]                 (live text; Ctrl+C stops)
+
+watch shows everything the board prints, the debugger's lines (from
+"@D ", pieces of a long one joined) marked "DBG>", and appends it all to the
+file if one is given. It waits for the port if the board is off or reset.
+The debugger's lines need "debug = 8" in /SAROO/saroocfg.txt (the SAROO's
+printk only goes to the MCU with it).
 
 Add -v to show the board's log text that arrives between replies.
 Don't fetch in the first 10 s after power-on, or while a disc is mounting or
@@ -209,6 +216,80 @@ def check_uptime(link):
         time.sleep(wait)
 
 
+class Watch:
+    """Splits the board's text into lines; joins the debugger's "@D+ " pieces."""
+    def __init__(self, out, log=None):
+        self.out, self.log = out, log
+        self.part = b''
+        self.dbg = None                              # a debugger line still being joined
+
+    def _emit(self, s):
+        self.out.write(s + '\n')
+        self.out.flush()
+        if self.log:
+            self.log.write(s + '\n')
+            self.log.flush()
+
+    def _flush_dbg(self):
+        if self.dbg is not None:
+            self._emit('DBG> ' + self.dbg)
+            self.dbg = None
+
+    def feed(self, b):
+        self.part += b
+        while b'\n' in self.part:
+            line, self.part = self.part.split(b'\n', 1)
+            s = line.decode('latin-1').rstrip('\r')
+            if s.startswith('@D+ ') and self.dbg is not None:
+                self.dbg += s[4:]
+                continue
+            self._flush_dbg()
+            if s.startswith('@D '):
+                self.dbg = s[3:]
+            else:
+                self._emit(s)
+
+    def idle(self):                                  # nothing came for a while
+        self._flush_dbg()
+
+
+def watch(port, path):
+    log = open(path, 'a', encoding='utf-8') if path else None
+    sys.stdout.reconfigure(errors='replace')
+    w = Watch(sys.stdout, log)
+    told = False
+    try:
+        while True:
+            try:
+                link = Link(port)
+            except LinkError:
+                if not told:
+                    sys.stderr.write('waiting for %s...\n' % port)
+                    told = True
+                time.sleep(1)
+                continue
+            sys.stderr.write('watching %s (Ctrl+C stops)\n' % port)
+            told = False
+            try:
+                while True:
+                    b = link._read()
+                    if b:
+                        w.feed(b)
+                    else:
+                        w.idle()
+            except LinkError:
+                w.idle()
+                sys.stderr.write('%s lost\n' % port)
+            finally:
+                link.close()
+    except KeyboardInterrupt:
+        w.idle()
+    finally:
+        if log:
+            log.close()
+    return 0
+
+
 def main(a):
     verbose = '-v' in a
     a = [x for x in a if x != '-v']
@@ -216,6 +297,8 @@ def main(a):
         print(__doc__)
         return 1
     port, cmd, args = a[0], a[1], a[2:]
+    if cmd == 'watch' and len(args) <= 1:
+        return watch(port, args[0] if args else None)
     link = Link(port, verbose)
     try:
         if cmd == 'ping':
