@@ -33,6 +33,7 @@
 #define STIRQ_CMD  0x0002
 #define STIRQ_DAT  0x0004
 
+#define FPGA_ID   REG16(FPGA_BASE+0x00)	// reads 0x5253 ("SR") once the FPGA is configured
 #define ST_CTRL   REG16(FPGA_BASE+0x04)
 // [PHASE4] FPGA memory map: bit 0 boot mirror (CS0 1MB = bank 2), bit 1 CS1 window
 // (bank 2), bit 2 boot mirror back on at a Saturn reset

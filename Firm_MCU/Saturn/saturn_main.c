@@ -878,6 +878,35 @@ void ss_cmd_handle(void)
 
 /******************************************************************************/
 
+// [FPGA_WATCH] A JTAG .sof load reconfigures the FPGA while the STM32 keeps
+// running: every FPGA register is back at its power-up value and the SDRAM is
+// empty (no ssfirm), so the SAROO is dead until the STM32 starts again.
+// ST_CTRL bit 15 is set once in saturn_config. In FPGAs with the SDRAM lock it
+// reads st_lock, which only a reconfiguration clears (FPGA_NRESET is never
+// pulsed after start-up); in older FPGAs it reads back the stored bit, and every
+// later ST_CTRL write is a read-modify-write that keeps it. While the FPGA is
+// being configured its pins float high (bit 15 reads 1, the ID 0xffff), so the
+// check waits for the new design: bit 15 at 0 with the ID reading "SR", on two
+// checks in a row (led_task calls this every 200 ms while the LED is idle).
+// Then the STM32 resets itself: the boot loader only pulses FPGA_NRESET (it
+// never reloads the FPGA from flash, so the .sof stays) and loads mcuapp, which
+// loads ssfirm again. Press the Saturn's reset afterwards.
+volatile int fpga_watch_armed;
+static int fpga_watch_cnt;
+
+void fpga_watch(void)
+{
+	if(fpga_watch_armed==0)
+		return;
+	if((ST_CTRL&0x8000)==0 && FPGA_ID==0x5253){
+		fpga_watch_cnt += 1;
+		if(fpga_watch_cnt>=2)
+			NVIC_SystemReset();
+	}else{
+		fpga_watch_cnt = 0;
+	}
+}
+
 
 void sirq_task(void *arg)
 {
@@ -1151,6 +1180,8 @@ void saturn_config(void)
 		u32 probe = *(volatile u32*)SDRAM_SYSINFO;
 		printk("SDRAM lock: %s (probe %08x)\n", (ST_CTRL&0x8000)? "on" : "no lock in this FPGA", probe);
 	}
+	// [FPGA_WATCH] arm the reload check (see fpga_watch) only if bit 15 kept the 1
+	fpga_watch_armed = (ST_CTRL&0x8000)? 1 : 0;
 
 	sem_wait_irq   = osSemaphoreNew(1, 0, NULL);
 	sem_wait_disc  = osSemaphoreNew(1, 0, NULL);
