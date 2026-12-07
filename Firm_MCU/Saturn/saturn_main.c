@@ -1081,7 +1081,7 @@ void saturn_config(void)
 	int retv;
 	u32 rv;
 
-	// [USB_LINK] USB serial port: optional file, run from D2 SRAM3 (ITCM is
+	// [USB_LINK] USB serial port: optional file, run from D2 SRAM1 (ITCM is
 	// full). Without the file, or with a wrong one, USB stays off. Loaded
 	// here so the boot log is queued; started at the end (start() has
 	// busy-wait delays that must not hold up the Saturn's bootrom).

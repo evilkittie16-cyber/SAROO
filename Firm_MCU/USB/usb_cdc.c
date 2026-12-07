@@ -1,7 +1,7 @@
 /* [USB_LINK] U1: minimal USB CDC-ACM (virtual COM port) device on the
  * STM32H750's OTG2_FS core (PA11 D-, PA12 D+), slave mode (no DMA).
  *
- * Built on its own as mcuusb.bin, linked at 0x30040000 (D2 SRAM3), loaded by
+ * Built on its own as mcuusb.bin, linked at 0x30018000 (D2 SRAM1, usb_api.h), loaded by
  * mcuapp. No C library, no RTOS calls. All data is initialised (built with
  * -fno-zero-initialized-in-bss) so the state is valid as soon as the file is
  * read, before start() runs.

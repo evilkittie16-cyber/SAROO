@@ -1,7 +1,7 @@
 #ifndef _USB_API_H_
 #define _USB_API_H_
 
-/* [USB_LINK] Interface between mcuapp (ITCM) and mcuusb.bin (D2 SRAM3).
+/* [USB_LINK] Interface between mcuapp (ITCM) and mcuusb.bin (D2 SRAM1).
  * mcuusb.bin is linked on its own at USB_API_ADDR and starts with this table.
  * mcuapp reads the file there, checks magic and version, sets usb_api and
  * calls start(). See Firm_MCU/USB-LINK-PLAN.md.
@@ -9,10 +9,15 @@
  * Version 2 (U2): start() gets mcuapp's services table (USB_SVC_* order) so
  * mcuusb.bin can read files (under fs_lock) and run its own thread. */
 
-#define USB_API_ADDR    0x30040000
-#define USB_API_MAX     0x8000          /* SRAM3: 32 KB */
+/* Version 3: moved from 0x30040000, which is inside REQBUF (cdc.h:
+ * 0x3003F800 + 0x8800): CD-state loads/saves and save data wrote over the
+ * USB code and the STM32 hung (os119-os123). Now in SRAM1's gap after the 32
+ * CD audio buffers (0x30002000 + 32*2352 = 0x30014600) and before IMGINFO
+ * (0x30020000). A version 2 file (linked for 0x30040000) is refused. */
+#define USB_API_ADDR    0x30018000
+#define USB_API_MAX     0x8000          /* to 0x30020000 (IMGINFO) */
 #define USB_API_MAGIC   0x42535553      /* "SUSB" */
-#define USB_API_VERSION 2
+#define USB_API_VERSION 3
 
 /* Services table: an array of function pointers, in this order */
 #define USB_SVC_F_OPEN       0      /* FatFS (must be called under fs_lock) */

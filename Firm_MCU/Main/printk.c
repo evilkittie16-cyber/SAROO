@@ -278,13 +278,14 @@ int printk(char *fmt, ...)
 }
 
 #ifndef BOOT
-// [USB_LINK] mcuusb.bin (D2 SRAM3) is set up by saturn_config; its table is
+// [USB_LINK] mcuusb.bin (D2 SRAM1, usb_api.h) is set up by saturn_config; its table is
 // set before it enables this interrupt.
 USB_API *usb_api;
 
 void OTG_FS_IRQHandler(void)
 {
-	usb_api->isr();
+	if(usb_api)		// (the boot loader's USB set-up may leave it pending)
+		usb_api->isr();
 }
 #endif
 

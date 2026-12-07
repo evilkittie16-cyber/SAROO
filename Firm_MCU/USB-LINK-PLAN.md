@@ -361,6 +361,25 @@ lines were expected. Cost still not measured.
   twice with the ID reading "SR". st_lock is cleared only by FPGA_NRESET
   (ST_GPIO0, pulsed only at boot), so a false read is the suspect. Next: a
   test mcuapp = today's source with the fpga_watch() call taken out.
+- os123 (watch never armed): desktop load of slot 2 gave no music; RETURN
+  TO DESKTOP gave a blank list; COM6 still present but a ping hung (no
+  STM32 restart this time: it is stuck, or its USB interrupt never runs). So
+  the watch is not the whole story. Not yet known whether os118's mcuapp
+  does the same on this sequence (only its save was tried). Notes for the
+  firmware: cds_pause/wait_pause_ok timeouts were written for a 1 ms tick
+  (RTX is 10 ms: 20 s and 20 s instead of 2 s); OTG_FS_IRQHandler calls
+  usb_api->isr() without checking usb_api.
+- os118's mcuapp: games list fine, slot 2 desktop load **with music**. (The
+  return to the desktop then froze the debugger's stop screen half drawn:
+  still to look at.)
+- **ROOT CAUSE FOUND (my U1 mistake):** mcuusb.bin is linked at 0x30040000-
+  0x30047FFF, but REQBUF (cdc.h) is 0x3003F800 + 0x8800 = up to 0x30048000.
+  cdstate's STAGE (REQBUF+0x1300) and ssblock's 34 KB save requests write
+  over the USB code and data. Then the USB interrupt runs garbage and the
+  STM32 hangs: no music after a CD-state load, blank list, dead USB, failed
+  saves. Free RAM for it: SRAM1 0x30014600-0x3001FFFF (after the 32 audio
+  buffers at 0x30002000, before IMGINFO 0x30020000). Fix: USB_API_ADDR
+  0x30018000, max 0x8000.
 - Not caused by usb_puts (it never waits) as far as the code shows. Not
   known yet whether `debug = 8`, the PC watch, the new kernel or mcuusb is the
   trigger. Next: the same load with no PC program open, then with `debug`
