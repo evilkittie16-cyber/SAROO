@@ -379,10 +379,6 @@ void main_task(void *arg)
 /******************************************************************************/
 
 
-#ifndef BOOT
-void fpga_watch(void);
-#endif
-
 static osSemaphoreId_t sem_led;
 static int led_ev = 0;
 static int loop = 0;
@@ -413,9 +409,6 @@ void led_task(void *arg)
 			led_ev = 0;
 		}else if(loop==0){
 			osSemaphoreAcquire(sem_led, 200);
-#ifndef BOOT
-			fpga_watch();	// [FPGA_WATCH] saturn_main.c: restart after a JTAG .sof load
-#endif
 			continue;
 		}
 

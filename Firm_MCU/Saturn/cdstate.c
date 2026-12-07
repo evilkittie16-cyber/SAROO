@@ -126,7 +126,9 @@ static int was_type;
 static int cds_pause(void)
 {
 	int t;
-	for(t=0; t<2000 && cdb.play_type==PLAYTYPE_DIR; t++)
+	// (the RTX tick is 10 ms: osDelay(1) = 10 ms, wait_pause_ok() up to 20 ms;
+	// both limits are about 2 s, not the 20 s the old 1 ms-tick counts gave)
+	for(t=0; t<200 && cdb.play_type==PLAYTYPE_DIR; t++)
 		osDelay(1);
 	if(cdb.play_type==PLAYTYPE_DIR)
 		return -3;
@@ -138,7 +140,7 @@ static int cds_pause(void)
 		cdb.pause_request = 1;
 		cdb.play_wait = 0;
 		disk_task_wakeup();
-		for(t=0; t<1000 && cdb.pause_request; t++)
+		for(t=0; t<100 && cdb.pause_request; t++)
 			wait_pause_ok();
 		if(cdb.pause_request){
 			cdb.pause_request = 0;
