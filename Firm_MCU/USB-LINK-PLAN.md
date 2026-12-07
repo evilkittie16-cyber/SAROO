@@ -139,4 +139,99 @@ A USB stack is about 2-4 KB, so it can't go in ITCM.
    two-file fromelf step? Command-line build:
    `UV4.exe -b ssmaster.uvprojx -t App`.
 
+## U2 design: reading files over USB (planned 2026-12-07, not built)
+
+Goal: get files off the SD card from the PC while the SAROO runs, without
+moving the card.
+- **Plain files:** e.g. `/SAROO/saroo.log`, save files.
+- **Files inside DISK.VHD:** e.g. DEBUG.LOG.
+- **Read-only.** U2 never writes to the card.
+
+### What the code says
+- **FatFS is not reentrant** (`FF_FS_REENTRANT 0`). It is also built with
+  `FF_FS_TINY 1`, so every open file shares the one sector buffer in the FATFS
+  object. Two threads inside FatFS at once can corrupt that shared buffer. If the
+  other thread is writing, the card itself can be damaged.
+- **`fs_lock()` / `fs_unlock()` (saturn_main.c) exist already** and are used by
+  everything that runs while a game plays:
+  - the disk task's disc-image reads (saturn_main.c:251);
+  - the Saturn's file calls (ssblock.c, including the debugger's DEBUG.LOG
+    writes to DISK.VHD);
+  - saves and memory cards (saturn_utils.c);
+  - CD state (cdstate.c).
+- **Still unlocked:** the subcode read (saturn_main.c:226), the disc mount
+  (cdimg.c), cover reads (saturn_utils.c:845/1011) and the save files' first
+  creation at boot. All of these happen at boot, in the menu or at a disc load.
+- **ITCM:** 88 bytes free. `printk`/`_getc` hooks already use the rest.
+- **PC side:**
+  - pyserial isn't installed, and installing it would be a download. Python can
+    open `\\.\COM6` directly and set timeouts with ctypes. No new packages.
+  - `tools/saturn_os/mkdisk.py` already reads DISK.VHD's FAT (`ls`), so its
+    reader can be reused over USB.
+
+### Design
+1. **Board services table (mcuapp, about 50 bytes of ITCM).** mcuapp passes a
+   const table to `start()`: f_open, f_read, f_lseek, f_close, f_stat, f_opendir,
+   f_readdir, fs_lock, fs_unlock, osThreadNew, osDelay. All the file and thread
+   code lives in mcuusb.bin.
+   - API version goes to **2**. The os119 mcuapp only accepts version 1, so a
+     new mcuusb.bin with the old mcuapp stays off, and the old mcuusb.bin with
+     the new mcuapp stays off too. Mismatched pairs are harmless.
+2. **Worker thread in mcuusb.bin.** Priority BelowNormal, so CD, disk and
+   Saturn command threads come first. It runs on its own 2 KB stack in SRAM3
+   and polls for a command every 5 ms.
+3. **Every FatFS call takes `fs_lock`, one chunk at a time:**
+   - reads of at most 4 KB per chunk;
+   - `osDelay(1)` between chunks, so the disk task never waits long for the
+     lock;
+   - a 4 KB read holds the lock for about 1-2 ms. The disk task streams a 2x CD
+     at about 300 KB/s and has many sectors of buffer, so it should be
+     unaffected. The regression test checks this.
+4. **Unlocked paths (boot, menu, disc load):** the PC tool refuses to start a
+   transfer in the first 10 s after power-on. Beyond that, don't fetch while a
+   disc is being mounted or covers are scrolling. Reads can't damage the card on
+   their own. The risk is a concurrent unlocked writer, and only the boot-time
+   save creation is one. If this proves too loose, add fs_lock to those paths
+   (more ITCM, per-file minsize).
+5. **Protocol (binary, alongside the text shell):**
+   - **PC to board:** one USB packet (at most 64 bytes):
+     `02 'S' 'L' cmd tag` + u32 offset + u32 length + zero-terminated path.
+     The USB interrupt recognises packets starting `02 'S' 'L'` and gives them
+     to the worker. All other bytes go to the shell as now.
+   - **Board to PC:** `'SLR1' cmd tag status u32 len` + `len` raw bytes + CRC32.
+   - **While a reply is being sent, printk text is held back** (dropped, and the
+     count is reported), so it can't interleave with the binary data. Transfers
+     take seconds, so little is lost. The PC tool skips text until it sees
+     `SLR1`.
+   - **Commands:** PING (versions), STAT (size, date), LIST (directory entries),
+     READ (byte range of a file).
+6. **PC tool `tools/saturn_os/sarlink.py`:**
+   - `sarlink.py COM6 ls /SAROO`
+   - `sarlink.py COM6 get /SAROO/saroo.log out.log`
+   - `sarlink.py COM6 vhdget DEBUG.LOG out.log`: reads DISK.VHD's boot sector,
+     FAT and directory in ranges through READ, using mkdisk.py's FAT code, then
+     the file's clusters. So DEBUG.LOG comes off without the card leaving the
+     Saturn.
+   - It checks the CRC32 of every reply.
+   - **Caution:** if the debugger is writing DEBUG.LOG at that moment, the copy
+     may be torn. Fetch after a stop.
+
+### Size and speed estimates
+- mcuusb.bin grows by about 2 KB of code, plus a 2 KB stack and a 4 KB chunk
+  buffer. That's well inside SRAM3's 32 KB.
+- Speed is about 300-600 KB/s, limited by our 256-byte transfers and the 4 KB
+  locked chunks. A 1 MB DEBUG.LOG takes about 2-3 s.
+
+### Tests
+- ping/ls/get on a plain file, compared with the card's copy by hash.
+- vhdget DEBUG.LOG, compared with `fatread.py` after the card is back in the PC.
+- **While Metal Slug plays with CD audio:** fetch a 1 MB file. The game, music
+  and video must not stutter.
+- Unplug the cable during a transfer. The board must carry on, and printk must
+  come back.
+
+### Card changes
+`mcuapp.bin` (services table, API 2) and `mcuusb.bin`. `ssfirm.bin` and
+KERNEL.BIN are unchanged, but ssfirm is still copied with mcuapp as a pair.
+
 Related: `FPGA/JTAG-LINK-PLAN.md` (a JTAG route to SDRAM, kept as an option).
