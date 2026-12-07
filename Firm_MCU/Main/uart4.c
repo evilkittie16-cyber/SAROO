@@ -236,6 +236,13 @@ void uart4_init(void)
 uint8_t _getc(void)
 {
 	while((UART4->ISR & 0x20)==0){
+#ifndef BOOT
+		if(usb_api){	// [USB_LINK] the shell also reads the USB serial port
+			int c = usb_api->getc();
+			if(c>=0)
+				return c;
+		}
+#endif
 		osDelay(20);
 	}
 	return UART4->RDR;

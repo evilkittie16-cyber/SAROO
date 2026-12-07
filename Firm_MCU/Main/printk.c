@@ -270,10 +270,23 @@ int printk(char *fmt, ...)
 	_puts(printk_buf);
 #else
 	uart4_puts(printk_buf);
+	if(usb_api)
+		usb_api->puts(printk_buf);	// [USB_LINK] copy to the USB serial port
 #endif
 
 	return printed_len;
 }
+
+#ifndef BOOT
+// [USB_LINK] mcuusb.bin (D2 SRAM3) is set up by saturn_config; its table is
+// set before it enables this interrupt.
+USB_API *usb_api;
+
+void OTG_FS_IRQHandler(void)
+{
+	usb_api->isr();
+}
+#endif
 
 
 int sprintk(char *sbuf, const char *fmt, ...)

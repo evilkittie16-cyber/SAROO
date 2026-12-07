@@ -5,6 +5,7 @@
 #include <stm32h7xx.h>
 #include <cmsis_os2.h>
 #include <string.h>
+#include "usb_api.h"
 
 /******************************************************************************/
 

@@ -1,0 +1,9 @@
+; [USB_LINK] mcuusb.bin: linked at D2 SRAM3, loaded there by mcuapp.
+; One region, load address = run address; the API table comes first.
+LR_USB 0x30040000 0x8000 {
+  ER_USB 0x30040000 0x8000 {
+    usb_cdc.o (.usb_api, +First)
+    .ANY (+RO)
+    .ANY (+RW +ZI)
+  }
+}

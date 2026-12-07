@@ -1081,6 +1081,18 @@ void saturn_config(void)
 	int retv;
 	u32 rv;
 
+	// [USB_LINK] USB serial port: optional file, run from D2 SRAM3 (ITCM is
+	// full). Without the file, or with a wrong one, USB stays off. Loaded
+	// here so the boot log is queued; started at the end (start() has
+	// busy-wait delays that must not hold up the Saturn's bootrom).
+	if(f_open(&fp, "/SAROO/mcuusb.bin", FA_READ)==0){
+		USB_API *u = (USB_API*)USB_API_ADDR;
+		f_read(&fp, u, USB_API_MAX, &rv);
+		f_close(&fp);
+		if(u->magic==USB_API_MAGIC && u->version==USB_API_VERSION)
+			usb_api = u;
+	}
+
 	memset((u8*)SYSINFO_ADDR, 0, 0x1000);
 	parse_config("/SAROO/saroocfg.txt", NULL);
 
@@ -1197,6 +1209,8 @@ void saturn_config(void)
 	attr.priority = osPriorityHigh;
 	osThreadNew(disk_task, NULL, NULL);
 
+	if(usb_api)
+		usb_api->start();	// [USB_LINK] connect to the PC (see the top)
 }
 
 /******************************************************************************/
