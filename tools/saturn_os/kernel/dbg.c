@@ -213,6 +213,16 @@ int dbg_last_stop(char *buf, int size)
                                         nk[1], us[1], tk[1], (unsigned int)((unsigned long long)tk[1] * 8u / 27u),
                                         nk[2], us[2], tk[2], (unsigned int)((unsigned long long)tk[2] * 8u / 27u),
                                         nk[3], us[3], tk[3], (unsigned int)((unsigned long long)tk[3] * 8u / 27u), q[257]);
+                        if (m[13] & 128)            /* 1.00: snap_t.fast, after cap_diff (60) */
+                        {
+                            const volatile unsigned int *fs = q + 240;
+
+                            p += jo_sprintf(p, "1.00: STORE BREAKPOINT HITS ON THE FAST WAY (NOT THE FULL ENTRY; ITS FIRST HIT EACH THE FULL\r\n"
+                                               "ENTRY'S, ABOVE) %u, %u US EACH (%u TICKS, %u US IN ALL; ITS C ONLY), NOT TIMED %u. PLACES LEARNT WITH\r\n"
+                                               "THEIR STORE IN A CALL'S DELAY SLOT (THE FAST PATH TAKES THEIR TRAPS) %u\r\n",
+                                            fs[0], fs[0] ? (unsigned int)((unsigned long long)fs[1] * 8u / 27u / fs[0]) : 0, fs[1],
+                                            (unsigned int)((unsigned long long)fs[1] * 8u / 27u), fs[2], fs[3]);
+                        }
                     }
                 }
                 else
@@ -289,7 +299,7 @@ int dbg_last_stop(char *buf, int size)
             {
                 p += jo_sprintf(p, "DIFFERENT FROM THE OLD WAYS (THE GAME'S COPY, ITS RAM, A GUESS, THE RESET BUTTON'S FRAMES: WITH THE\r\n"
                                    "CAPTURE ON ONLY THEIR STORE BREAKPOINTS) (REGISTER: OLD -> SHADOW):\r\n");
-                for (k = 0; k < 64 && df[k]; k++)
+                for (k = 0; k < ((q[75 + 13] & 128) ? 60u : 64u) && df[k]; k++)    /* (1.00: 60, snap_t.fast after) */
                 {
                     unsigned int off = (df[k] >> 16) & 0x1FF;
 

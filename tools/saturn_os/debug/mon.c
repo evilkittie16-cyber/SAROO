@@ -85,8 +85,11 @@ typedef struct
                                                        frame; ticks in clock/8 ticks */
     u32  cap_w[5];                                  /* the capture (step 2): VDP2 registers written since the start, a bit each */
     u32  cap_n[8];                                  /* mon_cap[0-7] */
-    u32  cap_diff[64];                              /* 0x80000000 | offset << 16 | the old ways' value, where the shadow
-                                                       differed (0: the end) */
+    u32  cap_diff[60];                              /* 0x80000000 | offset << 16 | the old ways' value, where the shadow
+                                                       differed (0: the end; 64 before 1.00) */
+    u32  fast[4];                                   /* 1.00: store breakpoint hits taken by mon_sbp_fast timed (mon_tk[7]),
+                                                       their ticks ([8]), not timed ([9]); places learnt with their store
+                                                       in a call's delay slot (cap_prn) */
     u32  cap_x[8];                                  /* mon_cap[8-15] (0.95) */
     u32  loop[4];                                   /* 0.98, the copy-loop skip: mon_lp[1-4], skips cut short, skips, words
                                                        put in the shadow at the exits, skips not worked out */
@@ -637,6 +640,13 @@ static u32  sbp[MAX_SBP];
 static u16  sbp_old[MAX_SBP];
 static u8   sbp_hits[MAX_SBP], sbp_vdp[MAX_SBP];
 static u32  sbp_seen[MAX_SBP];                      /* mon_frames when planted or last hit by a watched write */
+typedef struct
+{
+    u16 x;                                          /* displacement */
+    u8  base, vreg, xr, pre, sz, pad;               /* base 16: GBR; xr: + R0; pre: @-Rn; sz 0: not decoded yet */
+} sbpd_t;
+static sbpd_t sbp_d[MAX_SBP];                       /* 1.00: each one's store as its first hit decoded it (sbp_hit), for
+                                                       mon_sbp_fast */
 static int  nsbp;
 static u8   sbp_gen = 1;                            /* counts the stops (sbps_remove): cap_t.gen */
 
@@ -686,11 +696,14 @@ u32         mon_lp[9];                              /* 0.98, the copy-loop skip:
                                                        [2] skips, [3] words put in the shadow at their exits, [4] skips whose
                                                        words couldn't be worked out at the exit, then the armed one's [5]
                                                        slot, [6] its first word's source, [7] its address, [8] size */
-u32         mon_tk[7];                              /* 0.99, each trap kind timed (clock/8 FRT ticks, as meas_fast): [0]
+u32         mon_tk[10];                             /* 0.99, each trap kind timed (clock/8 FRT ticks, as meas_fast): [0]
                                                        copy-loop exit traps (crt.S), [1] their ticks, [2] full entries (type
                                                        12), [3] their ticks, [4] store breakpoint hits, [5] their ticks (both
                                                        mon_main: the entry's and way out's assembly not in it), [6] those two
-                                                       not timed (0x1000 ticks or more: the FRC cleared, or a stop) */
+                                                       not timed (0x1000 ticks or more: the FRC cleared, or a stop); 1.00:
+                                                       [7] store breakpoint hits taken by mon_sbp_fast, [8] their ticks
+                                                       (its C only), [9] not timed */
+static u32  cap_prn;                                /* 1.00: places learnt with their store in a call's delay slot (cap_prput) */
 u16         mon_capv[N_VREGS];
 u8          mon_capw[N_VREGS];
 u32         mon_cap[16];                            /* [0] VDP2 writes recorded by meas_fast, [1] its writes to the other
@@ -1204,6 +1217,7 @@ static void sbp_forget(int i)                       /* out of the table (the cod
     sbp_hits[i] = sbp_hits[nsbp];
     sbp_vdp[i] = sbp_vdp[nsbp];
     sbp_seen[i] = sbp_seen[nsbp];
+    sbp_d[i] = sbp_d[nsbp];
 }
 
 static int sbp_find(u32 a)
@@ -1346,6 +1360,7 @@ static int sbp_put(u32 s)
     sbp_hits[nsbp] = 0;
     sbp_vdp[nsbp] = 0;
     sbp_seen[nsbp] = mon_frames;
+    sbp_d[nsbp].sz = 0;                             /* (decoded at its first hit, through the full entry) */
     nsbp++;
     CODE(s) = BP_OP;
     return 1;
@@ -2501,6 +2516,13 @@ static void sbp_hit(frame_t *f, int i)
         sbp_drop(i);                                /* an address error, or the SAROO's CS1: the game runs it itself */
         return;
     }
+    sbp_d[i].x = d.x;                               /* 1.00: its next hits mon_sbp_fast's (rec_learn below only at this
+                                                       first one: where the game copies the value from rarely changes) */
+    sbp_d[i].base = (u8)d.base;
+    sbp_d[i].vreg = (u8)d.vreg;
+    sbp_d[i].xr = d.xreg >= 0;
+    sbp_d[i].pre = (u8)predec;
+    sbp_d[i].sz = (u8)size;
     if (is_vreg(a))
     {
         cap_set(a, size == 4 ? (u16)(v >> 16) : (u16)v);
@@ -2595,10 +2617,20 @@ static int cap_held(u32 t)
     return 1;
 }
 
+/* 1.00: cap_t.soff for a store in the delay slot of the call into the
+   function the trap came in (cap_prput): at PR - 2 */
+#define CAP_PR      (-128)
+static u32  cap_pr;                                 /* the trap's PR (cap_learn) */
+
+static u32 cap_sat(const cap_t *e, u32 t)           /* where the store learnt for t is */
+{
+    return e->soff == CAP_PR ? cap_pr - 2 : t + (u32)((s32)e->soff * 2);
+}
+
 /* the store learnt for t (e) is the decoded store at s */
 static int cap_fits(const cap_t *e, u32 t, u32 s, const memo_t *d)
 {
-    return s == t + (u32)((s32)e->soff * 2) && d->lng >= 0 && (d->lng ? 2 : 1) == e->kind && (u8)d->base == e->base &&
+    return s == cap_sat(e, t) && d->lng >= 0 && (d->lng ? 2 : 1) == e->kind && (u8)d->base == e->base &&
            (s32)d->x - d->delta == e->add && (u8)d->vreg == e->vreg &&
            (d->xreg >= 0 ? (u8)d->xreg : 0xFF) == e->xreg && d->op_s == e->op_s;
 }
@@ -2631,8 +2663,8 @@ static int cap_put(u32 t, const cand_t *c, u32 x)  /* x: its copy loop's exit (c
     cap_t *e = &mon_capt[ix];
     s32 add = (s32)c->d.x - c->d.delta, so = ((s32)c->s - (s32)t) / 2;
 
-    if (add < -32768 || add > 32767 || so < -128 || so > 127)
-        return 0;
+    if (add < -32768 || add > 32767 || so < -127 || so > 127)
+        return 0;                                   /* (-128: CAP_PR) */
     if (cap_held(t))
     {
         cap_rpc[cap_rnext] = t;
@@ -2655,6 +2687,109 @@ static int cap_put(u32 t, const cand_t *c, u32 x)  /* x: its copy loop's exit (c
     e->pc = t;
     mon_capu[ix] = mon_frames;
     mon_cap[2]++;
+    return 1;
+}
+
+/* 1.00: a trap k instructions (0-2) into a function called by jsr @Rn,
+   whose delay slot (PR - 2) has a word or long store: learnt with soff
+   CAP_PR, gen 0x40 | k << 4 | n. Each later trap at t meas_fast takes if
+   R[n] + 2k is t (Rn still the function's start: the jsr just ran), PR - 4
+   is that jsr and the store there the one learnt. Metal Slug's 0607BB2E
+   writes a VDP2 register in a jsr's slot, into its copy routine (0607BC70,
+   the trap at 0607BC74): the window counts several ways into that routine,
+   and the full entry took it every frame. Only with nothing else that can
+   have made the trap: from the function's start to t no branch, no store
+   but to the stack, Rn and the store's registers unchanged (or its base by
+   a known amount); before the jsr, within REC_LAT of the trap, no branch
+   and no store but to the stack; the store wrote a watched address (the
+   trap's write). Recorded here too. 1: learnt; 0: not such a trap, or the
+   slot another place's in use (its first trap in this frame noted, as
+   cap_put's: the second takes the slot). */
+static int cap_prput(const frame_t *f, u32 t)
+{
+    int ix = (int)((t >> 1) & (CAP_N - 1)), n, k, j;
+    cap_t *e = &mon_capt[ix];
+    u32 pr = f->pr, c0, p, a, v;
+    u16 oc, os, o;
+    s32 add, imm;
+    memo_t d;
+
+    if ((pr & 1) || ((pr ^ t) & 0xFFF00000u) || !readable(pr - 4) || !readable(pr - 1))
+        return 0;
+    oc = real_code(pr - 4);
+    if ((oc & 0xF0FF) != 0x400B)
+        return 0;                                   /* (jsr @Rn) */
+    n = (int)((oc >> 8) & 15);
+    c0 = f->r[n];
+    if (c0 > t || t - c0 > 4 || (c0 & 1))
+        return 0;
+    k = (int)((t - c0) / 2);
+    for (p = c0; p < t; p += 2)
+    {
+        if (!readable(p))
+            return 0;
+        o = real_code(p);
+        if (delayed_branch(o) || (o & 0xF900) == 0x8900 || (writes_mem(o) && store_base(o) != 15) || reg_effect(o, (u32)n, &imm))
+            return 0;
+    }
+    for (j = k + 2, p = pr - 6; j < REC_LAT; j++, p -= 2)
+    {
+        if (!readable(p))
+            return 0;
+        o = real_code(p);
+        if (delayed_branch(o) || (o & 0xF900) == 0x8900 || (writes_mem(o) && store_base(o) != 15))
+            return 0;
+    }
+    for (p = c0 - 4096; p < c0 + 4096; p += 2)     /* a branch (not a call) into the function's start up to t: a way
+                                                       there without the jsr, PR and Rn left from it (a loop at the start;
+                                                       data that looks like one: refused all the same) */
+    {
+        u32 to;
+
+        if (readable(p) && branch_to(p, o = real_code(p), &to) && (o >> 12) != 0xB && to >= c0 && to <= t)
+            return 0;
+    }
+    os = real_code(pr - 2);
+    if (!store_size(os) || !rec_decode(pr - 2, os, c0, t, t, t, 1, &d) || d.base == 15)
+        return 0;
+    a = store_addr(&d, f->r, f->gbr);
+    v = f->r[(int)d.vreg];
+    add = (s32)d.x - d.delta;
+    if (!watched(a) || (a & (d.lng ? 3u : 1u)) || add < -32768 || add > 32767)
+        return 0;
+    if (!(e->pc == t && e->soff == CAP_PR && e->op == real_code(t) && e->op_s == os && e->gen == (u8)(0x40 | k << 4 | n)) &&
+        cap_held(t))
+    {                                               /* (learnt already: meas_fast's checks failed this once, recorded below) */
+        cap_rpc[cap_rnext] = t;
+        cap_rfr[cap_rnext] = mon_frames;
+        cap_rnext = (cap_rnext + 1) % CAP_RN;
+        mon_cap[13]++;
+        return 0;
+    }
+    if (is_vreg(a))
+    {
+        cap_set(a, d.lng ? (u16)(v >> 16) : (u16)v);
+        if (d.lng)
+            cap_set(a + 2, (u16)v);
+        mon_cap[12]++;
+    }
+    if (e->pc == t && e->soff == CAP_PR && e->op == real_code(t) && e->op_s == os && e->gen == (u8)(0x40 | k << 4 | n))
+        return 1;
+    e->pc = 0;
+    e->op = real_code(t);
+    e->kind = (u8)(d.lng ? 2 : 1);
+    e->base = (u8)d.base;
+    e->add = (s16)add;
+    e->vreg = (u8)d.vreg;
+    e->xreg = d.xreg >= 0 ? (u8)d.xreg : 0xFF;
+    e->op_s = os;
+    e->soff = CAP_PR;
+    e->gen = (u8)(0x40 | k << 4 | n);
+    mon_capx[ix] = 0;
+    e->pc = t;
+    mon_capu[ix] = mon_frames;
+    mon_cap[2]++;
+    cap_prn++;
     return 1;
 }
 
@@ -2744,11 +2879,14 @@ static void cap_learn(const frame_t *f, u32 flags)
     cap_t *e = &mon_capt[(t >> 1) & (CAP_N - 1)];
     int late, i, unsure, again, learnt;
 
+    cap_pr = f->pr;
     if (!readable(t) || (t & 1))
     {
         mon_cap[3]++;
         return;
     }
+    if (flags && !trap_late(t, f->pr) && cap_prput(f, t))
+        return;                                     /* 1.00: a store in a call's delay slot, learnt and recorded */
     if (e->pc == t && e->op == real_code(t) && !e->kind && !e->vreg && e->gen == sbp_gen)
     {                                               /* nothing to work out there, its store breakpoints in */
         mon_cap[3]++;
@@ -2783,7 +2921,7 @@ static void cap_learn(const frame_t *f, u32 flags)
                                                        to meas_fast, and one at t: its code there checked) */
             {
                 for (i = 0; i < ncand; i++)
-                    if (cand[i].plant && cand[i].s != t + (u32)((s32)e->soff * 2) && cand[i].s != t)
+                    if (cand[i].plant && cand[i].s != cap_sat(e, t) && cand[i].s != t)
                         sbp_put(cand[i].s);
                 pl_add(t);
             }
@@ -2924,7 +3062,8 @@ u32         mon_mfr[17];                            /* meas_fast: the game's R[0
                                                        stack; a game's stack may have little room below its pointer: 0.94
                                                        and 0.95 took 80 bytes there, 116 for a trap the full entry took,
                                                        and games crashed or hung from their first frames) */
-u32         mon_mfstk[32];                          /* meas_fast: the stack mon_mf_frame_end runs on */
+u32         mon_mfstk[48];                          /* meas_fast: the stack mon_mf_frame_end runs on (1.00: also
+                                                       mon_loop_end and mon_sbp_fast; 32 words before) */
 static u32  ms_max, ms_max_at, ms_tmax, ms_busy;
 static u32  ms_hist[8];
 static u32  dl_cd;                                  /* after a desktop load: CD block accesses still to note (see dl_note) */
@@ -3107,11 +3246,12 @@ static void meas_snap(volatile u32 *m)
     m[9] = mon_mf[6];
     m[10] = R8(0xFFFFFE16u);                        /* TCR: the FRT's clock */
     m[11] = busy;
-    m[13] = (u32)meas_on() | (mon_mf[9] ? 2u : 0u) | 4u | 8u | 16u | 32u | 64u;    /* 4: counted by meas_fast (0.93); 8: 0.95
+    m[13] = (u32)meas_on() | (mon_mf[9] ? 2u : 0u) | 4u | 8u | 16u | 32u | 64u | 128u;    /* 4: counted by meas_fast (0.93); 8: 0.95
                                                                    (traps timed, the places' capture, [12] all the
                                                                    rest); 16: 0.97 (VDP2's registers only); 32: 0.98
                                                                    (the copy-loop skip: snap_t.loop); 64: 0.99 (each trap kind timed:
-                                                                   m[88], m[89], slave[5-7], tk) */
+                                                                   m[88], m[89], slave[5-7], tk); 128: 1.00
+                                                                   (snap_t.fast; cap_diff 60) */
     for (i = 0; i < 8; i++)
         m[14 + i] = hist[i];
     for (i = 0; i < MPC_N / 32; i++)
@@ -3247,7 +3387,7 @@ static void cap_merge(int diff)
     for (i = 0; i < N_VREGS; i++)
         if (cap_has(i))
         {
-            if (diff && vregs[i] != mon_capv[i] && ncap_diff < 64)
+            if (diff && vregs[i] != mon_capv[i] && ncap_diff < 60)
                 cap_diff[ncap_diff++] = 0x80000000u | i * 2u << 16 | vregs[i];
             vregs[i] = mon_capv[i];
             mon_cap[7]++;
@@ -3812,7 +3952,8 @@ static void cap_upd(u32 a, u16 v)                  /* 0.99: as cap_set, only wha
         mon_capw[o] = 1;
 }
 
-static int src_ram(u32 a)                          /* work RAM, high or low, cached or not (a copy loop's source) */
+static inline __attribute__((always_inline)) int src_ram(u32 a)    /* work RAM, high or low, cached or not (a copy loop's
+                                                                      source; 1.00: inline, mon_loop_end's code together) */
 {
     return (a >= 0x06000000u && a < 0x06100000u) || (a >= 0x26000000u && a < 0x26100000u) ||
            (a >= 0x00200000u && a < 0x00300000u) || (a >= 0x20200000u && a < 0x20300000u);
@@ -3862,7 +4003,7 @@ void mon_loop_arm(u32 ix)
 void mon_loop_end(void)
 {
     const cap_t *e = &mon_capt[mon_lp[5] & (CAP_N - 1)];
-    u32 sz = mon_lp[8], s0 = mon_lp[6], d0 = mon_lp[7], s, d, n, k;
+    u32 sz = mon_lp[8], s0 = mon_lp[6], d0 = mon_lp[7], s, d, n, k, o;
 
     mon_lp[0] = 0;
     BBRA = 0;
@@ -3871,20 +4012,117 @@ void mon_loop_end(void)
     d = mon_mfr[e->base] + (u32)(s32)e->add;
     if (e->xreg != 0xFF)
         d += mon_mfr[e->xreg & 15];
-    n = (s - s0) >> (sz == 4 ? 2 : 1);              /* (no division: a library call on the trap path) */
+    n = sz == 4 ? (s - s0) >> 2 : (s - s0) >> 1;    /* (no division, no shift by a variable: library calls on the trap
+                                                       path, more code cold in the cache) */
     if (!(e->gen & 0x80) || (e->kind == 2 ? 4u : 2u) != sz || s < s0 || ((s - s0) & (sz - 1)) || n > 256 ||
         d - d0 != n * sz || !src_ram(s0) || !src_ram(s) || !watched(d0) || !watched(d))
     {
         mon_lp[4]++;                                /* (in the snap's pauses, cap_n[6]: the shadow not exact) */
         return;
     }
-    for (k = 1; k <= n; k++)
+    n *= sz / 2;                                    /* registers after the first word (a long is two) */
+    s0 += sz;
+    o = ((d0 & 0x1FFu) + sz) / 2;                   /* (1.00: the shadow written here, not by a cap_upd call a
+                                                       register: 241 us an exit in 0.99; past 0x1FF: not VDP2's) */
+    for (k = 0; k < n && o + k < N_VREGS; k++)
     {
-        cap_upd(d0 + k * sz, R16(s0 + k * sz));
-        if (sz == 4)
-            cap_upd(d0 + k * sz + 2, R16(s0 + k * sz + 2));
+        u16 v = R16(s0 + k * 2);
+
+        if (mon_capv[o + k] != v)                   /* (only what changed written: cart RAM writes are slow) */
+            mon_capv[o + k] = v;
+        if (!mon_capw[o + k])
+            mon_capw[o + k] = 1;
     }
-    mon_lp[3] += n * (sz / 2);                      /* (registers: a long is two) */
+    mon_lp[3] += n;
+}
+
+/* 1.00: from crt.S's illegal instruction entry (ginst_entry, on mon_mfstk,
+   the game's registers in R[] as meas_fast's), a store breakpoint whose
+   store its first hit decoded (sbp_hit: sbp_d) taken here, not through the
+   full entry: recorded (a VDP2 register: the shadow), done (channel B off
+   around the debugger's own write), the game on after it. 0.99 timed hits
+   through the full entry at 1.3 ms each or more (its code cold in the
+   cache, read over the cart bus): Metal Slug has about 9 a frame. 0: the
+   full entry takes it (not one, its first hit, a capture trap that came in
+   the entry's first instructions, the capture off, a watch or a step, the
+   reset button's frames, the reset button pressed, an address error, the
+   SAROO's CS1, the debugger, the 16 bytes below the game's stack pointer;
+   @-R0 or @-R15, which R[] can't give back: crt.S's way out takes R0 from
+   the game's stack, R15 from the exception's frame). pcp: the game's PC on
+   its stack. rec_learn isn't run here (its first hit ran it). */
+static int in_debugger(u32 a);
+
+int mon_sbp_fast(u32 *pcp)
+{
+    u32 pc = *pcp, s = mon_mfr[15], a, v, t0, dt, c;
+    u16 b = 0;
+    u8 temp;
+    int i, sz, w;
+    const sbpd_t *d;
+
+    if (!mon_mf[0] || watch_on || ubc_step || rec_on || rec_bg || mon_nmi ||
+        (mon_self && mon_self + 8 <= s && mon_self + 16 >= s))
+        return 0;
+    for (i = 0; i < nsbp && sbp[i] != pc; i++)
+        ;
+    if (i == nsbp || !sbp_d[i].sz || CODE(pc) != BP_OP)
+        return 0;
+    d = &sbp_d[i];
+    sz = d->sz;
+    a = mon_mfr[d->base] + d->x + (d->xr ? mon_mfr[0] : 0u) - (d->pre ? (u32)sz : 0u);    /* (base 16: GBR, R[16]) */
+    v = mon_mfr[d->vreg];
+    if (d->pre && d->vreg == d->base)
+        v -= (u32)sz;                               /* (mov.l rn,@-rn stores rn already decremented) */
+    if ((a & (u32)(sz - 1)) || ((a & 0x0F000000u) == 0x04000000u && (a >> 28) <= 2) || in_debugger(a) ||
+        (d->pre && (d->base == 0 || d->base == 15)) || (a < s && a + (u32)sz > s - 16))
+        return 0;
+    temp = R8(0xFFFFFE13u);                         /* the FRT's TEMP, for the game (see mon_main) */
+    t0 = (u32)R8(0xFFFFFE12u) << 8;
+    t0 |= R8(0xFFFFFE13u);
+    if (is_vreg(a))
+    {
+        cap_upd(a, sz == 4 ? (u16)(v >> 16) : (u16)v);
+        if (sz == 4)
+            cap_upd(a + 2, (u16)v);
+        mon_cap[4]++;
+    }
+    w = watched(a);
+    if (w)
+    {
+        b = BBRB;
+        BBRB = 0;                                   /* (else the debugger's own write traps) */
+    }
+    if (sz == 4)
+        R32(a) = v;
+    else
+        R16(a) = (u16)v;
+    if (w)
+    {
+        (void)BRCR;
+        BBRB = b;
+    }
+    if (d->pre)
+        mon_mfr[d->base] -= (u32)sz;
+    *pcp = pc + 2;
+    if (w)
+    {                                               /* stays while it writes the watched registers (as sbp_hit) */
+        sbp_vdp[i] = 1;
+        sbp_hits[i] = 0;
+        sbp_seen[i] = mon_frames;
+    }
+    else if (++sbp_hits[i] >= SBP_TRIES)
+        sbp_drop(i);
+    dt = (((u32)R8(0xFFFFFE12u) << 8 | R8(0xFFFFFE13u)) - t0) & 0xFFFFu;
+    c = R8(0xFFFFFE16u) & 3;                        /* TCR: in clock/8 ticks */
+    if (dt >= 0x1000u)
+        mon_tk[9]++;
+    else
+    {
+        mon_tk[7]++;
+        mon_tk[8] += c == 1 ? dt << 2 : c == 2 ? dt << 4 : dt;
+    }
+    R8(0xFFFFFE12u) = temp;
+    return 1;
 }
 
 static void ubc_apply(void)
@@ -4734,8 +4972,12 @@ static void snapshot(const frame_t *f)
     s->slave[7] = mon_tk[4];
     s->tk[0] = mon_tk[5];
     s->tk[1] = mon_tk[6];
-    for (i = 0; i < 64; i++)
+    for (i = 0; i < 60; i++)
         s->cap_diff[i] = i < ncap_diff ? cap_diff[i] : 0;
+    s->fast[0] = mon_tk[7];                         /* 1.00 */
+    s->fast[1] = mon_tk[8];
+    s->fast[2] = mon_tk[9];
+    s->fast[3] = cap_prn;
     s->slave[4] = sj_mbox ?R32((sj_mbox & 0x07FFFFFFu) | 0x20000000u) : 0;
     for (i = 0; i < 16; i++)
         s->slave[8 + i] = R32(0x26000FC0u + (u32)i * 4);

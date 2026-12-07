@@ -263,6 +263,18 @@ only the shadow's registers whose value changed are written (cart RAM
 writes are slow). DEBUG.LOG times each kind of trap apart: the fast path,
 copy-loop exits, full entries and store breakpoint hits (the last two in
 mon_main only), to show where a frame's time goes.
+1.00: 0.99's numbers on Metal Slug: store breakpoint hits took at least
+1.27 ms each, about 8.6 a frame; copy-loop exits 241 us each, about 5 a
+frame; one full entry a frame (701 us), for a call's delay-slot store.
+Store breakpoint hits now take a short way in crt.S (ginst_entry) and a
+small C function (mon_sbp_fast) that does the store from a decode cached
+at the first hit, without mon_main. It is not used while a watch, a step,
+a recording, a stop request or the debugger's own note is in the way,
+for a store near the stack pointer, nor for anything it can't decode.
+A store in a jsr's delay slot whose trap lands in the called function's
+first instructions is now learnt (at PR - 2) and taken on the fast path.
+Copy-loop exits do less work per word. DEBUG.LOG has a STORE BREAKPOINT
+HITS ON THE FAST WAY line.
 Silently lost before, counted now: a store falling into the VBLANK
 handler or into a called function (PR left from an earlier call), a
 store on a word a PC-relative load reads, a caller's store before a bt

@@ -36,7 +36,7 @@ _mon_header:
 	mov	#\code, r0
 .endm
 
-	entry	_ginst_entry, 4		! general illegal instruction (also the breakpoints)
+	! _ginst_entry (general illegal instruction, also the breakpoints): below
 	entry	_sinst_entry, 6		! slot illegal instruction
 	entry	_caddr_entry, 9		! CPU address error
 	entry	_daddr_entry, 10	! DMA address error
@@ -499,7 +499,96 @@ ignore:					! (r1: which exception)
 	rte
 	nop
 
+! General illegal instruction (the debugger's breakpoints, store breakpoints
+! too). 1.00: with the capture on, first mon_sbp_fast (mon.c) on mon_mfstk,
+! the game's registers in R[] (mon_mfr) as meas_fast puts them: a store
+! breakpoint whose store an earlier hit decoded is done there and the game
+! goes on after it through meas_fast's end (_mon_mf_tail: R[] back, the
+! reset button taken if it came meanwhile); anything else, the full entry.
+! The interrupt level goes to 15 first, as common's: no game interrupt (and
+! no capture trap) comes in here after that; one that came before it is
+! noted by ubr_entry (mon_self) and mon_sbp_fast leaves it to the full entry.
+	.global	_ginst_entry
+_ginst_entry:
+	mov.l	r0, @-r15
+	stc	sr, r0
+	or	#0xF0, r0
+	ldc	r0, sr
+	mov.l	mf_p0, r0		! the capture on (mon_mf[0])
+	mov.l	@r0, r0
+	tst	r0, r0
+	bt	60f
+	mov.l	busy_p0, r0		! (the debugger running: the full entry ignores it)
+	mov.l	@r0, r0
+	tst	r0, r0
+	bf	60f
+	mov.l	mfr_p0, r0		! R[]
+	mov.l	r1, @(4, r0)
+	mov.l	r2, @(8, r0)
+	mov.l	r3, @(12, r0)
+	mov.l	r4, @(16, r0)
+	mov.l	r5, @(20, r0)
+	mov.l	r6, @(24, r0)
+	mov.l	r7, @(28, r0)
+	mov.l	r8, @(32, r0)
+	mov.l	r9, @(36, r0)
+	mov.l	r10, @(40, r0)
+	mov.l	r11, @(44, r0)
+	mov.l	r12, @(48, r0)
+	mov.l	r13, @(52, r0)
+	mov.l	r14, @(56, r0)
+	mov	r0, r8
+	mov.l	@r15, r0
+	mov.l	r0, @r8			! R[0]: the pushed r0
+	mov	r15, r0
+	add	#12, r0
+	mov.l	r0, @(60, r8)		! R[15]: as before the exception (r0, PC, SR on it)
+	mov	r8, r1
+	add	#64, r1
+	stc	gbr, r0
+	mov.l	r0, @r1			! R[16]: GBR
+	mov	r15, r12		! r12: the game's stack (C keeps r8-r14)
+	mov.l	mfstk_p0, r15
+	sts.l	pr, @-r15
+	sts.l	mach, @-r15
+	sts.l	macl, @-r15
+	mov.l	sbp_fast_p0, r0
+	mov	r12, r4
+	jsr	@r0
+	add	#4, r4			! r4: the game's PC, on its stack
+	lds.l	@r15+, macl
+	lds.l	@r15+, mach
+	lds.l	@r15+, pr
+	mov	r12, r15
+	tst	r0, r0
+	bt	61f
+	mov.l	nmi_p, r0		! done: meas_fast's end (r0 mon_nmi)
+	bra	_mon_mf_tail
+	mov.l	@r0, r0
+61:
+	mov.l	mfr_p0, r0		! not taken here: R[] back (unchanged), r0 still pushed
+	mov.l	@(4, r0), r1
+	mov.l	@(8, r0), r2
+	mov.l	@(12, r0), r3
+	mov.l	@(16, r0), r4
+	mov.l	@(20, r0), r5
+	mov.l	@(24, r0), r6
+	mov.l	@(28, r0), r7
+	mov.l	@(32, r0), r8
+	mov.l	@(36, r0), r9
+	mov.l	@(40, r0), r10
+	mov.l	@(44, r0), r11
+	mov.l	@(48, r0), r12
+	mov.l	@(52, r0), r13
+	mov.l	@(56, r0), r14
+60:
+	bra	common			! the full entry (the stack: r0, PC, SR)
+	mov	#4, r0
+
 	.align	2			! (the entries' constants: the pool at the end is too far)
+mfr_p0:		.long	_mon_mfr
+mfstk_p0:	.long	_mon_mfstk + 192
+sbp_fast_p0:	.long	_mon_sbp_fast
 mf_p0:		.long	_mon_mf
 rec_fast_p0:	.long	_mon_rec_fast
 busy_p0:	.long	_mon_busy
@@ -736,7 +825,7 @@ frames_p1:	.long	_mon_frames
 frame_end_p:	.long	_mon_mf_frame_end
 mpc_p:		.long	_mon_mpc
 mfr_p:		.long	_mon_mfr
-mfstk_p:	.long	_mon_mfstk + 128
+mfstk_p:	.long	_mon_mfstk + 192
 capt_p:		.long	_mon_capt
 lp_p:		.long	_mon_lp
 loop_end_p:	.long	_mon_loop_end
@@ -772,8 +861,50 @@ clr_w:		.short	0x3F3F		! ~0xC0C0: the four match flags
 	nop
 12:
 	mov.b	@(14, r4), r0		! the store, at pc + soff * 2: its code as when learnt
+	cmp/eq	#-128, r0		! 1.00: soff -128 (mon.c CAP_PR, cap_prput), the store in
+	bf	52f			! the delay slot of a jsr @Rn into the function the
+	mov.b	@(15, r4), r0		! trap came in, k instructions from its start (gen
+	mov	r0, r7			! 0x40 | k << 4 | n): R[n] + 2k must be the trap's
+	and	#15, r0			! PC, PR even and in its MB, PR - 4 that jsr; the
+	shll2	r0			! store at PR - 2
+	mov.l	@(r0, r8), r1		! r1: R[n]
+	mov	r7, r0
+	shlr2	r0
+	shlr	r0
+	and	#6, r0			! 2k
+	add	r1, r0
+	cmp/eq	r3, r0
+	bf	9b
+	sts	pr, r1			! r1: PR (the game's: meas_fast's frame_end call put it back)
+	mov	r1, r0
+	xor	r3, r0
+	shlr16	r0
+	shlr2	r0
+	shlr2	r0
+	tst	r0, r0
+	bf	9b
+	mov	r1, r0
+	tst	#1, r0
+	bf	9b
+	mov	r7, r0
+	and	#15, r0
+	shll8	r0
+	mov	#0x40, r5
+	shll8	r5
+	add	#0x0B, r5
+	or	r5, r0			! 0x400B | n << 8: jsr @Rn
+	add	#-4, r1
+	mov.w	@r1, r5
+	extu.w	r5, r5
+	cmp/eq	r5, r0
+	bf	9b
+	mov	r1, r0
+	bra	51f
+	add	#2, r0			! r0: PR - 2
+52:
 	shll	r0
 	add	r3, r0
+51:
 	mov.w	@r0, r0
 	mov	r0, r1
 	mov.w	@(12, r4), r0

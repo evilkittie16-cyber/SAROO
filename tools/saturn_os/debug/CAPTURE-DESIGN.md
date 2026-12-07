@@ -192,7 +192,23 @@ count's 5 stores writes through to cart RAM (recording needs 1-2). The
 cost is acceptable as it is, so step 2 goes ahead without the loop
 rebuild of section 3 coming first.
 
-## Step 2 as built (0.94; its bugs fixed in 0.95, 0.96, 0.97, 0.98 and 0.99)
+## Step 2 as built (0.94; its bugs fixed in 0.95, 0.96, 0.97, 0.98, 0.99 and 1.00)
+
+1.00 (0.99 on hardware, Metal Slug: store breakpoint hits at least 1.27 ms
+each, about 8.6 a frame; copy-loop exits 241 us, about 5 a frame; one full
+entry a frame, 701 us, for the jsr slot store at 0607BB56 trapping at
+0607BC74; 5621 timings over 0x1000 ticks, likely the FRT cleared by its
+compare match in long entries). Store breakpoint hits: crt.S's
+ginst_entry saves the registers to mon_mfr, switches to mon_mfstk and
+calls mon_sbp_fast, which does the store from sbp_d (the decode sbp_hit
+caches at the first hit), updates the shadow and the hit counts, and
+leaves through mon_mf_tail; anything it can't vouch for falls back to the
+old way. Its time goes to mon_tk[7-9], in the snap at q+240 (snap_t.fast,
+cap_diff cut to 60). The jsr slot store: cap_prput learns a store at PR - 2
+when PR - 4 is jsr @Rn and the trap lands within 4 bytes of R[n] with no
+branch, store or Rn change between (soff CAP_PR, gen 0x40|k<<4|n);
+meas_fast checks R[n] + 2k, PR and the jsr at run time. mon_loop_end
+counts with fixed shifts and writes the shadow inline.
 
 0.99 (0.98 on hardware: 6456 copies skipped, 129024 words rebuilt, none
 cut short or failed, the level's picture right but one line near its top
