@@ -139,7 +139,21 @@ A USB stack is about 2-4 KB, so it can't go in ITCM.
    two-file fromelf step? Command-line build:
    `UV4.exe -b ssmaster.uvprojx -t App`.
 
-## U2 design: reading files over USB (built 2026-12-07, os120, not yet tested on hardware)
+## U2 design: reading files over USB (WORKS on hardware, os120, 2026-12-07)
+
+Hardware results (os120, COM6):
+- **ping:** API 2, build 20261207.
+- **ls /SAROO:** lists every file.
+- **get:** ssfirm.bin (484,246 bytes) at 296 KB/s and mcuusb.bin both match the
+  os120 copies by hash. saroo.log ran at 282 KB/s.
+- **vhdls:** works. **vhdget DEBUG.LOG:** 7,799 bytes, identical to the copy read
+  from the card after the 1.00 test.
+- **Shell:** still answers afterwards.
+- **Found:** mcuapp's RTX tick is 100 Hz (10 ms), not 1 ms. That made the
+  uptime count 10× slow, so the 10 s wait was really about 100 s, and the
+  "PC stopped reading" timeout was 20 s. Fixed in os121 (mcuusb 99D1B66E,
+  `TICK_MS`); mcuapp is unchanged.
+- **Not yet done:** fetching while Metal Slug plays with CD audio.
 
 As built:
 - **mcuusb.bin:** 17,576 bytes. That's 4.2 KB code; the rest is buffers,

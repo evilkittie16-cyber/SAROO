@@ -568,7 +568,8 @@ typedef u32 (*u32_fn)(void);
 #define SVC(i, t)   ((t)svc[i])
 #define LOCK()      SVC(USB_SVC_FS_LOCK, void_fn)()
 #define UNLOCK()    SVC(USB_SVC_FS_UNLOCK, void_fn)()
-#define DELAY(ms)   SVC(USB_SVC_OS_DELAY, delay_t)(ms)
+#define TICK_MS     10              /* mcuapp's RTX runs at OS_TICK_FREQ 100 */
+#define DELAY(t)    SVC(USB_SVC_OS_DELAY, delay_t)(t)    /* t in ticks of TICK_MS */
 
 #define LINK_VERSION 1
 #define CHUNK        4096           /* bytes read per fs_lock hold */
@@ -630,7 +631,7 @@ static int tx_write(const u8 *p, u32 n)
 		if(m){
 			idle = 0;
 		}else{
-			if(!configured || ++idle > 2000)
+			if(!configured || ++idle > 2000/TICK_MS)
 				return -1;          /* PC gone or not reading for 2 s */
 			DELAY(1);
 		}
@@ -819,9 +820,9 @@ static void link_worker(void *arg)
 	crc_init();
 	for(;;){
 		if(!cmd_pending){
-			DELAY(5);
-			up_ms += 5;
-			if(++idle == 400)          /* 2 s quiet: let READ's file go */
+			DELAY(1);                  /* one tick: 10 ms */
+			up_ms += TICK_MS;
+			if(++idle == 2000/TICK_MS) /* 2 s quiet: let READ's file go */
 				rfil_close();
 			continue;
 		}
