@@ -317,6 +317,55 @@ the disc, then the reset button: `watch` showed the whole stop summary (5
 sent 0, among the MCU's own log. No desktop load was done, so no `dl_note`
 lines were expected. Cost still not measured.
 
+**Open problem (2026-12-07, os122 + debug = 8, watch running):**
+- After that stop, the desktop's games list came up empty. COM6 stayed in
+  Windows but didn't answer, and the PC's sarlink process hung in a port
+  call. A power cycle cleared it.
+- Desktop load of Metal Slug S2: the log shows the whole state file read
+  (last: the 4-byte DBGI read at 22:29:40), then nothing at all from the MCU
+  for ~3 minutes. Then the game ran. During the run USB was dead again (ping
+  hangs, the process can't be killed). The game was playable, but the
+  picture stayed wrong: two credit counters (04 and 05) and a seam with
+  another scene's backdrop on the left fifth, as if one layer kept a stale
+  frame.
+- After a power cycle, with no PC program opened since, the games list was
+  empty again and a ping hung. So the PC watch is not needed for it.
+- With `debug = 8` removed again: the slot 2 desktop load started without the
+  long stall, the picture was right at first, then the backdrop went wrong
+  and there was no music. A ping during the game still hung. So `debug = 8`
+  is not what kills USB; the bad picture/sound is the state load itself
+  (slot 2 may be from an older build: retest with a fresh save).
+- User found: RETURN TO DESKTOP from the debugger (mon.c quit_to_desktop ->
+  os_return, the return without a reset) leaves the games list blank. That
+  explains the first blank list (after the reset-button stop). The STM32 is
+  never reset there, so it may still be in the game's CD mode when the OS
+  asks for the list. A debugger bug of its own, not U3a's.
+- Then, after a fresh power cycle, a debugger save in Metal Slug failed
+  ("SAVE FAILED: IS THERE A /STATE FOLDER?", the folder is there) and COM6
+  had vanished from Windows (device not present). File calls failing, the
+  list blank, USB gone while the game runs on from RAM: all fit **the STM32
+  crashing (HardFault or similar)** during play. Suspect mcuusb.bin (new since
+  os119; os118 and earlier did saves and desktop loads fine). Next: the same
+  test with mcuusb.bin renamed away (mcuapp runs without it).
+- With mcuusb.bin renamed away (no USB code at all): a debugger save in
+  Metal Slug sent the console to the BIOS CD player (the SAROO stopped:
+  STM32 crash or reset). So mcuusb.bin is not the cause. Left versus os118
+  (saves fine): mcuapp 8C83018D -> E66DE821 (U1/U2 hooks, FPGA_WATCH, ITCM 32
+  bytes free) and KERNEL 1.00 -> 1.01. ssfirm is the same (E999B924).
+- With os118's mcuapp (8C83018D) + 1.01 kernel: **the save worked.** So
+  the fault is in the mcuapp changes since: FPGA_WATCH (f9487d0) or the
+  U1/U2 hooks (b970b1d, 266f58f). Every symptom fits a spontaneous **STM32
+  restart**: CD player, then later file calls failing, the list blank and USB
+  gone (a restarted STM32 loads ssfirm again and waits for a Saturn reset).
+  FPGA_WATCH calls NVIC_SystemReset() when ST_CTRL bit 15 (st_lock) reads 0
+  twice with the ID reading "SR". st_lock is cleared only by FPGA_NRESET
+  (ST_GPIO0, pulsed only at boot), so a false read is the suspect. Next: a
+  test mcuapp = today's source with the fpga_watch() call taken out.
+- Not caused by usb_puts (it never waits) as far as the code shows. Not
+  known yet whether `debug = 8`, the PC watch, the new kernel or mcuusb is the
+  trigger. Next: the same load with no PC program open, then with `debug`
+  removed.
+
 **Built 2026-12-07 (Saturn OS 1.01, os122):**
 - **Finding: slot 0x3C is silent by default.** It is the resident `printk`,
   which only calls stm32_puts when `res_to_stm32` is set, which is

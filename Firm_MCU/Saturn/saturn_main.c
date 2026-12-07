@@ -1192,8 +1192,11 @@ void saturn_config(void)
 		u32 probe = *(volatile u32*)SDRAM_SYSINFO;
 		printk("SDRAM lock: %s (probe %08x)\n", (ST_CTRL&0x8000)? "on" : "no lock in this FPGA", probe);
 	}
-	// [FPGA_WATCH] arm the reload check (see fpga_watch) only if bit 15 kept the 1
-	fpga_watch_armed = (ST_CTRL&0x8000)? 1 : 0;
+	// [FPGA_WATCH] arm the reload check (see fpga_watch) only if bit 15 kept the 1.
+	// TEST os123: never armed. os119-os122 (watch on) restarted the STM32 during
+	// play (a debugger save went to the CD player); os118's mcuapp, without the
+	// watch, saved fine. If this build saves, the watch fired falsely.
+	fpga_watch_armed = 0;
 
 	sem_wait_irq   = osSemaphoreNew(1, 0, NULL);
 	sem_wait_disc  = osSemaphoreNew(1, 0, NULL);
