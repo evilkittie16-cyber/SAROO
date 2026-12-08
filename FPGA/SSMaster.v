@@ -193,7 +193,20 @@ module SSMaster(
 	end
 
 	// fsmc read/write sync
-	reg ale_set, ale_ack;
+	// [ALE_SYNC] (from tpunix aaf0988, 2026-12-05) ale_set rises with ST_ALE,
+	// at any moment against mclk, and fsmc_addr changes on the same edge. One
+	// flop (the original ale_ack) could go metastable: a runt ale_ack cleared
+	// ale_set with no st_rd_start/st_wr_start, ST_WAIT let the read finish, and
+	// st_reg_data_out still held a value decoded from a half-changed fsmc_addr
+	// (suspected for the ST_CTRL bit 15 misread that set off FPGA_WATCH during
+	// saves, os119-os122). Now two flops, then one pulse on ale_ack's rising
+	// edge: fsmc_addr has been stable for at least a clock before any reply.
+	// Each STM32 access is one clock (10 ns) longer.
+	reg ale_set;
+	(* preserve *) reg ale_sync;
+	(* preserve *) reg ale_ack;
+	reg ale_ack_d;
+
 	always @(posedge ale_ack or posedge ST_ALE)
 	begin
 		if(ale_ack==1)
@@ -202,14 +215,15 @@ module SSMaster(
 			ale_set <= 1;
 	end
 
-	//reg st_wr_start;
 	always @(posedge mclk)
 	begin
-		ale_ack <= ale_set;
-		//st_wr_start <= (ale_ack==1 && ST_WR==0);
+		ale_sync  <= ale_set;
+		ale_ack   <= ale_sync;
+		ale_ack_d <= ale_ack;
 	end
-	wire st_rd_start = (ale_ack==1 && ST_WR==1);
-	wire st_wr_start = (ale_ack==1 && ST_WR==0);
+	wire ale_pulse   = (ale_ack==1 && ale_ack_d==0);
+	wire st_rd_start = (ale_pulse && ST_WR==1);
+	wire st_wr_start = (ale_pulse && ST_WR==0);
 
 
 ///////////////////////////////////////////////////////
@@ -838,6 +852,9 @@ module SSMaster(
 	);
 
 	assign SS_WAIT = ss_ram_wait;
+	// [ALE_SYNC] unchanged: ale_set holds the wait from ST_ALE until ale_ack
+	// rises (through ale_sync, which needs no term of its own), ale_ack until it
+	// falls two clocks after st_rd_start/st_wr_start (was one).
 	assign ST_WAIT = st_ram_wait & ~ale_set & ~ale_ack;
 
 endmodule
