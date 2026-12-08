@@ -883,6 +883,32 @@ void ss_cmd_handle(void)
 // play: os122's mcuapp with no mcuusb.bin sent a debugger save to the CD
 // player, while os118 and os124 (no watch) saved fine. After a .sof load,
 // reset the STM32 by hand (ST-Link or the SAROO's power).
+//
+// [FPGA_CHECK] (os127, a test) The same check, only logged: what the bad read
+// was. led_task calls this each time it wakes (every 2 s idle, and at each LED
+// event). ST_CTRL is read again at once, then the ID and version, so the line
+// tells a wrong read (the second CTRL fine) from a bit really cleared (both
+// 0), and what came instead (the address left on the bus, FIFO data, 0xffff).
+// The STM32 has the FPGA's registers as strongly-ordered (not cached), and
+// FPGA_NRESET is never pulsed after start-up.
+volatile int fpga_chk_on;
+static int fpga_chk_bad;
+
+void fpga_check(void)
+{
+	u16 c, id, c2, ver;
+
+	if(fpga_chk_on==0)
+		return;
+	c = ST_CTRL;
+	id = FPGA_ID;
+	if((c&0x8000) && id==0x5253)
+		return;
+	c2 = ST_CTRL;
+	ver = REG16(FPGA_BASE+0x02);
+	fpga_chk_bad += 1;
+	printk("FPGACHK %d %04x %04x %04x %04x\n", fpga_chk_bad, c, id, c2, ver);	// CTRL, ID, CTRL again, VER
+}
 
 
 void sirq_task(void *arg)
@@ -1169,6 +1195,7 @@ void saturn_config(void)
 		u32 probe = *(volatile u32*)SDRAM_SYSINFO;
 		printk("SDRAM lock: %s (probe %08x)\n", (ST_CTRL&0x8000)? "on" : "no lock in this FPGA", probe);
 	}
+	fpga_chk_on = (ST_CTRL&0x8000)? 1 : 0;	// [FPGA_CHECK] only if bit 15 kept the 1
 
 	sem_wait_irq   = osSemaphoreNew(1, 0, NULL);
 	sem_wait_disc  = osSemaphoreNew(1, 0, NULL);
