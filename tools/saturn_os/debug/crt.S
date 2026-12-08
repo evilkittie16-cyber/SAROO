@@ -1217,6 +1217,10 @@ _vbi_entry:
 	mov	#0x68, r0
 	mov.w	r0, @r1
 43:
+	sts.l	pr, @-r15		! 1.02: the debugger's exception vectors put back
+	bsr	vec_chk			! where the game wrote its own (after the pool
+	nop				! below: here the code is near its constants' reach)
+	lds.l	@r15+, pr
 	mov.l	frames_p, r1		! (every VBLANK-IN counted: mon_frames, the trap count's frames)
 	mov.l	@r1, r0
 	add	#1, r0
@@ -1375,3 +1379,46 @@ frames_p:	.long	_mon_frames
 frame_p:	.long	_mon_frame
 stack_p:	.long	_mon_stack + 8192
 main_p:		.long	_mon_main
+
+! 1.02 (from vbi_entry, every VBLANK-IN; r0, r1 already saved, the rest kept):
+! each of the debugger's exception vectors the game wrote over (mon.c
+! vec_keep: Cotton Boomerang's start-up writes its crash handlers there) put
+! back, counted in mon_vec_fix. The same table vec_keep uses.
+vec_chk:
+	mov.l	r2, @-r15
+	mov.l	r3, @-r15
+	mov.l	r4, @-r15
+	stc	vbr, r0
+	mov.l	vec_tab_p, r1
+1:
+	mov.l	@r1+, r2		! the vector's offset (0: the end)
+	tst	r2, r2
+	bt	2f
+	add	r0, r2
+	mov.l	@r2, r4
+	mov.l	@r1+, r3		! the debugger's entry
+	cmp/eq	r3, r4
+	bt	1b
+	mov.l	r3, @r2
+	mov.l	vec_fix_p, r2
+	mov.l	@r2, r4
+	add	#1, r4
+	bra	1b
+	mov.l	r4, @r2
+2:
+	mov.l	@r15+, r4
+	mov.l	@r15+, r3
+	rts
+	mov.l	@r15+, r2
+
+	.align	2
+vec_tab_p:	.long	_mon_vec_tab
+vec_fix_p:	.long	_mon_vec_fix
+	.global	_mon_vec_tab		! (vec_chk and mon.c vec_keep)
+_mon_vec_tab:	.long	4 * 4, _ginst_entry
+		.long	6 * 4, _sinst_entry
+		.long	9 * 4, _caddr_entry
+		.long	10 * 4, _daddr_entry
+		.long	11 * 4, _nmi_entry
+		.long	12 * 4, _ubr_entry
+		.long	0

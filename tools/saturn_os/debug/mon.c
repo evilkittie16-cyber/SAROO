@@ -106,6 +106,8 @@ volatile u32    mon_busy;                           /* crt.S: the exception the 
                                                        out clears it once mon_frame is read); 0: the game runs */
 u32             mon_game_vbi;                       /* the game's VBLANK-IN handler, called by vbi_entry */
 u32             mon_stack[2048];
+u32             mon_vec_fix;                        /* 1.02: exception vectors put back after the game wrote its own (vec_keep) */
+extern const u32 mon_vec_tab[];                     /* crt.S: vector offset, the debugger's entry; 0 ends it */
 extern u32      mon_bss_start[], mon_bss_end[];
 extern void     ginst_entry(void), sinst_entry(void), caddr_entry(void), daddr_entry(void), nmi_entry(void), ubr_entry(void),
                 vbi_entry(void);
@@ -3671,6 +3673,11 @@ static void link_stop(const frame_t *f, const char *what)    /* a full stop: wha
         *p++ = HDR->game[i];
     p = s_cpy(p, ", LINES NOT SENT ");
     p = s_dec(p, (s32)link_drop);
+    if (mon_vec_fix)                                /* 1.02: the game's own exception handlers replaced ours (vec_keep) */
+    {
+        p = s_cpy(p, ", EXCEPTION VECTORS PUT BACK ");
+        p = s_dec(p, (s32)mon_vec_fix);
+    }
     *p++ = '\n';
     p = s_cpy(p, "PC ");
     p = s_hex(p, f->pc, 8);
@@ -5163,6 +5170,30 @@ static int disp_known(void)
     return 1;
 }
 
+/* 1.02: the debugger's exception vectors (illegal instruction, slot illegal,
+   CPU and DMA address error, the reset button's NMI, user break) put back
+   wherever the game wrote its own. Cotton Boomerang's start-up writes its
+   crash handlers to 0x06000010/18/24/28 after mon_install: the next store
+   breakpoint (BP_OP) went to the game's handler, which loops forever (the
+   screen black, and the reset button's stop waits for VBLANKs that never
+   came). Checked here (every full entry, mon_install) and in vbi_entry
+   (crt.S, every VBLANK-IN, the same table: mon_vec_tab); a trap between the
+   game's write and the next of those still goes to the game. mon_vec_fix:
+   how many were put back. */
+static void vec_keep(u32 vbr)
+{
+    const u32 *t;
+
+    if ((vbr & 3) || !readable(vbr + 0x30))
+        return;
+    for (t = mon_vec_tab; *t; t += 2)
+        if (R32(vbr + t[0]) != t[1])
+        {
+            R32(vbr + t[0]) = t[1];
+            mon_vec_fix++;
+        }
+}
+
 /* The game's VBLANK-IN handler (vector 0x40) run through vbi_entry (crt.S)
    at interrupt level 14, so the VDP2 register writes it makes can be trapped
    as they happen: put back in place whenever the game sets its own. (The
@@ -5172,6 +5203,7 @@ static void vbi_hook(u32 vbr)
 {
     u32 v;
 
+    vec_keep(vbr);
     mon_cap[15] = (u32)disp_known();
     if (!readable(vbr + 0x100) || (vbr & 3))
         return;
