@@ -1,5 +1,5 @@
 /*******************************************************************
-* SAROO-HDTest 1.4: tests the FPGA hard disk controller (saroo_dev.h 9,
+* SAROO-HDTest 1.5: tests the FPGA hard disk controller (saroo_dev.h 10,
 * FPGA/HARD-DISK-PLAN.md) against the file calls, on /SAROO/DISK.VHD.
 *
 *  1. controller: HD_ID "HD" and the size the STM32 mapped (HD_SECT)
@@ -22,6 +22,7 @@
 *
 * Public domain. Uses tools/saroo_dev/saroo_dev.h (9).
 * 1.4: the STM32's FPGA register fixes shown (os132); the log says 1.4.
+* 1.5: bad timer reads can't fake a timeout (header 10); counted as TIME.
 * 1.3: every bad back-to-back read is logged (rc, words differing, whether it
 * is the other sector); the STM32's card-side counts are shown (os131).
 *******************************************************************/
@@ -58,17 +59,17 @@ static unsigned int diff(const unsigned int *a, const unsigned int *b, unsigned 
 static int old_read1(unsigned int lba, unsigned int *p)
 {
     volatile unsigned int *f = SAROO_HD_BUF;
-    unsigned int t0, st, i, first = 1;
+    unsigned int last, el = 0, st, i, first = 1;
 
     SAROO_HD_LBA_H = (unsigned short)(lba >> 16);
     SAROO_HD_LBA_L = (unsigned short)lba;
     SAROO_HD_COUNT = 1;
     SAROO_HD_CMD = 1;
-    t0 = saroo_time_us();
+    last = saroo_time_us();
     while ((st = SAROO_HD_STAT) & 0x8000u)
     {
         first = 0;
-        if (saroo_time_us() - t0 > 3000000u)
+        if (saroo_hd_tick_(&last, &el) > 3000000u)  /* 1.5: a bad timer read can't fake it */
             return -4;
     }
     if (first)
@@ -151,7 +152,7 @@ static void run_tests(void)
     }
     ++runs;
     seed = runs * 0x9E3779B9u;
-    saroo_logf("SAROO-HDTest 1.4 run %u\n", runs);
+    saroo_logf("SAROO-HDTest 1.5 run %u\n", runs);
 
     /* 1 */
     if (!saroo_present())
@@ -319,9 +320,9 @@ static void run_tests(void)
             val[8] = (int)old_bad;
             new_bad = b2b(0, 0, hd.sectors - 1u, ra, rb);
             set(9, new_bad == 0u, (int)new_bad);
-            saroo_logf("  back to back x%u: old protocol %u bad (%u done at once), new %u bad (register fixes %u, command resends %u; checks: stale %u, other sector %u, bad data %u, writes refused %u)\n",
+            saroo_logf("  back to back x%u: old protocol %u bad (%u done at once), new %u bad (register fixes %u, command resends %u, bad timer reads %u; checks: stale %u, other sector %u, bad data %u, writes refused %u)\n",
                        B2B_N, old_bad, old_instant, new_bad, saroo_hd_fix_regs_ - fr0, saroo_hd_fix_cmd_ - fc0,
-                       saroo_hd_bad_stale_, saroo_hd_bad_lba_, saroo_hd_bad_sum_, saroo_hd_bad_write_);
+                       saroo_hd_fix_time_, saroo_hd_bad_stale_, saroo_hd_bad_lba_, saroo_hd_bad_sum_, saroo_hd_bad_write_);
         }
     }
 
@@ -365,7 +366,7 @@ static void draw(void)
     int i;
 
     jo_set_printf_color_index(JO_COLOR_INDEX_White);
-    jo_printf(1, 1, "SAROO-HDTEST 1.4   RUN %u", runs);
+    jo_printf(1, 1, "SAROO-HDTEST 1.5   RUN %u", runs);
     for (i = 0; i < NTESTS; i++)
     {
         jo_printf_with_color(1, 3 + i, JO_COLOR_INDEX_White, "%d %-16s", i + 1, names[i]);
@@ -387,7 +388,7 @@ static void draw(void)
     jo_printf(1, 20, "FAST WRITE 64     %6u US   ", t_w64);
     jo_printf(1, 21, "FAST WRITE 1      %6u US   ", t_w1);
     jo_printf(1, 22, "OLD: %u BAD %u AT ONCE       ", old_bad, old_instant);
-    jo_printf(1, 23, "NEW: REG FIX %u CMD RESEND %u    ", saroo_hd_fix_regs_, saroo_hd_fix_cmd_);
+    jo_printf(1, 23, "NEW: REG FIX %u RESEND %u TIME %u   ", saroo_hd_fix_regs_, saroo_hd_fix_cmd_, saroo_hd_fix_time_);
     jo_printf(1, 24, "CHK: STALE %u LBA %u SUM %u WR %u    ", saroo_hd_bad_stale_, saroo_hd_bad_lba_, saroo_hd_bad_sum_, saroo_hd_bad_write_);
     jo_printf(1, 25, "CARD: NOT LANDED %u WR VERIFY %u  ", saroo_hd_card_ & 0xffffu, saroo_hd_card_ >> 16);
     jo_printf(1, 26, "1ST BAD: RC %d DIFF %u OTHER %u  ", last_rc, last_nd, last_other);

@@ -1,5 +1,5 @@
 /*
- * saroo_dev.h 9 - SD card files, an emulated hard disk, the game list and
+ * saroo_dev.h 10 - SD card files, an emulated hard disk, the game list and
  * game boot, a log file, crash dumps, a microsecond timer and the cart RAM
  * size for Saturn homebrew running on a SAROO (saturn-owned-sdram phase 5
  * firmware or newer; the disk needs no newer firmware than the file calls,
@@ -139,7 +139,9 @@ static inline unsigned int saroo_time_us(void)
 {
     unsigned int h1, h2, l;
 
-    if (SAROO_ID != 0x5253u)
+    /* header 10: one bad read of the ID made this return 0 (HDTest 1.4's
+       false disk timeouts), so the ID must fail three times */
+    if (SAROO_ID != 0x5253u && SAROO_ID != 0x5253u && SAROO_ID != 0x5253u)
         return 0;
     do {                                    /* two bus reads: retry on a carry */
         h1 = SAROO_TIMER_HI;
@@ -445,9 +447,27 @@ static unsigned int saroo_hd_fmc_;
    5 took any "not busy", and once read the previous command's data: a
    directory sector came back as zeros). A command that never showed up in
    HD_CMD is sent again. */
+/* Header 10: elapsed time that a bad timer read can't fake. The disk loops
+   sample the clock every few microseconds, so a step of 50 ms or more (or
+   backwards) between two samples is a bad read: not counted, but counted
+   here. HDTest 1.4: three -4 "timeouts" with no resend at all. */
+static unsigned int saroo_hd_fix_time_;
+
+static inline unsigned int saroo_hd_tick_(unsigned int *last, unsigned int *elapsed)
+{
+    unsigned int now = saroo_time_us(), d = now - *last;
+
+    *last = now;
+    if (d < 50000u)
+        *elapsed += d;
+    else
+        ++saroo_hd_fix_time_;
+    return *elapsed;
+}
+
 static inline int saroo_hd_cmd_(unsigned int cmd, unsigned int lba, unsigned int n, unsigned int seq)
 {
-    unsigned int t0, t1, st, k, c;
+    unsigned int last, el = 0, t1 = 0, st, k, c;
 
     c = (cmd & 0xffu) | (seq << 12);
     for (k = 0; ; k++)
@@ -463,7 +483,7 @@ static inline int saroo_hd_cmd_(unsigned int cmd, unsigned int lba, unsigned int
             return -3;
     }
     SAROO_HD_CMD = (unsigned short)c;
-    t0 = t1 = saroo_time_us();
+    last = saroo_time_us();
     for (;;)
     {
         unsigned int now;
@@ -472,8 +492,8 @@ static inline int saroo_hd_cmd_(unsigned int cmd, unsigned int lba, unsigned int
         /* done: not busy with this tag, on two reads in a row (header 9) */
         if (!(st & 0x8000u) && ((st >> 4) & 15u) == seq && SAROO_HD_STAT == st)
             break;
-        now = saroo_time_us();
-        if (now - t0 > 5000000u)                    /* 5 s: a slow card write is ~0.3 s */
+        now = saroo_hd_tick_(&last, &el);           /* elapsed us, header 10 */
+        if (now > 5000000u)                         /* 5 s: a slow card write is ~0.3 s */
             return -4;
         /* Stalled (header 9, os132): "done" with another tag for 2 ms, or busy
            for 0.4 s: the STM32 missed the command or one register access went
@@ -483,7 +503,7 @@ static inline int saroo_hd_cmd_(unsigned int cmd, unsigned int lba, unsigned int
         {
             ++saroo_hd_fix_cmd_;
             SAROO_HD_CMD = (unsigned short)c;
-            t1 = saroo_time_us();
+            t1 = now;
         }
     }
     return (st & 15u) ? -5 - (int)(st & 15u) : 0;
