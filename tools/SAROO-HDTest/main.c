@@ -1,5 +1,5 @@
 /*******************************************************************
-* SAROO-HDTest 1.0: tests the FPGA hard disk controller (saroo_dev.h 5,
+* SAROO-HDTest 1.1: tests the FPGA hard disk controller (saroo_dev.h 6,
 * FPGA/HARD-DISK-PLAN.md) against the file calls, on /SAROO/DISK.VHD.
 *
 *  1. controller: HD_ID "HD" and the size the STM32 mapped (HD_SECT)
@@ -12,9 +12,12 @@
 *     fast write -> file read, file write -> fast read, 1-sector fast writes
 *  7. the controller refuses sectors past the end and counts over 16
 *  8. with the console's own CD drive switched on: fast read still right
+*  9. 3000 one-sector reads back to back with header 5's protocol (a FAIL is
+*     the os128 fault: a stale "done" and the previous command's data)
+* 10. the same with header 6's protocol: must be 0 bad
 * Results on screen and appended to /SAROO/saroo.log. START runs it again.
 *
-* Public domain. Uses tools/saroo_dev/saroo_dev.h (5).
+* Public domain. Uses tools/saroo_dev/saroo_dev.h (6).
 *******************************************************************/
 #include <jo/jo.h>
 #include "saroo_dev.h"
@@ -22,22 +25,69 @@
 #define BUF         ((unsigned int *)0x00200000u)  /* low work RAM: 4 x 64 KB */
 #define BUF2        ((unsigned int *)0x00210000u)
 #define SAVE        ((unsigned int *)0x00220000u)
-#define NTESTS      8
+#define NTESTS      10
 #define GAP_LBA     1024u
 #define GAP_N       64u
+#define B2B_N       3000u
 
 enum { R_WAIT, R_PASS, R_FAIL, R_SKIP };
 
 static int          res[NTESTS];
 static int          val[NTESTS];
 static unsigned int runs, t_f1, t_f16, t_f64, t_s16, t_w64, t_w1, cmp_bad, cmp_places;
+static unsigned int old_bad, old_instant, new_bad;
 static saroo_disk   hd, slow;
 
 static const char *const names[NTESTS] =
 {
     "CONTROLLER", "OPEN FAST", "48 x 16 COMPARE", "VHD FOOTER", "TIMES",
-    "GAP WRITES", "BOUNDS", "REAL CD ON"
+    "GAP WRITES", "BOUNDS", "REAL CD ON", "B2B OLD PROTO", "B2B NEW PROTO"
 };
+
+static unsigned int diff(const unsigned int *a, const unsigned int *b, unsigned int words);
+
+/* header 5's command, unchanged (no read-back, no tag): one sector into p.
+   Counts a "done" seen on the first status read (the STM32 needs >100 us). */
+static int old_read1(unsigned int lba, unsigned int *p)
+{
+    volatile unsigned int *f = SAROO_HD_BUF;
+    unsigned int t0, st, i, first = 1;
+
+    SAROO_HD_LBA_H = (unsigned short)(lba >> 16);
+    SAROO_HD_LBA_L = (unsigned short)lba;
+    SAROO_HD_COUNT = 1;
+    SAROO_HD_CMD = 1;
+    t0 = saroo_time_us();
+    while ((st = SAROO_HD_STAT) & 0x8000u)
+    {
+        first = 0;
+        if (saroo_time_us() - t0 > 3000000u)
+            return -4;
+    }
+    if (first)
+        ++old_instant;
+    for (i = 0; i < 128u; i++)
+        p[i] = f[i];
+    return (st & 15u) ? -5 : 0;
+}
+
+/* B2B_N one-sector reads, alternating sectors a and b, each checked against
+   the file-call copies ra / rb; old: header 5's protocol. Returns the bad count. */
+static unsigned int b2b(int old, unsigned int a, unsigned int b, const unsigned int *ra, const unsigned int *rb)
+{
+    unsigned int k, bad = 0, buf[128];
+
+    for (k = 0; k < B2B_N; k++)
+    {
+        const unsigned int *r = (k & 1u) ? rb : ra;
+        unsigned int s = (k & 1u) ? b : a;
+        int n = old ? old_read1(s, buf) : (saroo_disk_read(&hd, s, 1, buf) == 1 ? 0 : -1);
+
+        if (n < 0 || diff(buf, r, 128u))
+            ++bad;
+    }
+    return bad;
+}
 
 static unsigned int pattern(unsigned int i, unsigned int seed)
 {
@@ -79,7 +129,7 @@ static void run_tests(void)
     }
     ++runs;
     seed = runs * 0x9E3779B9u;
-    saroo_logf("SAROO-HDTest 1.0 run %u\n", runs);
+    saroo_logf("SAROO-HDTest 1.1 run %u\n", runs);
 
     /* 1 */
     if (!saroo_present())
@@ -225,6 +275,32 @@ static void run_tests(void)
         saroo_logf("  real CD on: select %d, read %d, %u words differ, back %d\n", a, b, bad, n);
     }
 
+    /* 9, 10: the OS's pattern, one-sector reads back to back (a free-space
+       scan, then a directory sector): sector 0 and the footer, alternating */
+    if (res[1] == R_PASS)
+    {
+        static unsigned int ra[128], rb[128];
+        unsigned int fr0 = saroo_hd_fix_regs_, fc0 = saroo_hd_fix_cmd_;
+
+        a = saroo_disk_read(&slow, 0, 1, ra);
+        b = saroo_disk_read(&slow, hd.sectors - 1u, 1, rb);
+        if (a != 1 || b != 1 || !diff(ra, rb, 128u))
+        {
+            res[8] = res[9] = R_SKIP;
+        }
+        else
+        {
+            old_instant = 0;
+            old_bad = b2b(1, 0, hd.sectors - 1u, ra, rb);
+            res[8] = (old_bad == 0u) ? R_PASS : R_FAIL;     /* a FAIL here is the os128 fault, reproduced */
+            val[8] = (int)old_bad;
+            new_bad = b2b(0, 0, hd.sectors - 1u, ra, rb);
+            set(9, new_bad == 0u, (int)new_bad);
+            saroo_logf("  back to back x%u: old protocol %u bad (%u done at once), new %u bad (register fixes %u, command resends %u)\n",
+                       B2B_N, old_bad, old_instant, new_bad, saroo_hd_fix_regs_ - fr0, saroo_hd_fix_cmd_ - fc0);
+        }
+    }
+
     saroo_logf("  results:");
     for (i = 0; i < NTESTS; i++)
         saroo_logf(" %d=%s", i + 1, res[i] == R_PASS ? "ok" : res[i] == R_SKIP ? "skip" : "FAIL");
@@ -236,7 +312,7 @@ static void draw(void)
     int i;
 
     jo_set_printf_color_index(JO_COLOR_INDEX_White);
-    jo_printf(1, 1, "SAROO-HDTEST 1.0   RUN %u", runs);
+    jo_printf(1, 1, "SAROO-HDTEST 1.1   RUN %u", runs);
     for (i = 0; i < NTESTS; i++)
     {
         jo_printf_with_color(1, 3 + i, JO_COLOR_INDEX_White, "%d %-16s", i + 1, names[i]);
@@ -250,15 +326,17 @@ static void draw(void)
             jo_printf_with_color(20, 3 + i, JO_COLOR_INDEX_White, "-                ");
     }
     jo_set_printf_color_index(JO_COLOR_INDEX_White);
-    jo_printf(1, 13, "DISK %u SECTORS (%u MB)      ", hd.sectors, hd.sectors / 2048u);
+    jo_printf(1, 14, "DISK %u SECTORS (%u MB)      ", hd.sectors, hd.sectors / 2048u);
     jo_printf(1, 15, "FAST READ  1 SECT %6u US   ", t_f1);
     jo_printf(1, 16, "FAST READ 16 SECT %6u US   ", t_f16);
     jo_printf(1, 17, "FAST READ 64 SECT %6u US   ", t_f64);
     jo_printf(1, 18, "FILE READ 16 SECT %6u US   ", t_s16);
     jo_printf(1, 19, "FAST WRITE 64     %6u US   ", t_w64);
     jo_printf(1, 20, "FAST WRITE 1      %6u US   ", t_w1);
-    jo_printf(1, 22, "LOG: /SAROO/SAROO.LOG");
-    jo_printf(1, 23, "START: RUN AGAIN");
+    jo_printf(1, 21, "OLD: %u BAD %u AT ONCE       ", old_bad, old_instant);
+    jo_printf(1, 22, "NEW: REG FIX %u CMD RESEND %u    ", saroo_hd_fix_regs_, saroo_hd_fix_cmd_);
+    jo_printf(1, 24, "LOG: /SAROO/SAROO.LOG");
+    jo_printf(1, 25, "START: RUN AGAIN");
 }
 
 static void step(void)

@@ -1,5 +1,5 @@
 /*
- * saroo_dev.h 5 - SD card files, an emulated hard disk, the game list and
+ * saroo_dev.h 6 - SD card files, an emulated hard disk, the game list and
  * game boot, a log file, crash dumps, a microsecond timer and the cart RAM
  * size for Saturn homebrew running on a SAROO (saturn-owned-sdram phase 5
  * firmware or newer; the disk needs no newer firmware than the file calls,
@@ -400,7 +400,7 @@ typedef struct
 #define SAROO_HD_LBA_L      SAROO_REG16(0x25807046u)
 #define SAROO_HD_COUNT      SAROO_REG16(0x25807048u)
 #define SAROO_HD_CMD        SAROO_REG16(0x2580704Au)    /* 1 read, 2 write */
-#define SAROO_HD_STAT       SAROO_REG16(0x2580704Cu)    /* bit 15 busy, 7-0 result (0 OK) */
+#define SAROO_HD_STAT       SAROO_REG16(0x2580704Cu)    /* bit 15 busy, 7-4 tag, 3-0 result (0 OK) */
 #define SAROO_HD_SECT_H     SAROO_REG16(0x25807050u)    /* image size in sectors, 0 = no fast path */
 #define SAROO_HD_SECT_L     SAROO_REG16(0x25807052u)
 #define SAROO_HD_BUF        ((volatile unsigned int *)0x25804000u)
@@ -421,20 +421,52 @@ static inline int saroo_same_(const char *a, const char *b)
     return *a == *b;
 }
 
-/* one controller command; returns 0 or < 0 */
+/* Retries the command protocol needed (header 6, for tests): a register
+   write that read back wrong, a command the controller never took. */
+static unsigned int saroo_hd_fix_regs_, saroo_hd_fix_cmd_, saroo_hd_seq_;
+
+/* One controller command; returns 0 or < 0. Header 6 (os129) trusts no
+   single bus cycle: LBA and count are read back before the command, the
+   command carries a 4-bit tag that the STM32 echoes in the result, and only
+   a result with this command's tag counts as done (header 5 took any "not
+   busy", and once read the previous command's data: a directory sector came
+   back as zeros). A command that never showed up in HD_CMD is sent again. */
 static inline int saroo_hd_cmd_(unsigned int cmd, unsigned int lba, unsigned int n)
 {
-    unsigned int t0, st;
+    unsigned int t0, t1, st, k, c;
 
-    SAROO_HD_LBA_H = (unsigned short)(lba >> 16);
-    SAROO_HD_LBA_L = (unsigned short)lba;
-    SAROO_HD_COUNT = (unsigned short)n;
-    SAROO_HD_CMD = (unsigned short)cmd;
-    t0 = saroo_time_us();
-    while ((st = SAROO_HD_STAT) & 0x8000u)
-        if (saroo_time_us() - t0 > 3000000u)    /* 3 s: a slow card write is ~0.3 s */
+    saroo_hd_seq_ = (saroo_hd_seq_ % 15u) + 1u;     /* 1..15: 0 is what a fresh controller reads */
+    c = (cmd & 0xffu) | (saroo_hd_seq_ << 12);
+    for (k = 0; ; k++)
+    {
+        SAROO_HD_LBA_H = (unsigned short)(lba >> 16);
+        SAROO_HD_LBA_L = (unsigned short)lba;
+        SAROO_HD_COUNT = (unsigned short)n;
+        if (SAROO_HD_LBA_H == (unsigned short)(lba >> 16) && SAROO_HD_LBA_L == (unsigned short)lba
+            && SAROO_HD_COUNT == (unsigned short)n)
+            break;
+        ++saroo_hd_fix_regs_;
+        if (k >= 8u)
+            return -3;
+    }
+    SAROO_HD_CMD = (unsigned short)c;
+    t0 = t1 = saroo_time_us();
+    for (;;)
+    {
+        st = SAROO_HD_STAT;
+        if (!(st & 0x8000u) && ((st >> 4) & 15u) == saroo_hd_seq_)
+            break;
+        if (saroo_time_us() - t0 > 3000000u)        /* 3 s: a slow card write is ~0.3 s */
             return -4;
-    return (st & 0xffu) ? -5 - (int)(st & 0xffu) : 0;
+        /* not busy, not ours, and HD_CMD doesn't hold it: the write was lost */
+        if (!(st & 0x8000u) && saroo_time_us() - t1 > 500u && SAROO_HD_CMD != (unsigned short)c)
+        {
+            ++saroo_hd_fix_cmd_;
+            SAROO_HD_CMD = (unsigned short)c;
+            t1 = saroo_time_us();
+        }
+    }
+    return (st & 15u) ? -5 - (int)(st & 15u) : 0;
 }
 
 static inline int saroo_hd_xfer_(unsigned int cmd, unsigned int lba, unsigned int count, void *buf)

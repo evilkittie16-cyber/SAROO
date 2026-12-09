@@ -925,7 +925,8 @@ static void hd_do(void)
 {
 	u32 lba = ((u32)HD_LBA_H << 16) | HD_LBA_L;
 	u32 cnt = HD_COUNT;
-	u32 cmd = HD_CMD;
+	u32 cmd = HD_CMD & 0xff;
+	u32 seq = (HD_CMD >> 12) & 15;          /* the Saturn's tag, echoed in the result (os129) */
 	u32 res = HD_R_OK, done, n, i, s;
 	u32 *a = HD_AXI;
 
@@ -964,7 +965,7 @@ static void hd_do(void)
 			}
 		}
 	}
-	HD_STAT = res;                          /* the result; clears busy */
+	HD_STAT = (seq << 4) | res;             /* the result + the tag; clears busy */
 }
 
 /* [FPGA_CHECK] (os127, a test; moved here from mcuapp's led_task). Every 2 s:
