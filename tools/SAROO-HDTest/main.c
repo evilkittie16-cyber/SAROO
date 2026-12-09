@@ -1,5 +1,5 @@
 /*******************************************************************
-* SAROO-HDTest 1.2: tests the FPGA hard disk controller (saroo_dev.h 7,
+* SAROO-HDTest 1.3: tests the FPGA hard disk controller (saroo_dev.h 8,
 * FPGA/HARD-DISK-PLAN.md) against the file calls, on /SAROO/DISK.VHD.
 *
 *  1. controller: HD_ID "HD" and the size the STM32 mapped (HD_SECT)
@@ -20,7 +20,9 @@
 *     must be refused (result 4) and leave the sector as it was
 * Results on screen and appended to /SAROO/saroo.log. START runs it again.
 *
-* Public domain. Uses tools/saroo_dev/saroo_dev.h (7).
+* Public domain. Uses tools/saroo_dev/saroo_dev.h (8).
+* 1.3: every bad back-to-back read is logged (rc, words differing, whether it
+* is the other sector); the STM32's card-side counts are shown (os131).
 *******************************************************************/
 #include <jo/jo.h>
 #include "saroo_dev.h"
@@ -38,7 +40,8 @@ enum { R_WAIT, R_PASS, R_FAIL, R_SKIP };
 static int          res[NTESTS];
 static int          val[NTESTS];
 static unsigned int runs, t_f1, t_f16, t_f64, t_s16, t_w64, t_w1, cmp_bad, cmp_places;
-static unsigned int old_bad, old_instant, new_bad;
+static unsigned int old_bad, old_instant, new_bad, last_nd, last_other;
+static int          last_rc;
 static saroo_disk   hd, slow;
 
 static const char *const names[NTESTS] =
@@ -83,11 +86,26 @@ static unsigned int b2b(int old, unsigned int a, unsigned int b, const unsigned 
     for (k = 0; k < B2B_N; k++)
     {
         const unsigned int *r = (k & 1u) ? rb : ra;
-        unsigned int s = (k & 1u) ? b : a;
-        int n = old ? old_read1(s, buf) : (saroo_disk_read(&hd, s, 1, buf) == 1 ? 0 : -1);
+        const unsigned int *o = (k & 1u) ? ra : rb;
+        unsigned int s = (k & 1u) ? b : a, nd;
+        int n = old ? old_read1(s, buf) : saroo_disk_read(&hd, s, 1, buf);
 
-        if (n < 0 || diff(buf, r, 128u))
+        if (!old && n == 1)
+            n = 0;
+        nd = (n < 0) ? 0u : diff(buf, r, 128u);
+        if (n < 0 || nd)
+        {
             ++bad;
+            /* 1.3: what the bad read was: an error code, or which data */
+            saroo_logf("  b2b %s read %u of sector %u: rc %d, %u words differ, %s\n", old ? "old" : "new", k, s, n, nd,
+                       n < 0 ? "no data" : !diff(buf, o, 128u) ? "= THE OTHER SECTOR (stale)" : "other data");
+            if (bad == 1u)
+            {
+                last_rc = n;
+                last_nd = nd;
+                last_other = (n >= 0 && !diff(buf, o, 128u));
+            }
+        }
     }
     return bad;
 }
@@ -294,6 +312,7 @@ static void run_tests(void)
         else
         {
             old_instant = 0;
+            last_rc = 0; last_nd = last_other = 0;
             old_bad = b2b(1, 0, hd.sectors - 1u, ra, rb);
             res[8] = (old_bad == 0u) ? R_PASS : R_FAIL;     /* a FAIL here is the os128 fault, reproduced */
             val[8] = (int)old_bad;
@@ -345,7 +364,7 @@ static void draw(void)
     int i;
 
     jo_set_printf_color_index(JO_COLOR_INDEX_White);
-    jo_printf(1, 1, "SAROO-HDTEST 1.2   RUN %u", runs);
+    jo_printf(1, 1, "SAROO-HDTEST 1.3   RUN %u", runs);
     for (i = 0; i < NTESTS; i++)
     {
         jo_printf_with_color(1, 3 + i, JO_COLOR_INDEX_White, "%d %-16s", i + 1, names[i]);
@@ -369,8 +388,9 @@ static void draw(void)
     jo_printf(1, 22, "OLD: %u BAD %u AT ONCE       ", old_bad, old_instant);
     jo_printf(1, 23, "NEW: REG FIX %u CMD RESEND %u    ", saroo_hd_fix_regs_, saroo_hd_fix_cmd_);
     jo_printf(1, 24, "CHK: STALE %u LBA %u SUM %u WR %u    ", saroo_hd_bad_stale_, saroo_hd_bad_lba_, saroo_hd_bad_sum_, saroo_hd_bad_write_);
-    jo_printf(1, 26, "LOG: /SAROO/SAROO.LOG");
-    jo_printf(1, 27, "START: RUN AGAIN");
+    jo_printf(1, 25, "CARD: NOT LANDED %u WR VERIFY %u  ", saroo_hd_card_ & 0xffffu, saroo_hd_card_ >> 16);
+    jo_printf(1, 26, "1ST BAD: RC %d DIFF %u OTHER %u  ", last_rc, last_nd, last_other);
+    jo_printf(1, 27, "LOG: /SAROO/SAROO.LOG  START: AGAIN");
 }
 
 static void step(void)

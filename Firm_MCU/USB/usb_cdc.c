@@ -935,6 +935,87 @@ static void hd_map(void)
 
 static u32 hd_rejects = 0;                  /* writes refused by the check (logged by the worker) */
 
+/* [HDC] os131: the card side checked too. HDTest 1.2 saw one read in 6000
+ * come back wrong with a good trailer and sum: the data was already wrong in
+ * the 4 KB AXI buffer, i.e. an SD read that said OK without the data landing
+ * (the os128 fault: the previous command's sector). So before every read the
+ * buffer is filled with a pattern that changes per call; a sector still
+ * holding it afterwards is read again (counted). After every write the
+ * sectors are read back into a poisoned buffer and compared with the FPGA
+ * buffer's copy; a mismatch writes again (counted). Up to 3 tries each. */
+static u32 hd_sd_stale = 0, hd_wr_bad = 0, hd_pz = 0x2545F491u;
+
+static u32 pz_word(u32 i) { return (hd_pz + i * 0x9E3779B1u) ^ 0xA5C35AFEu; }
+
+static void pz_fill(u32 *a, u32 n)
+{
+	u32 i;
+	hd_pz = hd_pz * 1664525u + 1013904223u;
+	for(i=0; i<n*128; i++)
+		a[i] = pz_word(i);
+}
+
+/* 1 if any sector still holds 4 or more pattern words */
+static int pz_left(const u32 *a, u32 n)
+{
+	u32 k, i, c;
+	for(k=0; k<n; k++){
+		for(c=0, i=k*128; i<k*128+128; i++)
+			if(a[i] == pz_word(i))
+				c++;
+		if(c >= 4)
+			return 1;
+	}
+	return 0;
+}
+
+static int sd_read_checked(u32 s, u32 n, u32 *a)
+{
+	int t, r = -1;
+	for(t=0; t<3; t++){
+		pz_fill(a, n);
+		LOCK();
+		r = SVC(USB_SVC_SD_READ, sdio_t)(s, n, (u8 *)a);
+		UNLOCK();
+		if(r)
+			continue;
+		if(!pz_left(a, n))
+			return 0;
+		hd_sd_stale++;
+		r = -1;
+	}
+	return r;
+}
+
+/* a holds the data (a copy of f); written, read back, compared with f */
+static int sd_write_verified(u32 s, u32 n, u32 *a, volatile u32 *f)
+{
+	FATFS *fs = (FATFS *)svc[USB_SVC_FATFS];
+	int t, r = -1;
+	u32 i;
+	for(t=0; t<3; t++){
+		for(i=0; i<n*128; i++)
+			a[i] = f[i];
+		LOCK();
+		r = SVC(USB_SVC_SD_WRITE, sdio_t)(s, n, (u8 *)a);
+		if(fs->winsect >= s && fs->winsect < s + n)
+			fs->winsect = (LBA_t)0 - 1;
+		UNLOCK();
+		if(r)
+			continue;
+		if(sd_read_checked(s, n, a) == 0){
+			for(i=0; i<n*128; i++)
+				if(a[i] != f[i])
+					break;
+			if(i == n*128)
+				return 0;
+		}
+		hd_wr_bad++;
+		r = -1;
+	}
+	return r;
+}
+
 static void hd_do(void)
 {
 	u32 lba = ((u32)HD_LBA_H << 16) | HD_LBA_L;
@@ -967,10 +1048,7 @@ static void hd_do(void)
 			n = HD_PART;
 		s = hd_first + lba + done;
 		if(cmd == 1){
-			LOCK();
-			i = SVC(USB_SVC_SD_READ, sdio_t)(s, n, (u8 *)a);
-			UNLOCK();
-			if(i){
+			if(sd_read_checked(s, n, a)){
 				res = HD_R_IO;
 				break;
 			}
@@ -980,15 +1058,7 @@ static void hd_do(void)
 				sum += __builtin_bswap32(w);
 			}
 		}else{
-			for(i=0; i<n*128; i++)
-				a[i] = f[i];
-			FATFS *fs = (FATFS *)svc[USB_SVC_FATFS];
-			LOCK();
-			i = SVC(USB_SVC_SD_WRITE, sdio_t)(s, n, (u8 *)a);
-			if(fs->winsect >= s && fs->winsect < s + n)
-				fs->winsect = (LBA_t)0 - 1;
-			UNLOCK();
-			if(i){
+			if(sd_write_verified(s, n, a, f)){
 				res = HD_R_IO;
 				break;
 			}
@@ -999,6 +1069,7 @@ static void hd_do(void)
 		HD_TRL[1] = __builtin_bswap32(lba);
 		HD_TRL[2] = __builtin_bswap32((seq<<16) | (cmd<<8) | cnt);
 		HD_TRL[3] = __builtin_bswap32(sum);
+		HD_TRL[4] = __builtin_bswap32((hd_wr_bad << 16) | (hd_sd_stale & 0xffff));  /* os131: the card-side counts */
 	}
 	HD_STAT = (seq << 4) | res;             /* the result + the tag; clears busy */
 }
@@ -1048,6 +1119,15 @@ static void link_worker(void *arg)
 			if(hd_rejects != rej_logged){           /* [HDC] os130 */
 				rej_logged = hd_rejects;
 				log_num("[hd] writes refused by the check: ", rej_logged, 0, "\r\n");
+			}
+			{                                       /* [HDC] os131 */
+				static u32 st_logged = 0, wb_logged = 0;
+				if(hd_sd_stale != st_logged || hd_wr_bad != wb_logged){
+					st_logged = hd_sd_stale;
+					wb_logged = hd_wr_bad;
+					log_num("[hd] card reads that didn't land: ", st_logged, 0, "");
+					log_num(", writes that didn't verify: ", wb_logged, 0, "\r\n");
+				}
 			}
 		}
 		if(!cmd_pending){

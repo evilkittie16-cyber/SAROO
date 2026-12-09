@@ -1,5 +1,5 @@
 /*
- * saroo_dev.h 7 - SD card files, an emulated hard disk, the game list and
+ * saroo_dev.h 8 - SD card files, an emulated hard disk, the game list and
  * game boot, a log file, crash dumps, a microsecond timer and the cart RAM
  * size for Saturn homebrew running on a SAROO (saturn-owned-sdram phase 5
  * firmware or newer; the disk needs no newer firmware than the file calls,
@@ -427,6 +427,10 @@ static inline int saroo_same_(const char *a, const char *b)
    data didn't add up; a write the STM32 refused (header 7). */
 static unsigned int saroo_hd_fix_regs_, saroo_hd_fix_cmd_, saroo_hd_seq_;
 static unsigned int saroo_hd_bad_stale_, saroo_hd_bad_lba_, saroo_hd_bad_sum_, saroo_hd_bad_write_;
+/* the STM32's own card-side counts (os131), from the last read's trailer:
+   bits 15-0 card reads that didn't land (read again), 31-16 writes that
+   didn't verify (written again) */
+static unsigned int saroo_hd_card_;
 
 #define SAROO_HD_TRL        (SAROO_HD_BUF + 0x1E00u / 4u)   /* the trailer: the buffer's last sector */
 #define SAROO_HD_MAGIC      0x48445431u                     /* "HDT1" */
@@ -528,7 +532,10 @@ static inline int saroo_hd_part_(unsigned int cmd, unsigned int lba, unsigned in
             const char *why;
 
             if (t0 == SAROO_HD_MAGIC && t1 == lba && t2 == ((seq << 16) | (cmd << 8) | n) && t3 == sum)
+            {
+                saroo_hd_card_ = SAROO_HD_TRL[4];
                 return 0;
+            }
             if (t0 != SAROO_HD_MAGIC || (t2 >> 16) != seq)
             {
                 ++saroo_hd_bad_stale_;
