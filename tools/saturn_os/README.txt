@@ -1,4 +1,4 @@
-Saturn OS 1.10 for the SAROO (unofficial, experimental)
+Saturn OS 1.11 for the SAROO (unofficial, experimental)
 =======================================================
 An Amiga Workbench-style desktop for the Sega Saturn that starts from a hard
 disk image on the SAROO's SD card: a pointer, menus and windows, the games
@@ -13,6 +13,9 @@ without mcuusb.bin, the OS uses the slower file calls by itself.
 1.10 reads the disk about 1.6 times faster with the mcuusb.bin from 2026-12-09
 (os137) or newer, which fills half of the controller's buffer while the
 Saturn copies out the other half; with an older mcuusb.bin it reads as 1.09.
+1.11 also writes about 1.4 times faster with the mcuusb.bin from os141 or
+newer (the Saturn fills one half while the other is written; every write
+is still checked and read back from the card).
 
 Files
 -----
