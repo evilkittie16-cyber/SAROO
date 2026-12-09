@@ -379,10 +379,6 @@ void main_task(void *arg)
 /******************************************************************************/
 
 
-#ifndef BOOT
-void fpga_check(void);
-#endif
-
 static osSemaphoreId_t sem_led;
 static int led_ev = 0;
 static int loop = 0;
@@ -413,9 +409,6 @@ void led_task(void *arg)
 			led_ev = 0;
 		}else if(loop==0){
 			osSemaphoreAcquire(sem_led, 200);
-#ifndef BOOT
-			fpga_check();	// [FPGA_CHECK] saturn_main.c: log a bad ST_CTRL read (os127 test)
-#endif
 			continue;
 		}
 

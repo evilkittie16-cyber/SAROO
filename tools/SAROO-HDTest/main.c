@@ -1,0 +1,280 @@
+/*******************************************************************
+* SAROO-HDTest 1.0: tests the FPGA hard disk controller (saroo_dev.h 5,
+* FPGA/HARD-DISK-PLAN.md) against the file calls, on /SAROO/DISK.VHD.
+*
+*  1. controller: HD_ID "HD" and the size the STM32 mapped (HD_SECT)
+*  2. saroo_disk_open takes the fast path; the size matches the file's
+*  3. 48 places across the whole disk, 16 sectors each: fast read = file read
+*  4. the last sector is the VHD footer ("conectix")
+*  5. times: 1, 16 and 64 sectors fast; 16 sectors by file call
+*  6. writes, only in the unused gap before the partition (sectors 1024-1087,
+*     checked against the partition table first), contents put back after:
+*     fast write -> file read, file write -> fast read, 1-sector fast writes
+*  7. the controller refuses sectors past the end and counts over 16
+*  8. with the console's own CD drive switched on: fast read still right
+* Results on screen and appended to /SAROO/saroo.log. START runs it again.
+*
+* Public domain. Uses tools/saroo_dev/saroo_dev.h (5).
+*******************************************************************/
+#include <jo/jo.h>
+#include "saroo_dev.h"
+
+#define BUF         ((unsigned int *)0x00200000u)  /* low work RAM: 4 x 64 KB */
+#define BUF2        ((unsigned int *)0x00210000u)
+#define SAVE        ((unsigned int *)0x00220000u)
+#define NTESTS      8
+#define GAP_LBA     1024u
+#define GAP_N       64u
+
+enum { R_WAIT, R_PASS, R_FAIL, R_SKIP };
+
+static int          res[NTESTS];
+static int          val[NTESTS];
+static unsigned int runs, t_f1, t_f16, t_f64, t_s16, t_w64, t_w1, cmp_bad, cmp_places;
+static saroo_disk   hd, slow;
+
+static const char *const names[NTESTS] =
+{
+    "CONTROLLER", "OPEN FAST", "48 x 16 COMPARE", "VHD FOOTER", "TIMES",
+    "GAP WRITES", "BOUNDS", "REAL CD ON"
+};
+
+static unsigned int pattern(unsigned int i, unsigned int seed)
+{
+    unsigned int v = i * 2654435761u + seed;
+    return v ^ (v >> 13);
+}
+
+static void set(int t, int pass, int v)
+{
+    res[t] = pass ? R_PASS : R_FAIL;
+    val[t] = v;
+}
+
+static unsigned int diff(const unsigned int *a, const unsigned int *b, unsigned int words)
+{
+    unsigned int i, n = 0;
+
+    for (i = 0; i < words; i++)
+        if (a[i] != b[i])
+            ++n;
+    return n;
+}
+
+static void fill(unsigned int *p, unsigned int words, unsigned int v)
+{
+    while (words--)
+        *p++ = v;
+}
+
+static void run_tests(void)
+{
+    unsigned int i, k, sect, lba, t0, bad, seed;
+    int n, a, b;
+
+    for (i = 0; i < NTESTS; i++)
+    {
+        res[i] = R_WAIT;
+        val[i] = 0;
+    }
+    ++runs;
+    seed = runs * 0x9E3779B9u;
+    saroo_logf("SAROO-HDTest 1.0 run %u\n", runs);
+
+    /* 1 */
+    if (!saroo_present())
+    {
+        set(0, 0, -1);
+        return;
+    }
+    sect = saroo_hd_sectors_();
+    set(0, SAROO_HD_ID == 0x4844u && sect != 0u, (int)sect);
+    if (res[0] != R_PASS)
+    {
+        saroo_logf("  no controller: HD_ID %04x, HD_SECT %u (FPGA hdc1 + mcuapp/mcuusb API 4 needed)\n",
+                   SAROO_HD_ID, sect);
+        return;
+    }
+
+    /* 2 */
+    n = saroo_disk_open(&hd, SAROO_HD_PATH);
+    slow.path = SAROO_HD_PATH;
+    slow.sectors = hd.sectors;
+    slow.fast = 0;
+    a = saroo_disk_has_(SAROO_HD_PATH, hd.sectors - 1u);
+    b = saroo_disk_has_(SAROO_HD_PATH, hd.sectors);
+    set(1, n > 0 && hd.fast && a && !b, n);
+
+    /* 3 */
+    cmp_bad = 0;
+    cmp_places = 0;
+    for (k = 0; k < 48u && res[1] == R_PASS; k++)
+    {
+        lba = (k == 47u) ? hd.sectors - 16u : k * ((hd.sectors - 16u) / 47u);
+        fill(BUF, 16u * 128u, 0x11111111u);
+        fill(BUF2, 16u * 128u, 0x22222222u);
+        a = saroo_disk_read(&hd, lba, 16, BUF);
+        b = saroo_disk_read(&slow, lba, 16, BUF2);
+        bad = (a == 16 && b == 16) ? diff(BUF, BUF2, 16u * 128u) : 4096u;
+        if (bad)
+            saroo_logf("  compare at %u: fast %d file %d, %u words differ\n", lba, a, b, bad);
+        cmp_bad += bad;
+        ++cmp_places;
+    }
+    set(2, cmp_places == 48u && cmp_bad == 0u, cmp_bad ? (int)cmp_bad : (int)cmp_places);
+
+    /* 4 */
+    fill(BUF, 128u, 0);
+    a = saroo_disk_read(&hd, hd.sectors - 1u, 1, BUF);
+    set(3, a == 1 && BUF[0] == 0x636F6E65u && BUF[1] == 0x63746978u, a);   /* "conectix" */
+
+    /* 5 */
+    t0 = saroo_time_us();
+    for (k = 0; k < 32u; k++)
+        saroo_disk_read(&hd, 4096u + k * 64u, 1, BUF);
+    t_f1 = (saroo_time_us() - t0) / 32u;
+    t0 = saroo_time_us();
+    a = saroo_disk_read(&hd, 8192u, 16, BUF);
+    t_f16 = saroo_time_us() - t0;
+    t0 = saroo_time_us();
+    b = saroo_disk_read(&hd, 16384u, 64, BUF);
+    t_f64 = saroo_time_us() - t0;
+    t0 = saroo_time_us();
+    n = saroo_disk_read(&slow, 8192u, 16, BUF2);
+    t_s16 = saroo_time_us() - t0;
+    set(4, a == 16 && b == 64 && n == 16, (int)t_f16);
+    saroo_logf("  times: fast 1 sector %u us, 16 %u us, 64 %u us; file 16 sectors %u us\n", t_f1, t_f16, t_f64, t_s16);
+
+    /* 6: only in the gap between the partition table and the partition */
+    fill(BUF, 128u, 0);
+    a = saroo_disk_read(&hd, 0, 1, BUF);
+    {
+        const unsigned char *m = (const unsigned char *)BUF;
+        unsigned int pstart = m[0x1C6] | (m[0x1C7] << 8) | (m[0x1C8] << 16) | ((unsigned int)m[0x1C9] << 24);
+
+        if (res[2] != R_PASS || res[3] != R_PASS || a != 1 || m[0x1FE] != 0x55 || m[0x1FF] != 0xAA
+            || pstart < GAP_LBA + GAP_N)
+        {
+            res[5] = R_SKIP;                /* never write unless the reads were right */
+            saroo_logf("  gap writes skipped: reads %s, partition starts at %u\n",
+                       (res[2] == R_PASS && res[3] == R_PASS) ? "ok" : "NOT ok", pstart);
+        }
+        else
+        {
+            unsigned int w = GAP_N * 128u, ok = 1;
+
+            ok = saroo_disk_read(&hd, GAP_LBA, GAP_N, SAVE) == (int)GAP_N;
+            /* fast write, file read */
+            for (i = 0; ok && i < w; i++)
+                BUF[i] = pattern(i, seed);
+            t0 = saroo_time_us();
+            ok = ok && saroo_disk_write(&hd, GAP_LBA, GAP_N, BUF) == (int)GAP_N;
+            t_w64 = saroo_time_us() - t0;
+            fill(BUF2, w, 0);
+            ok = ok && saroo_disk_read(&slow, GAP_LBA, GAP_N, BUF2) == (int)GAP_N;
+            bad = ok ? diff(BUF, BUF2, w) : w;
+            /* file write, fast read (the STM32's FatFS window must not hide it) */
+            for (i = 0; ok && i < w; i++)
+                BUF[i] = pattern(i, seed ^ 0xA5A5A5A5u);
+            ok = ok && saroo_disk_write(&slow, GAP_LBA, GAP_N, BUF) == (int)GAP_N;
+            fill(BUF2, w, 0);
+            ok = ok && saroo_disk_read(&hd, GAP_LBA, GAP_N, BUF2) == (int)GAP_N;
+            bad += ok ? diff(BUF, BUF2, w) : 0u;
+            /* single sectors, fast */
+            t0 = saroo_time_us();
+            for (k = 0; ok && k < 16u; k++)
+            {
+                for (i = 0; i < 128u; i++)
+                    BUF[k * 128u + i] = pattern(k * 128u + i, seed + 3u);
+                ok = saroo_disk_write(&hd, GAP_LBA + k, 1, BUF + k * 128u) == 1;
+            }
+            t_w1 = (saroo_time_us() - t0) / 16u;
+            fill(BUF2, 16u * 128u, 0);
+            ok = ok && saroo_disk_read(&slow, GAP_LBA, 16, BUF2) == 16;
+            bad += ok ? diff(BUF, BUF2, 16u * 128u) : 0u;
+            /* put the gap back as it was */
+            n = saroo_disk_write(&hd, GAP_LBA, GAP_N, SAVE);
+            fill(BUF2, w, 0);
+            a = saroo_disk_read(&slow, GAP_LBA, GAP_N, BUF2);
+            k = (n == (int)GAP_N && a == (int)GAP_N) ? diff(SAVE, BUF2, w) : w;
+            set(5, ok && bad == 0u && k == 0u, (ok && bad == 0u && k == 0u) ? (int)t_w64 : (int)(bad + k));
+            saroo_logf("  gap writes: %s, %u words differ, restore %s; 64 sectors %u us, 1 sector %u us\n",
+                       ok ? "done" : "FAILED", bad, k ? "BAD" : "ok", t_w64, t_w1);
+        }
+    }
+
+    /* 7: the controller itself (not saroo_disk_read's own check) */
+    a = saroo_hd_cmd_(1u, hd.sectors, 1u);
+    b = saroo_hd_cmd_(1u, 0u, 17u);
+    n = saroo_hd_cmd_(1u, hd.sectors - 1u, 1u);
+    set(6, a == -6 && b == -6 && n == 0, a);
+
+    /* 8: with the console's own CD drive on the SAROO's CD channel is off;
+       the disk controller must still work */
+    if (saroo_api_level() < 2)
+        res[7] = R_SKIP;
+    else
+    {
+        fill(BUF, 16u * 128u, 0);
+        saroo_disk_read(&hd, 0, 16, BUF2);
+        a = saroo_cd_select(1);
+        b = saroo_disk_read(&hd, 0, 16, BUF);
+        n = saroo_cd_select(0);
+        bad = (b == 16) ? diff(BUF, BUF2, 16u * 128u) : 4096u;
+        set(7, a >= 0 && b == 16 && bad == 0u && n >= 0, b == 16 ? (int)bad : b);
+        saroo_logf("  real CD on: select %d, read %d, %u words differ, back %d\n", a, b, bad, n);
+    }
+
+    saroo_logf("  results:");
+    for (i = 0; i < NTESTS; i++)
+        saroo_logf(" %d=%s", i + 1, res[i] == R_PASS ? "ok" : res[i] == R_SKIP ? "skip" : "FAIL");
+    saroo_logf("\n");
+}
+
+static void draw(void)
+{
+    int i;
+
+    jo_set_printf_color_index(JO_COLOR_INDEX_White);
+    jo_printf(1, 1, "SAROO-HDTEST 1.0   RUN %u", runs);
+    for (i = 0; i < NTESTS; i++)
+    {
+        jo_printf_with_color(1, 3 + i, JO_COLOR_INDEX_White, "%d %-16s", i + 1, names[i]);
+        if (res[i] == R_PASS)
+            jo_printf_with_color(20, 3 + i, JO_COLOR_INDEX_Green, "PASS %-10d", val[i]);
+        else if (res[i] == R_FAIL)
+            jo_printf_with_color(20, 3 + i, JO_COLOR_INDEX_Red, "FAIL %-10d", val[i]);
+        else if (res[i] == R_SKIP)
+            jo_printf_with_color(20, 3 + i, JO_COLOR_INDEX_Yellow, "SKIPPED          ");
+        else
+            jo_printf_with_color(20, 3 + i, JO_COLOR_INDEX_White, "-                ");
+    }
+    jo_set_printf_color_index(JO_COLOR_INDEX_White);
+    jo_printf(1, 13, "DISK %u SECTORS (%u MB)      ", hd.sectors, hd.sectors / 2048u);
+    jo_printf(1, 15, "FAST READ  1 SECT %6u US   ", t_f1);
+    jo_printf(1, 16, "FAST READ 16 SECT %6u US   ", t_f16);
+    jo_printf(1, 17, "FAST READ 64 SECT %6u US   ", t_f64);
+    jo_printf(1, 18, "FILE READ 16 SECT %6u US   ", t_s16);
+    jo_printf(1, 19, "FAST WRITE 64     %6u US   ", t_w64);
+    jo_printf(1, 20, "FAST WRITE 1      %6u US   ", t_w1);
+    jo_printf(1, 22, "LOG: /SAROO/SAROO.LOG");
+    jo_printf(1, 23, "START: RUN AGAIN");
+}
+
+static void step(void)
+{
+    if (jo_is_pad1_key_down(JO_KEY_START))
+    {
+        run_tests();
+        jo_clear_screen();
+    }
+}
+
+void jo_main(void)
+{
+    jo_core_init(JO_COLOR_Black);
+    run_tests();
+    jo_core_add_callback(step);
+    jo_core_add_callback(draw);
+    jo_core_run();
+}

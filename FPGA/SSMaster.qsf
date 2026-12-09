@@ -229,6 +229,7 @@ set_global_assignment -name VERILOG_FILE memhub.v
 set_global_assignment -name VERILOG_FILE cachebus.v
 set_global_assignment -name VERILOG_FILE cdcfifo.v
 set_global_assignment -name VERILOG_FILE abusmon.v
+set_global_assignment -name VERILOG_FILE hdcram.v
 set_global_assignment -name SDC_FILE SSMaster.sdc
 set_global_assignment -name VERILOG_FILE SSMaster.v
 set_global_assignment -name SIGNALTAP_FILE fsmc.stp
@@ -245,7 +246,7 @@ set_global_assignment -name RESERVE_DATA1_AFTER_CONFIGURATION "USE AS REGULAR IO
 set_global_assignment -name RESERVE_FLASH_NCE_AFTER_CONFIGURATION "USE AS REGULAR IO"
 set_global_assignment -name RESERVE_DCLK_AFTER_CONFIGURATION "USE AS REGULAR IO"
 set_instance_assignment -name PARTITION_HIERARCHY root_partition -to | -section_id Top
-set_global_assignment -name SEED 1
+set_global_assignment -name SEED 2
 
 # [PIN_TIMING] SDRAM registers in the I/O cells: pin timing no longer depends
 # on where the fitter places the logic (SSMaster.sdc checks it)

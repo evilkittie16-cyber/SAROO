@@ -884,33 +884,17 @@ void ss_cmd_handle(void)
 // player, while os118 and os124 (no watch) saved fine. After a .sof load,
 // reset the STM32 by hand (ST-Link or the SAROO's power).
 //
-// [FPGA_CHECK] (os127, a test) The same check, only logged: what the bad read
-// was. led_task calls this each time it wakes (every 2 s idle, and at each LED
-// event). ST_CTRL is read again at once, then the ID and version, so the line
-// tells a wrong read (the second CTRL fine) from a bit really cleared (both
-// 0), and what came instead (the address left on the bus, FIFO data, 0xffff).
-// The STM32 has the FPGA's registers as strongly-ordered (not cached), and
-// FPGA_NRESET is never pulsed after start-up.
-volatile int fpga_chk_on;
-static int fpga_chk_bad;
-
-void fpga_check(void)
-{
-	u16 c, id, c2, ver;
-
-	if(fpga_chk_on==0)
-		return;
-	c = ST_CTRL;
-	id = FPGA_ID;
-	if((c&0x8000) && id==0x5253)
-		return;
-	c2 = ST_CTRL;
-	ver = REG16(FPGA_BASE+0x02);
-	fpga_chk_bad += 1;
-	printk("FPGACHK %d %04x %04x %04x %04x\n", fpga_chk_bad, c, id, c2, ver);	// CTRL, ID, CTRL again, VER
-}
+// [FPGA_CHECK] (os127, a test) The same check, only logged. Moved into
+// mcuusb.bin (USB/usb_cdc.c, fpga_check) with the hard disk controller, to
+// make room in ITCM; it logs the same FPGACHK line.
 
 
+// [HDC] ST_STAT bit 3: the Saturn wrote a hard disk command (FPGA/
+// HARD-DISK-PLAN.md). mcuusb.bin does the work, here in sirq_task: it reads
+// or writes the SD card and fills or empties the FPGA's disk buffer (a few
+// ms), as FILERD/FILEWR used to in ss_cmd_handle. Without the module the
+// command stays busy, and the module only offers the fast path (HD_SECT) once
+// it has mapped DISK.VHD, so the Saturn never sends one then.
 void sirq_task(void *arg)
 {
 	u32 stat;
@@ -919,10 +903,14 @@ void sirq_task(void *arg)
 		stat= ST_STAT;
 		ST_STAT = stat;
 		//printk("  stat=%04x CR1=%04x\n", stat, SSCR1);
-		if((stat&0x0007)==0){
-			ST_CTRL |= 7;
+		if((stat&0x000f)==0){
+			ST_CTRL |= 0x000f;
 			osSemaphoreAcquire(sem_wait_irq, osWaitForever);
 			continue;
+		}
+
+		if((stat&0x0008) && usb_api){
+			usb_api->hd();
 		}
 
 		if(stat&0x0004){
@@ -949,7 +937,7 @@ void sirq_task(void *arg)
 void EXTI1_IRQHandler(void)
 {
 	EXTI->PR1 = 0x0002;
-	ST_CTRL &= ~7;
+	ST_CTRL &= ~0x000f;		// [HDC] bit 3 too
 	//printk("\nST_IRQ!\n");
 
 	osSemaphoreRelease(sem_wait_irq);
@@ -1195,7 +1183,6 @@ void saturn_config(void)
 		u32 probe = *(volatile u32*)SDRAM_SYSINFO;
 		printk("SDRAM lock: %s (probe %08x)\n", (ST_CTRL&0x8000)? "on" : "no lock in this FPGA", probe);
 	}
-	fpga_chk_on = (ST_CTRL&0x8000)? 1 : 0;	// [FPGA_CHECK] only if bit 15 kept the 1
 
 	sem_wait_irq   = osSemaphoreNew(1, 0, NULL);
 	sem_wait_disc  = osSemaphoreNew(1, 0, NULL);
@@ -1216,9 +1203,13 @@ void saturn_config(void)
 }
 
 // [USB_LINK] services for mcuusb.bin, in USB_SVC_* order (usb_api.h)
+int sd_read_sector(u32 start, int size, u8 *buf);	// sdio_h7.c
+int sd_write_sector(u32 start, int size, u8 *buf);
+extern FATFS sdfs;					// main.c
 void *const usb_svc[USB_SVC_COUNT] = {
 	f_open, f_read, f_lseek, f_close, f_opendir, f_readdir, f_closedir,
 	fs_lock, fs_unlock, osThreadNew, osDelay, get_build_date,
+	sd_read_sector, sd_write_sector, &sdfs,		// [HDC] API 4
 };
 
 /******************************************************************************/

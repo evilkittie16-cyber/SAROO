@@ -229,6 +229,13 @@ module SSMaster(
 	wire st_rd_start = (ale_pulse && ST_WR==1);
 	wire st_wr_start = (ale_pulse && ST_WR==0);
 
+	// [HDC] FMC 0x60000000-0x607FFFFF: the registers (decoded by fsmc_addr[7:0],
+	// so they repeat every 256 bytes); 0x60800000-0x60FFFFFF: the hard disk
+	// buffer (see [HDC] near the end). Every register decode has st_reg_sel so
+	// a buffer access never also hits a register alias.
+	wire st_reg_sel = (fsmc_addr[24:23]==2'b00);
+	wire st_hd_sel  = (fsmc_addr[24:23]==2'b01);
+
 
 ///////////////////////////////////////////////////////
 // STM32 FPGA control register                       //
@@ -252,8 +259,8 @@ module SSMaster(
 
 	wire st_fifo_dir   = st_reg_ctrl[9];
 	wire st_fifo_reset = st_reg_ctrl[8];
-	wire st_fifo_write = (st_wr_start==1 && fsmc_addr[24]==0 && fsmc_addr[7:0]==8'h08);
-	wire st_fifo_read  = (st_rd_start==1 && fsmc_addr[24]==0 && fsmc_addr[7:0]==8'h08);
+	wire st_fifo_write = (st_wr_start==1 && st_reg_sel && fsmc_addr[7:0]==8'h08);
+	wire st_fifo_read  = (st_rd_start==1 && st_reg_sel && fsmc_addr[7:0]==8'h08);
 
 	always @(negedge NRESET or posedge mclk)
 	begin
@@ -262,12 +269,12 @@ module SSMaster(
 			st_reg_spi <= 3'b111;
 			st_reg_sdram <= 12'b11_1100001101; // type:64MB  refcnt: 0x30d(7.81us)
 		end else if(st_wr_start==1) begin
-			if(fsmc_addr[24]==0 && fsmc_addr[7:0]==8'h04) st_reg_ctrl <= ST_AD;
-			if(fsmc_addr[24]==0 && fsmc_addr[7:0]==8'h16) {st_reg_sdram, st_reg_spi} <= ST_AD[15:1];
-			if(fsmc_addr[24]==0 && fsmc_addr[7:0]==8'h20) ss_resp1 <= ST_AD;
-			if(fsmc_addr[24]==0 && fsmc_addr[7:0]==8'h22) ss_resp2 <= ST_AD;
-			if(fsmc_addr[24]==0 && fsmc_addr[7:0]==8'h24) ss_resp3 <= ST_AD;
-			if(fsmc_addr[24]==0 && fsmc_addr[7:0]==8'h26) ss_resp4 <= ST_AD;
+			if(st_reg_sel && fsmc_addr[7:0]==8'h04) st_reg_ctrl <= ST_AD;
+			if(st_reg_sel && fsmc_addr[7:0]==8'h16) {st_reg_sdram, st_reg_spi} <= ST_AD[15:1];
+			if(st_reg_sel && fsmc_addr[7:0]==8'h20) ss_resp1 <= ST_AD;
+			if(st_reg_sel && fsmc_addr[7:0]==8'h22) ss_resp2 <= ST_AD;
+			if(st_reg_sel && fsmc_addr[7:0]==8'h24) ss_resp3 <= ST_AD;
+			if(st_reg_sel && fsmc_addr[7:0]==8'h26) ss_resp4 <= ST_AD;
 		end
 	end
 
@@ -279,8 +286,8 @@ module SSMaster(
 
 	reg[15:0] ss_hirq;
 
-	wire st_hirq_set = (st_wr_start==1 && fsmc_addr[24]==0 && fsmc_addr[7:0]==8'h28);
-	wire st_hirq_clr = (st_wr_start==1 && fsmc_addr[24]==0 && fsmc_addr[7:0]==8'h2c);
+	wire st_hirq_set = (st_wr_start==1 && st_reg_sel && fsmc_addr[7:0]==8'h28);
+	wire st_hirq_clr = (st_wr_start==1 && st_reg_sel && fsmc_addr[7:0]==8'h2c);
 	wire ss_hirq_clr = (ss_wr_start==1 && ss_cdc_cs==1 && SS_ADDR[5:2]==4'b00_10);
 
 	always @(negedge NRESET or posedge mclk)
@@ -315,7 +322,7 @@ module SSMaster(
 		end else begin
 			if(ss_wr_start==1 && ss_cdc_cs==1 && SS_ADDR[5:2]==4'b10_01)
 				st_irq_cdc <= 1'b1;
-			else if(st_wr_start==1 && fsmc_addr[24]==0 && fsmc_addr[7:0]==8'h06)
+			else if(st_wr_start==1 && st_reg_sel && fsmc_addr[7:0]==8'h06)
 				st_irq_cdc <= st_irq_cdc&(~ST_AD[0]);
 		end
 	end
@@ -331,9 +338,9 @@ module SSMaster(
 		if(NRESET==0) begin
 			st_irq_cmd <= 1'b0;
 		end else begin
-			if(ss_wr_start==1 && ss_reg_cs==1 && SS_ADDR[5:2]==4'b01_00)
+			if(ss_wr_start==1 && ss_reg_lo==1 && SS_ADDR[5:2]==4'b01_00)
 				st_irq_cmd <= 1'b1;
-			else if(st_wr_start==1 && fsmc_addr[24]==0 && fsmc_addr[7:0]==8'h06)
+			else if(st_wr_start==1 && st_reg_sel && fsmc_addr[7:0]==8'h06)
 				st_irq_cmd <= st_irq_cmd&(~ST_AD[1]);
 		end
 	end
@@ -366,7 +373,7 @@ module SSMaster(
 			else if(fifo_usedw_d==3'b011 && fifo_usedw[10:8]==3'b100)
 				// 1023->1024
 				st_irq_fifo <= 1'b1;
-			else if(st_wr_start==1 && fsmc_addr[24]==0 && fsmc_addr[7:0]==8'h06)
+			else if(st_wr_start==1 && st_reg_sel && fsmc_addr[7:0]==8'h06)
 				st_irq_fifo <= st_irq_fifo&(~ST_AD[2]);
 		end
 	end
@@ -400,7 +407,9 @@ module SSMaster(
 
 	always @(posedge mclk)
 	begin
-		st_reg_data_out <= 
+		st_reg_data_out <=
+						(fsmc_addr[23]==1)? st_hd_q :		// [HDC] buffer (0x60800000)
+						(fsmc_addr[7:6]==2'b01)? st_hd_reg_out :	// [HDC] registers 0x40-0x7F
 						(fsmc_addr[7:0]==8'h00)? 16'h5253 : // ID: "SR"
 						(fsmc_addr[7:0]==8'h02)? 16'h1206 : // ver: HW1.2 && SW0.6
 						(fsmc_addr[7:0]==8'h04)? {st_lock, st_reg_ctrl[14:0]} :	// [SDRAM_LOCK] bit 15 reads the lock
@@ -454,19 +463,21 @@ module SSMaster(
 
 	wire[15:0] st_reg_stat = {
 		pll_locked, ST_IRQ, SS_SCLK, ss_in_cmd, 4'b0,
-		5'b0, st_irq_fifo, st_irq_cmd, st_irq_cdc
+		4'b0, st_irq_hd, st_irq_fifo, st_irq_cmd, st_irq_cdc	// [HDC] bit 3
 	};
 
 	wire[15:0] st_fifo_stat = {st_fifo_rcnt[19:16], fifo_full, fifo_usedw};
 
 
+	wire st_irq_hd_en  = st_reg_ctrl[3];	// [HDC]
 	wire st_irq_fifoen = st_reg_ctrl[2];
 	wire st_irq_cmd_en = st_reg_ctrl[1];
 	wire st_irq_cdc_en = st_reg_ctrl[0];
 
 	wire ST_IRQ = ( (st_irq_cdc_en==1 && st_irq_cdc==1) ||
 					(st_irq_cmd_en==1 && st_irq_cmd==1) ||
-					(st_irq_fifoen==1 && st_irq_fifo==1) );
+					(st_irq_fifoen==1 && st_irq_fifo==1) ||
+					(st_irq_hd_en==1  && st_irq_hd==1) );
 
 
 
@@ -503,6 +514,7 @@ module SSMaster(
 					(SS_RD==0 && SS_CS1==0)? (ss_cs1_win ? ss_ram_data_out : ss_cs1_data_out) :	// [PHASE4]
 					(SS_RD==0 && ss_reg_cs==1)? ss_bcr_data_out :
 					(SS_RD==0 && ss_cdc_cs==1)? ss_cdc_data_out :
+					(SS_RD==0 && ss_hd_cs==1)? ss_hd_data_out :		// [HDC] 0x25804000
 					16'hzzzz;
 
 	assign SS_DATA_OE = ~SS_FC1 | (SS_CS0==1 && SS_CS1==1 && (SS_CS2==1 || (ss_cdc_cs==1 && SS_RD==0 && ss_cdc_en==0)));
@@ -570,9 +582,9 @@ module SSMaster(
 				ssrst_cnt <= ssrst_cnt + 1'b1;
 			end
 
-			if(st_wr_start==1 && fsmc_addr[24]==0 && fsmc_addr[7:0]==8'h34)
+			if(st_wr_start==1 && st_reg_sel && fsmc_addr[7:0]==8'h34)
 				ss_map <= ST_AD[2:0];
-			else if(ss_wr_start==1 && ss_reg_cs==1 && SS_ADDR[5:2]==4'b10_01)
+			else if(ss_wr_start==1 && ss_reg_lo==1 && SS_ADDR[5:2]==4'b10_01)
 				ss_map <= SS_DATA[2:0];
 			else if(ssrst_hold && ss_map[2])
 				ss_map[0] <= 1'b1;
@@ -582,10 +594,14 @@ module SSMaster(
 
 	// 0x25807000
 	wire ss_reg_cs = (SS_CS2==0 && SS_ADDR[14:12]==3'b111);
+	// [HDC] 0x25807000-0x2580703F: the registers as before; 0x25807040-7F: the
+	// hard disk registers. The writes use ss_reg_lo so the two never alias.
+	wire ss_reg_lo = ss_reg_cs && (SS_ADDR[6]==0);
 
 	always @(posedge mclk)
 	begin
-		ss_bcr_data_out <= 
+		ss_bcr_data_out <=
+			(SS_ADDR[6]==1)? ss_hd_reg_out :	// [HDC] 0x25807040
 			(SS_ADDR[5:1]==5'b00_000)? 16'h5253 : // ID: "SR"
 			(SS_ADDR[5:1]==5'b00_001)? 16'h1206 : // ver: HW1.2 && SW0.6
 			(SS_ADDR[5:2]==4'b00_01 )? ss_reg_ctrl :
@@ -606,7 +622,7 @@ module SSMaster(
 	begin
 		if(NRESET==0)
 			ss_reg_ctrl <= 16'h0100;
-		else if(ss_wr_start==1 && ss_reg_cs==1 && SS_ADDR[5:2]==4'b00_01)
+		else if(ss_wr_start==1 && ss_reg_lo==1 && SS_ADDR[5:2]==4'b00_01)
 			ss_reg_ctrl <= SS_DATA;
 	end
 
@@ -615,9 +631,9 @@ module SSMaster(
 	begin
 		if(NRESET==0)
 			ss_reg_cmd <= 4'b0000;
-		else if(st_wr_start==1 && fsmc_addr[24]==0 && fsmc_addr[7:0]==8'h10)
+		else if(st_wr_start==1 && st_reg_sel && fsmc_addr[7:0]==8'h10)
 			ss_reg_cmd <= 0;
-		else if(ss_wr_start==1 && ss_reg_cs==1 && SS_ADDR[5:2]==4'b01_00)
+		else if(ss_wr_start==1 && ss_reg_lo==1 && SS_ADDR[5:2]==4'b01_00)
 			ss_reg_cmd <= SS_DATA;
 	end
 
@@ -630,7 +646,7 @@ module SSMaster(
 			st_lock <= 0;
 			st_sd_allow_r <= 1;
 		end else begin
-			if(st_wr_start==1 && fsmc_addr[24]==0 && fsmc_addr[7:0]==8'h04 && ST_AD[15]==1)
+			if(st_wr_start==1 && st_reg_sel && fsmc_addr[7:0]==8'h04 && ST_AD[15]==1)
 				st_lock <= 1;
 			st_sd_allow_r <= (st_lock==0) || (ss_reg_cmd!=16'h0000);
 		end
@@ -643,9 +659,9 @@ module SSMaster(
 		if(NRESET==0) begin
 			ss_reg_data <= 1'b0;
 		end else begin
-			if(ss_wr_start==1 && ss_reg_cs==1 && SS_ADDR[5:2]==4'b01_01)
+			if(ss_wr_start==1 && ss_reg_lo==1 && SS_ADDR[5:2]==4'b01_01)
 				ss_reg_data <= SS_DATA;
-			else if(st_wr_start==1 && fsmc_addr[24]==0 && fsmc_addr[7:0]==8'h12)
+			else if(st_wr_start==1 && st_reg_sel && fsmc_addr[7:0]==8'h12)
 				ss_reg_data <= ST_AD;
 		end
 	end
@@ -664,7 +680,7 @@ module SSMaster(
 
 	always @(posedge mclk)
 	begin
-		if(ss_wr_start==1 && ss_reg_cs==1 && SS_ADDR[5:2]==4'b00_11)
+		if(ss_wr_start==1 && ss_reg_lo==1 && SS_ADDR[5:2]==4'b00_11)
 			ss_reg_timer <= 0;
 		else if(ss_timer_feed==0) begin
 			ss_reg_timer <= ss_reg_timer+32'b1;
@@ -709,7 +725,7 @@ module SSMaster(
 	begin
 		if(NRESET==0)
 			st_fifo_rcnt <= 0;
-		else if(st_wr_start==1 && fsmc_addr[24]==0 && fsmc_addr[7:0]==8'h0e)
+		else if(st_wr_start==1 && st_reg_sel && fsmc_addr[7:0]==8'h0e)
 			st_fifo_rcnt <= 0;
 		else if(ss_fifo_read)
 			st_fifo_rcnt <= st_fifo_rcnt+1'b1;
@@ -837,8 +853,8 @@ module SSMaster(
 	// Select a counter and take a snapshot by writing {clear(bit 15), sel(bits 4:0)}:
 	// Saturn 0x25807020, STM32 FSMC register 0x30. Read the snapshot as two halves:
 	// Saturn 0x25807020 (high) / 0x25807022 (low), STM32 0x30 / 0x32. See abusmon.v.
-	wire mon_ss_wr = (ss_wr_start==1 && ss_reg_cs==1 && SS_ADDR[5:2]==4'b10_00);
-	wire mon_st_wr = (st_wr_start==1 && fsmc_addr[24]==0 && fsmc_addr[7:0]==8'h30);
+	wire mon_ss_wr = (ss_wr_start==1 && ss_reg_lo==1 && SS_ADDR[5:2]==4'b10_00);
+	wire mon_st_wr = (st_wr_start==1 && st_reg_sel && fsmc_addr[7:0]==8'h30);
 	wire[15:0] mon_cmd = mon_ss_wr ? SS_DATA : ST_AD;
 
 	// [PIN_TIMING] all counters on again: with the pins constrained the size no longer matters
@@ -854,6 +870,116 @@ module SSMaster(
 		.sel(mon_cmd[4:0]),
 		.value(mon_value)
 	);
+
+///////////////////////////////////////////////////////
+// [HDC] Hard disk controller (FPGA/HARD-DISK-PLAN.md)
+///////////////////////////////////////////////////////
+
+	// The Saturn writes LBA + count (+ fills the buffer for a write), then the
+	// command: busy is set and the STM32 gets ST_STAT bit 3. The STM32 moves the
+	// sectors between the SD card and the buffer and writes the result into
+	// HD_STAT, which clears busy. HD_SECT (STM32-written) is the disk size in
+	// sectors, 0 = no fast path. Registers (Saturn 0x258070xx / FMC 0x600000xx):
+	//   40 HD_ID "HD"   44/46 LBA high/low   48 COUNT   4A CMD (1 read, 2 write)
+	//   4C STAT (bit 15 busy, 7-0 result)    50/52 SECT high/low
+	// Buffer: Saturn 0x25804000-0x25805FFF, FMC 0x60800000-0x60801FFF; byte n
+	// of the buffer is byte n on both sides (the Saturn side swaps, as the CD
+	// FIFO port does).
+
+	wire ss_hd_cs  = (SS_CS2==0 && SS_ADDR[14:13]==2'b10);	// 0x25804000
+	wire ss_hd_rcs = ss_reg_cs && (SS_ADDR[6]==1);			// 0x25807040
+
+	reg[15:0] hd_lba_h, hd_lba_l, hd_count, hd_cmd, hd_sect_h, hd_sect_l;
+	reg[7:0]  hd_result;
+	reg       hd_busy;
+	reg       st_irq_hd;
+
+	wire ss_hd_cmd_wr  = (ss_wr_start==1 && ss_hd_rcs==1 && SS_ADDR[5:1]==5'b00_101);
+	wire st_hd_stat_wr = (st_wr_start==1 && st_reg_sel && fsmc_addr[7:0]==8'h4c);
+
+	always @(negedge NRESET or posedge mclk)
+	begin
+		if(NRESET==0) begin
+			hd_lba_h <= 0;
+			hd_lba_l <= 0;
+			hd_count <= 0;
+			hd_cmd <= 0;
+			hd_sect_h <= 0;
+			hd_sect_l <= 0;
+			hd_result <= 0;
+			hd_busy <= 0;
+			st_irq_hd <= 0;
+		end else begin
+			if(ss_wr_start==1 && ss_hd_rcs==1) begin
+				if(SS_ADDR[5:1]==5'b00_010) hd_lba_h <= SS_DATA;
+				if(SS_ADDR[5:1]==5'b00_011) hd_lba_l <= SS_DATA;
+				if(SS_ADDR[5:1]==5'b00_100) hd_count <= SS_DATA;
+				if(SS_ADDR[5:1]==5'b00_101) hd_cmd   <= SS_DATA;
+			end
+			if(st_wr_start==1 && st_reg_sel) begin
+				if(fsmc_addr[7:0]==8'h50) hd_sect_h <= ST_AD;
+				if(fsmc_addr[7:0]==8'h52) hd_sect_l <= ST_AD;
+			end
+
+			if(ss_hd_cmd_wr)
+				hd_busy <= 1'b1;
+			else if(st_hd_stat_wr) begin
+				hd_busy <= 1'b0;
+				hd_result <= ST_AD[7:0];
+			end
+
+			if(ss_hd_cmd_wr)
+				st_irq_hd <= 1'b1;
+			else if(st_wr_start==1 && st_reg_sel && fsmc_addr[7:0]==8'h06)
+				st_irq_hd <= st_irq_hd&(~ST_AD[3]);
+		end
+	end
+
+	wire[15:0] hd_stat = {hd_busy, 7'b0, hd_result};
+
+	// both registered by the read muxes they feed (ss_bcr_data_out, st_reg_data_out)
+	wire[15:0] ss_hd_reg_out =
+			(SS_ADDR[5:1]==5'b00_000)? 16'h4844 :	// "HD"
+			(SS_ADDR[5:1]==5'b00_010)? hd_lba_h :
+			(SS_ADDR[5:1]==5'b00_011)? hd_lba_l :
+			(SS_ADDR[5:1]==5'b00_100)? hd_count :
+			(SS_ADDR[5:1]==5'b00_101)? hd_cmd :
+			(SS_ADDR[5:1]==5'b00_110)? hd_stat :
+			(SS_ADDR[5:1]==5'b01_000)? hd_sect_h :
+			(SS_ADDR[5:1]==5'b01_001)? hd_sect_l :
+			16'h0000;
+
+	wire[15:0] st_hd_reg_out =
+			(fsmc_addr[5:1]==5'b00_000)? 16'h4844 :
+			(fsmc_addr[5:1]==5'b00_010)? hd_lba_h :
+			(fsmc_addr[5:1]==5'b00_011)? hd_lba_l :
+			(fsmc_addr[5:1]==5'b00_100)? hd_count :
+			(fsmc_addr[5:1]==5'b00_101)? hd_cmd :
+			(fsmc_addr[5:1]==5'b00_110)? hd_stat :
+			(fsmc_addr[5:1]==5'b01_000)? hd_sect_h :
+			(fsmc_addr[5:1]==5'b01_001)? hd_sect_l :
+			16'h0000;
+
+	// The buffer. Saturn port: the address straight from the pins (the read
+	// data is two clocks behind it, well inside a CS2 cycle; the CD FIFO port
+	// takes longer), writes on ss_wr_start, byte lanes from SS_WR0/SS_WR1 as in
+	// the SDRAM path. STM32 port: fsmc_addr is stable from ALE; the data reaches
+	// st_reg_data_out two clocks later, the wait ends about four clocks after
+	// ALE ([ALE_SYNC]).
+	wire[15:0] hd_a_q;
+	wire[15:0] st_hd_q;
+	reg [15:0] ss_hd_data_out;
+
+	hdcram _hdcram(
+		.clk(mclk),
+		.a_addr(SS_ADDR[12:1]), .a_we(ss_wr_start==1 && ss_hd_cs==1), .a_be({~SS_WR0, ~SS_WR1}),
+		.a_din({SS_DATA[7:0], SS_DATA[15:8]}), .a_q(hd_a_q),
+		.b_addr(fsmc_addr[12:1]), .b_we(st_wr_start==1 && st_hd_sel), .b_be({~ST_BL1, ~ST_BL0}),
+		.b_din(ST_AD), .b_q(st_hd_q)
+	);
+
+	always @(posedge mclk)
+		ss_hd_data_out <= {hd_a_q[7:0], hd_a_q[15:8]};
 
 	assign SS_WAIT = ss_ram_wait;
 	// [ALE_SYNC] unchanged: ale_set holds the wait from ST_ALE until ale_ack

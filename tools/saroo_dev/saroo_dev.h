@@ -1,5 +1,5 @@
 /*
- * saroo_dev.h 4 - SD card files, an emulated hard disk, the game list and
+ * saroo_dev.h 5 - SD card files, an emulated hard disk, the game list and
  * game boot, a log file, crash dumps, a microsecond timer and the cart RAM
  * size for Saturn homebrew running on a SAROO (saturn-owned-sdram phase 5
  * firmware or newer; the disk needs no newer firmware than the file calls,
@@ -374,6 +374,15 @@ static inline int saroo_cd_select(int real)
  * sectors in runs (e.g. 8-64 at a time) rather than one by one.
  * Buffers: 4-byte aligned, in work RAM or CS0 (not CS1). The rules at the top
  * apply (normal code, no CD read of your own in progress).
+ *
+ * Fast path (header 5): /SAROO/DISK.VHD goes through the FPGA's own disk
+ * controller when the SAROO has one (FPGA hdc1 or newer, with mcuapp +
+ * mcuusb.bin API 4, which map the image when the SAROO starts). Then a call
+ * costs well under a millisecond plus the transfer, doesn't use the CD data
+ * FIFO (so it works during CD reads, CD audio and with the console's own CD
+ * drive on), and writes still reach the card before it returns. Anything
+ * else (another path, an older FPGA, no mcuusb.bin, an image in pieces on
+ * the card) uses the file calls as before. saroo_disk.fast says which.
  * ------------------------------------------------------------------------- */
 #define SAROO_SECTOR        512u
 #define SAROO_DISK_MAX      (1u << 22)                  /* sectors: 2 GB */
@@ -382,7 +391,76 @@ typedef struct
 {
     const char     *path;       /* the image file (kept as a pointer) */
     unsigned int    sectors;    /* its size in sectors */
+    int             fast;       /* 1: through the FPGA disk controller */
 } saroo_disk;
+
+/* [HDC] FPGA disk controller registers and its 8 KB buffer */
+#define SAROO_HD_ID         SAROO_REG16(0x25807040u)    /* "HD" = 0x4844 (older FPGAs read "SR" here) */
+#define SAROO_HD_LBA_H      SAROO_REG16(0x25807044u)
+#define SAROO_HD_LBA_L      SAROO_REG16(0x25807046u)
+#define SAROO_HD_COUNT      SAROO_REG16(0x25807048u)
+#define SAROO_HD_CMD        SAROO_REG16(0x2580704Au)    /* 1 read, 2 write */
+#define SAROO_HD_STAT       SAROO_REG16(0x2580704Cu)    /* bit 15 busy, 7-0 result (0 OK) */
+#define SAROO_HD_SECT_H     SAROO_REG16(0x25807050u)    /* image size in sectors, 0 = no fast path */
+#define SAROO_HD_SECT_L     SAROO_REG16(0x25807052u)
+#define SAROO_HD_BUF        ((volatile unsigned int *)0x25804000u)
+#define SAROO_HD_MAX        16u                         /* sectors per command */
+#define SAROO_HD_PATH       "/SAROO/DISK.VHD"           /* the one image the SAROO maps */
+
+/* image sectors the controller offers, or 0 */
+static inline unsigned int saroo_hd_sectors_(void)
+{
+    if (SAROO_ID != 0x5253u || SAROO_HD_ID != 0x4844u)
+        return 0;
+    return ((unsigned int)SAROO_HD_SECT_H << 16) | SAROO_HD_SECT_L;
+}
+
+static inline int saroo_same_(const char *a, const char *b)
+{
+    while (*a && *a == *b) { a++; b++; }
+    return *a == *b;
+}
+
+/* one controller command; returns 0 or < 0 */
+static inline int saroo_hd_cmd_(unsigned int cmd, unsigned int lba, unsigned int n)
+{
+    unsigned int t0, st;
+
+    SAROO_HD_LBA_H = (unsigned short)(lba >> 16);
+    SAROO_HD_LBA_L = (unsigned short)lba;
+    SAROO_HD_COUNT = (unsigned short)n;
+    SAROO_HD_CMD = (unsigned short)cmd;
+    t0 = saroo_time_us();
+    while ((st = SAROO_HD_STAT) & 0x8000u)
+        if (saroo_time_us() - t0 > 3000000u)    /* 3 s: a slow card write is ~0.3 s */
+            return -4;
+    return (st & 0xffu) ? -5 - (int)(st & 0xffu) : 0;
+}
+
+static inline int saroo_hd_xfer_(unsigned int cmd, unsigned int lba, unsigned int count, void *buf)
+{
+    volatile unsigned int *f = SAROO_HD_BUF;
+    unsigned int *p = (unsigned int *)buf;
+    unsigned int done, n, i;
+    int r;
+
+    for (done = 0u; done < count; done += n)
+    {
+        n = count - done;
+        if (n > SAROO_HD_MAX)
+            n = SAROO_HD_MAX;
+        if (cmd == 2u)
+            for (i = 0u; i < n * 128u; i++)
+                f[i] = *p++;
+        r = saroo_hd_cmd_(cmd, lba + done, n);
+        if (r < 0)
+            return r;
+        if (cmd == 1u)
+            for (i = 0u; i < n * 128u; i++)
+                *p++ = f[i];
+    }
+    return (int)count;
+}
 
 /* 1 if sector n of the image exists (reads its last 4 bytes) */
 static inline int saroo_disk_has_(const char *path, unsigned int n)
@@ -400,8 +478,15 @@ static inline int saroo_disk_open(saroo_disk *d, const char *path)
 
     d->path = path;
     d->sectors = 0;
+    d->fast = 0;
     if (!saroo_present())
         return -1;
+    if (saroo_same_(path, SAROO_HD_PATH) && (lo = saroo_hd_sectors_()) != 0u)
+    {
+        d->sectors = (lo > SAROO_DISK_MAX) ? SAROO_DISK_MAX : lo;
+        d->fast = 1;                        /* the STM32 measured it when it mapped it */
+        return (int)d->sectors;
+    }
     if (!saroo_disk_has_(path, 0))
         return -2;
     lo = 1;                                 /* sectors 0 .. lo-1 exist */
@@ -429,6 +514,8 @@ static inline int saroo_disk_read(const saroo_disk *d, unsigned int lba, unsigne
 
     if (count == 0u || count >= SAROO_DISK_MAX || lba >= d->sectors || count > d->sectors - lba)
         return -1;
+    if (d->fast)
+        return saroo_hd_xfer_(1u, lba, count, buf);
     n = saroo_read_file(d->path, (int)(lba * SAROO_SECTOR), (int)(count * SAROO_SECTOR), buf);
     return (n == (int)(count * SAROO_SECTOR)) ? (int)count : (n < 0 ? n : -3);
 }
@@ -441,6 +528,8 @@ static inline int saroo_disk_write(const saroo_disk *d, unsigned int lba, unsign
 
     if (count == 0u || count >= SAROO_DISK_MAX || lba >= d->sectors || count > d->sectors - lba)
         return -1;
+    if (d->fast)
+        return saroo_hd_xfer_(2u, lba, count, (void *)buf);
     n = saroo_write_at(d->path, (int)(lba * SAROO_SECTOR), buf, (int)(count * SAROO_SECTOR));
     return (n == (int)(count * SAROO_SECTOR)) ? (int)count : (n < 0 ? n : -3);
 }

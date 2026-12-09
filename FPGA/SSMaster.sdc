@@ -68,3 +68,19 @@ set_max_delay -from $st_in -to [get_registers *] 15.0
 set_max_delay -from [get_registers *] -to $ss_out 13.5
 set_max_delay -from [get_registers *] -to $st_out 11.0
 set_max_delay -from $ss_in -to $ss_out 19.5
+
+#**************************************************************
+# [HDC] STM32 address -> mclk logic: two clocks.
+#
+# fsmc_addr is latched on ST_ALE, asynchronously to mclk. [ALE_SYNC]
+# passes ALE through two flops and acts on the third mclk edge after it
+# (st_rd_start/st_wr_start), and the STM32 samples read data only after
+# ST_WAIT ends, about four edges after ALE. So every path from fsmc_addr
+# into mclk registers has at least two clocks (the read data path,
+# address -> st_reg_data_out or the disk buffer's address register ->
+# st_reg_data_out, three). Single-cycle analysis of them was pessimistic
+# (ale1 met it by one seed); the disk buffer's read mux made it fail.
+# fsmc_cs and the ALE synchronizer itself are left at the default.
+#**************************************************************
+set_multicycle_path -from [get_registers {fsmc_addr[*]}] -to $mclk -setup 2
+set_multicycle_path -from [get_registers {fsmc_addr[*]}] -to $mclk -hold 1

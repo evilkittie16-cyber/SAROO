@@ -811,14 +811,204 @@ static void cmd_list(u8 tag, const char *path)
 	reply_end(st);
 }
 
+/******************************************************************************/
+/* [HDC] Hard disk controller (FPGA/HARD-DISK-PLAN.md)                         */
+/*                                                                            */
+/* At start the worker maps /SAROO/DISK.VHD: every cluster must follow the    */
+/* last (exFAT "no FAT chain" files pass at once; others are walked), so an   */
+/* image sector is just first + lba. Then HD_SECT tells the Saturn the fast   */
+/* path is there. A Saturn command (ST_STAT bit 3) comes to hd_do() through   */
+/* sirq_task: up to 16 sectors between the card and the FPGA's 8 KB buffer,   */
+/* 8 at a time through 4 KB of AXI SRAM (the SD DMA can't reach this module's */
+/* SRAM), fs_lock held per 8 sectors so CD audio keeps playing. No FatFS      */
+/* calls per command; after a raw write the FatFS sector window is dropped if */
+/* it held one of the written sectors (FF_FS_TINY: file data passes through   */
+/* it too).                                                                   */
+
+#define FREG(o)     (*(volatile u16 *)(0x60000000 + (o)))
+#define HD_ID       FREG(0x40)
+#define HD_LBA_H    FREG(0x44)
+#define HD_LBA_L    FREG(0x46)
+#define HD_COUNT    FREG(0x48)
+#define HD_CMD      FREG(0x4A)
+#define HD_STAT     FREG(0x4C)
+#define HD_SECT_H   FREG(0x50)
+#define HD_SECT_L   FREG(0x52)
+#define HD_BUF      ((volatile u32 *)0x60800000)
+#define HD_AXI      ((u32 *)0x24001000)     /* free: sdbuf is 0x24000000-0FFF, the sector buffers start at 0x24002000 */
+#define HD_MAX      16                      /* sectors per command (the 8 KB buffer) */
+#define HD_PART     8                       /* sectors per card access (4 KB) */
+
+#define HD_R_OK     0
+#define HD_R_BAD    1                       /* bad command, count or range */
+#define HD_R_IO     2                       /* SD error */
+#define HD_R_NOMAP  3                       /* no mapped DISK.VHD */
+
+typedef int (*sdio_t)(u32, int, u8 *);
+
+static u32 hd_first = 0;                    /* card sector of image sector 0 */
+static u32 hd_sect = 0;                     /* image sectors; 0 = not mapped */
+static FIL hfil = {0};
+
+static void log_num(const char *a, u32 v, int hex, const char *b)
+{
+	char s[16];
+	int k = 0;
+	usb_puts(a);
+	if(hex){
+		for(int i=28; i>=0; i-=4)
+			s[k++] = "0123456789ABCDEF"[(v>>i)&15];
+	}else{
+		char d[12];
+		int n = 0;
+		do { d[n++] = '0' + v%10; v /= 10; } while(v);
+		while(n)
+			s[k++] = d[--n];
+	}
+	s[k] = 0;
+	usb_puts(s);
+	usb_puts(b);
+}
+
+static void hd_map(void)
+{
+	FATFS *fs;
+	FRESULT r;
+	u32 size, bcs, ncl, sclust, k;
+	int ok;
+
+	if(HD_ID != 0x4844)
+		return;                             /* not this FPGA: nothing to offer */
+	HD_SECT_H = 0;
+	HD_SECT_L = 0;
+
+	LOCK();
+	r = SVC(USB_SVC_F_OPEN, f_open_t)(&hfil, "/SAROO/DISK.VHD", FA_READ);
+	if(r){
+		UNLOCK();
+		log_num("[hd] no /SAROO/DISK.VHD (", r, 0, "): disk calls stay on the CD channel\r\n");
+		return;
+	}
+	fs = hfil.obj.fs;
+	size = (f_size(&hfil) > 0xffffffffu)? 0 : (u32)f_size(&hfil);
+	bcs = (u32)fs->csize * 512;
+	sclust = hfil.obj.sclust;
+	ncl = (size + bcs - 1) / bcs;
+	ok = (size >= 512 && sclust >= 2);
+	for(k=1; ok && k<ncl; k++){
+		/* one byte into cluster k: f_lseek follows the chain from where it is */
+		r = SVC(USB_SVC_F_LSEEK, f_lseek_t)(&hfil, k*bcs + 1);
+		if(r || hfil.clust != sclust + k)
+			ok = 0;
+		if((k & 255) == 0){                 /* let the CD and disk tasks in */
+			UNLOCK();
+			LOCK();
+		}
+	}
+	hd_first = fs->database + (sclust - 2) * fs->csize;
+	SVC(USB_SVC_F_CLOSE, f_close_t)(&hfil);
+	UNLOCK();
+
+	if(!ok){
+		log_num("[hd] DISK.VHD is in pieces on the card (at cluster ", k-1, 0,
+		        "): disk calls stay on the CD channel; copy it to a card with room in one piece\r\n");
+		return;
+	}
+	hd_sect = size / 512;
+	HD_SECT_H = hd_sect >> 16;
+	HD_SECT_L = hd_sect;
+	log_num("[hd] DISK.VHD mapped: ", hd_sect, 0, " sectors");
+	log_num(" from card sector ", hd_first, 1, "\r\n");
+}
+
+static void hd_do(void)
+{
+	u32 lba = ((u32)HD_LBA_H << 16) | HD_LBA_L;
+	u32 cnt = HD_COUNT;
+	u32 cmd = HD_CMD;
+	u32 res = HD_R_OK, done, n, i, s;
+	u32 *a = HD_AXI;
+
+	if(hd_sect == 0)                        /* also before start(): svc not set yet */
+		res = HD_R_NOMAP;
+	else if((cmd != 1 && cmd != 2) || cnt == 0 || cnt > HD_MAX || lba >= hd_sect || cnt > hd_sect - lba)
+		res = HD_R_BAD;
+	else for(done=0; done<cnt; done+=n){
+		volatile u32 *f = HD_BUF + done*128;
+		n = cnt - done;
+		if(n > HD_PART)
+			n = HD_PART;
+		s = hd_first + lba + done;
+		if(cmd == 1){
+			LOCK();
+			i = SVC(USB_SVC_SD_READ, sdio_t)(s, n, (u8 *)a);
+			UNLOCK();
+			if(i){
+				res = HD_R_IO;
+				break;
+			}
+			for(i=0; i<n*128; i++)
+				f[i] = a[i];
+		}else{
+			for(i=0; i<n*128; i++)
+				a[i] = f[i];
+			FATFS *fs = (FATFS *)svc[USB_SVC_FATFS];
+			LOCK();
+			i = SVC(USB_SVC_SD_WRITE, sdio_t)(s, n, (u8 *)a);
+			if(fs->winsect >= s && fs->winsect < s + n)
+				fs->winsect = (LBA_t)0 - 1;
+			UNLOCK();
+			if(i){
+				res = HD_R_IO;
+				break;
+			}
+		}
+	}
+	HD_STAT = res;                          /* the result; clears busy */
+}
+
+/* [FPGA_CHECK] (os127, a test; moved here from mcuapp's led_task). Every 2 s:
+ * if ST_CTRL doesn't read the SDRAM lock bit (set at start-up) or the ID isn't
+ * "SR", log what came instead: CTRL, ID, CTRL again, VER. */
+static u32 chk_on = 2, chk_bad = 0;
+
+static void fpga_check(void)
+{
+	u16 c, id, c2, ver;
+
+	if(chk_on == 2)
+		chk_on = (FREG(0x04) & 0x8000)? 1 : 0;     /* this mcuapp sets the lock before start() */
+	if(chk_on == 0)
+		return;
+	c  = FREG(0x04);
+	id = FREG(0x00);
+	if((c & 0x8000) && id == 0x5253)
+		return;
+	c2  = FREG(0x04);
+	ver = FREG(0x02);
+	chk_bad++;
+	log_num("FPGACHK ", chk_bad, 0, "");
+	log_num(" ", c, 1, "");
+	log_num(" ", id, 1, "");
+	log_num(" ", c2, 1, "");
+	log_num(" ", ver, 1, "\r\n");
+}
+
+/******************************************************************************/
+
 static void link_worker(void *arg)
 {
 	u8 c[64];
-	u32 i, idle = 0;
+	u32 i, idle = 0, tick = 0;
 	(void)arg;
 
 	crc_init();
+	hd_map();                                       /* [HDC] */
 	for(;;){
+		if(++tick >= 2000/TICK_MS){                 /* [FPGA_CHECK] every 2 s */
+			tick = 0;
+			fpga_check();
+		}
 		if(!cmd_pending){
 			DELAY(1);                  /* one tick: 10 ms */
 			up_ms += TICK_MS;
@@ -999,4 +1189,5 @@ const USB_API usb_header = {
 	usb_isr,
 	usb_puts,
 	usb_getc,
+	hd_do,          /* [HDC] API 4 */
 };
