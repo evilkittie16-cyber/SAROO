@@ -1,22 +1,22 @@
 #!/usr/bin/env python3
 """
-sarview.py - the Saturn OS remote desktop viewer (stage R1 of
+sarview.py - the Saturn OS remote desktop viewer (stages R1 and R2 of
 Firm_MCU/REMOTE-DESKTOP-PLAN.md). Windows, Python 3 with tkinter only (no
-extra packages). Needs Saturn OS 1.13 or newer and the os147 mcuusb.bin, the
+extra packages). Needs Saturn OS 1.13 or newer (1.14 for the picture) and the os147 mcuusb.bin, the
 SAROO's USB socket connected.
 
   python sarview.py COM6            (scale 2)
   python sarview.py COM6 3          (scale 3)
 
-R1: the window drives Saturn OS. It doesn't show the picture yet (that's R2);
-it shows where the Saturn's pointer is.
+The window shows the Saturn OS screen (1.14 or newer; stage R2) and drives it.
   mouse over the window     moves the Saturn's pointer
   left button / right       A / B   (middle: C)
   arrows                    d-pad
   Enter or Z / Esc or X     A / B   (C: C)
   Tab                       START
   Page Up / Page Down       L / R
-[SPEED TEST] asks Saturn OS to send 64 pieces of 3.5 KB as fast as the link
+[SCREENSHOT] saves the picture as saturn_<date>_<time>.png in the current
+folder. [SPEED TEST] asks Saturn OS to send 64 pieces of 3.5 KB as fast as the link
 takes them and shows the speed both ends measured.
 
 Nothing on the SD card or DISK.VHD is written: the link only carries input
@@ -141,6 +141,148 @@ class LinkThread(threading.Thread):
                 self.events.put(('packet', (time.time(), data)))
 
 
+def _lut():
+    lut = []
+    for v in range(32768):                          # Saturn RGB555: red in the low bits
+        r, g, b = v & 31, (v >> 5) & 31, (v >> 10) & 31
+        lut.append(bytes(((r << 3) | (r >> 2), (g << 3) | (g >> 2), (b << 3) | (b >> 2))))
+    return lut
+
+
+LUT = _lut()
+
+
+def spans(row_pixels):
+    """[(x, rgb bytes)] for the runs of drawn pixels in a row (None: not drawn)."""
+    out, x, n = [], 0, len(row_pixels)
+    while x < n:
+        if row_pixels[x] is None:
+            x += 1
+            continue
+        x0 = x
+        while x < n and row_pixels[x] is not None:
+            x += 1
+        out.append((x0, b''.join(row_pixels[x0:x])))
+    return out
+
+
+class Mirror:
+    """The Saturn OS screen rebuilt from the 1.14 messages: the window layer
+    (NBG1 tiles), the sprites (VDP1) over it, the text (NBG0) on top."""
+
+    def __init__(self, w=352, h=240):
+        self.reset(w, h)
+
+    def reset(self, w, h):
+        self.w, self.h = w, h
+        self.base = bytearray(w * h * 3)
+        self.text = [[(32, 0)] * 44 for _ in range(30)]
+        self.font = {}
+        self.pal = [b'\xff\xff\xff'] * 8
+        self.images = {}                            # id: [w, h, rows of raw pixels, spans or None]
+        self.draws = []
+        self.glyphs = {}
+        self.tiles = 0
+        self.changed = True
+
+    def message(self, typ, d):
+        if typ == 'K' and len(d) >= 16:
+            self.pal = [LUT[v & 0x7FFF] for v in struct.unpack('>8H', d[:16])]
+            self.glyphs = {}
+        elif typ == 'F' and len(d) >= 2:
+            first, n = d[0], d[1]
+            for i in range(min(n, (len(d) - 2) // 8)):
+                self.font[first + i] = d[2 + 8 * i:10 + 8 * i]
+            self.glyphs = {}
+        elif typ == 'X' and len(d) >= 3:
+            r, c0, n = d[0], d[1], d[2]
+            if r < 30 and len(d) >= 3 + 2 * n:
+                for i in range(n):
+                    if c0 + i < 44:
+                        self.text[r][c0 + i] = (d[3 + i], d[3 + n + i])
+        elif typ == 'D' and len(d) >= 1:
+            n = min(d[0], (len(d) - 1) // 7)
+            self.draws = [struct.unpack_from('>BhhH', d, 1 + 7 * i) for i in range(n)]
+        elif typ == 'I' and len(d) >= 5:
+            iid, w, h, y0, n = d[:5]
+            im = self.images.get(iid)
+            if im is None or im[0] != w or im[1] != h or y0 == 0:
+                im = self.images[iid] = [w, h, [None] * h, None]
+            for i in range(n):
+                if y0 + i < h:
+                    im[2][y0 + i] = d[5 + i * w * 2:5 + (i + 1) * w * 2]
+            im[3] = None
+        elif typ == 'B' and len(d) >= 1:
+            n, k, W = d[0], 1, self.w
+            for _ in range(n):
+                if k + 130 > len(d):
+                    break
+                t = (d[k] << 8) | d[k + 1]
+                tx, ty = (t % 44) * 8, (t // 44) * 8
+                k += 2
+                for r in range(8):
+                    px = struct.unpack_from('>8H', d, k)
+                    k += 16
+                    if ty + r < self.h and tx + 8 <= W:
+                        o = ((ty + r) * W + tx) * 3
+                        self.base[o:o + 24] = b''.join(LUT[v & 0x7FFF] for v in px)
+                self.tiles += 1
+        else:
+            return
+        self.changed = True
+
+    def sprite(self, iid):
+        im = self.images.get(iid)
+        if im is None or None in im[2]:
+            return None                             # (not all of it here yet)
+        if im[3] is None:
+            w = im[0]
+            im[3] = [spans([None if v == 0 else LUT[v & 0x7FFF] for v in struct.unpack('>%dH' % w, row)])
+                     for row in im[2]]
+        return im[3]
+
+    def glyph(self, ch, col):
+        g = self.glyphs.get((ch, col))
+        if g is None:
+            bits = self.font.get(ch, bytes(8))
+            c = self.pal[col & 7]
+            g = self.glyphs[(ch, col)] = [spans([c if b & (0x80 >> x) else None for x in range(8)]) for b in bits]
+        return g
+
+    def _blit(self, fb, x, y, rows):
+        W, H = self.w, self.h
+        for ry, row in enumerate(rows):
+            yy = y + ry
+            if yy < 0 or yy >= H:
+                continue
+            for x0, b in row:
+                xx, n = x + x0, len(b) // 3
+                if xx < 0:
+                    b, n, xx = b[-xx * 3:], n + xx, 0
+                if xx + n > W:
+                    n = W - xx
+                    b = b[:n * 3]
+                if n > 0:
+                    o = (yy * W + xx) * 3
+                    fb[o:o + n * 3] = b
+
+    def compose(self):
+        """The screen as a binary PPM (P6)."""
+        fb = bytearray(self.base)
+        for iid, x, y, z in sorted(self.draws, key=lambda e: -e[3]):     # the far ones first
+            rows = self.sprite(iid)
+            if rows:
+                self._blit(fb, x, y, rows)
+        for r in range(min(30, self.h // 8)):
+            line = self.text[r]
+            for c in range(min(44, self.w // 8)):
+                ch, col = line[c]
+                if ch != 32 and ch != 0:
+                    self._blit(fb, c * 8, r * 8, self.glyph(ch, col))
+        self.changed = False
+        return b'P6 %d %d 255\n' % (self.w, self.h) + bytes(fb)
+
+
 class Viewer:
     def __init__(self, port_name, scale):
         self.scale = scale
@@ -159,6 +301,11 @@ class Viewer:
         self.bad = 0
         self.test = None
         self.result = ''
+        self.mirror = Mirror()
+        self.photo = self.zoomed = None
+        self.last_render = 0.0
+        self.renders = 0
+        self.quality = ''
 
         self.root = tk.Tk()
         self.root.title('Saturn OS remote (%s)' % port_name)
@@ -166,11 +313,13 @@ class Viewer:
         top = tk.Frame(self.root, bg='#202020')
         top.pack(fill='x')
         tk.Button(top, text='SPEED TEST', command=self.speed_test).pack(side='left', padx=4, pady=4)
+        tk.Button(top, text='SCREENSHOT', command=self.screenshot).pack(side='left', padx=4, pady=4)
         self.status = tk.Label(top, text='', fg='#e0e0e0', bg='#202020', anchor='w', font=('Consolas', 10))
         self.status.pack(side='left', fill='x', expand=True)
         self.canvas = tk.Canvas(self.root, width=self.w * scale, height=self.h * scale, bg='#103050',
                                 highlightthickness=0, cursor='crosshair')
         self.canvas.pack()
+        self.image_item = self.canvas.create_image(0, 0, anchor='nw')
         self.log = tk.Text(self.root, height=6, bg='#101010', fg='#a0a0a0', font=('Consolas', 9))
         self.log.pack(fill='x')
 
@@ -244,6 +393,7 @@ class Viewer:
                 self.w, self.h = struct.unpack('>HH', d[:4])
                 self.version = d[4:].decode('ascii', 'replace')
                 self.canvas.config(width=self.w * self.scale, height=self.h * self.scale)
+                self.mirror.reset(self.w, self.h)
             elif typ == 'P' and len(d) >= 4:
                 self.ptr = struct.unpack('>HH', d[:4])
             elif typ == 'S' and d:
@@ -264,6 +414,11 @@ class Viewer:
                                                       / self.test['n'] / 1024 / dt)
                 self.result = s
                 self.test = None
+            elif typ == 'Q' and len(d) >= 4:
+                us, waiting = struct.unpack('>HH', d[:4])
+                self.quality = 'scan %.1f ms, %d tiles waiting' % (us / 1000, waiting)
+            else:
+                self.mirror.message(typ, d)
 
     def poll(self):
         try:
@@ -288,20 +443,30 @@ class Viewer:
         self.draw()
         self.root.after(15, self.poll)
 
+    def screenshot(self):
+        if self.photo is None:
+            self.result = 'screenshot: no picture yet'
+            return
+        name = time.strftime('saturn_%Y%m%d_%H%M%S.png')
+        self.photo.write(name, format='png')
+        self.result = 'screenshot: ' + os.path.abspath(name)
+
+    def render(self):
+        now = time.time()
+        if not self.mirror.changed or now - self.last_render < 0.033:
+            return                                  # (30 pictures a second at most)
+        self.last_render = now
+        self.photo = tk.PhotoImage(data=self.mirror.compose(), format='PPM')
+        self.zoomed = self.photo.zoom(self.scale) if self.scale > 1 else self.photo
+        self.canvas.itemconfig(self.image_item, image=self.zoomed)
+        self.renders += 1
+
     def draw(self):
-        c, s = self.canvas, self.scale
-        c.delete('all')
-        c.create_text(self.w * s // 2, self.h * s // 2, fill='#5070a0', font=('Consolas', 12),
-                      text='Saturn OS %s  %dx%d\n(the picture comes in stage R2)' % (self.version, self.w, self.h),
-                      justify='center')
-        if self.ptr:
-            x, y = self.ptr[0] * s, self.ptr[1] * s
-            c.create_polygon(x, y, x, y + 14 * s // 2, x + 4 * s // 2, y + 10 * s // 2, x + 9 * s // 2, y + 10 * s // 2,
-                             fill='white', outline='black')
+        self.render()
         held = ' '.join(k for k, b in KEY.items() if self.buttons & b)
-        self.status.config(text='%s | Saturn OS %s | pointer %s | buttons %s | packets %d%s | %s' % (
+        self.status.config(text='%s | Saturn OS %s | pointer %s | buttons %s | packets %d%s | %s | %s' % (
             self.state, self.version, '%d,%d' % self.ptr if self.ptr else '-', held or '-', self.packets,
-            (' (%d bad)' % self.bad) if self.bad else '', self.result))
+            (' (%d bad)' % self.bad) if self.bad else '', self.quality or '-', self.result))
 
     def quit(self):
         self.link.stop = True

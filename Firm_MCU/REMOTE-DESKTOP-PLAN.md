@@ -157,6 +157,10 @@ Each message is a type byte, a length and the data:
   - With the cable out, and with an old mcuusb.bin, Saturn OS behaves as 1.12.
 
 **R2: the screen mirror**
+- Built as os148 (Saturn OS 1.14). Changed tiles are found by hashing the
+  window layer's tiles in VDP2 VRAM, a few rows a frame (1.5 ms at most),
+  instead of comparing against a 170 KB shadow copy; one piece a frame at
+  most, so a full screen takes about a second.
 - Builds: FONT, TEXT, TILES (raw), SPRITE, DRAW in Saturn OS; rendering in
   sarview.py.
 - Tests:

@@ -1,4 +1,4 @@
-Saturn OS 1.13 for the SAROO (unofficial, experimental)
+Saturn OS 1.14 for the SAROO (unofficial, experimental)
 =======================================================
 An Amiga Workbench-style desktop for the Sega Saturn that starts from a hard
 disk image on the SAROO's SD card: a pointer, menus and windows, the games
@@ -166,15 +166,16 @@ The debugger's live text needs debug = 8 in /SAROO/saroocfg.txt. Don't
 fetch files in the first 10 s after power-on or while a disc is mounting.
 Without a socket at J1 nothing changes: the rest works as before.
 
-PC remote (1.13, test stage R1; needs the mcuusb.bin from os147 or newer and
-the fast disk path): sarview.py opens a window on the PC that drives the
-desktop.
+PC remote (1.13; the picture 1.14; needs the mcuusb.bin from os147 or newer
+and the fast disk path): sarview.py opens a window on the PC that shows the
+desktop and drives it.
   python sarview.py COM6 [scale]
 The mouse over the window moves the pointer; left button A, right B, middle
 C; arrows the d-pad, Enter or Z = A, Esc or X = B, C = C, Tab START, Page
-Up / Page Down L / R. The status line says PC REMOTE: CONNECTED. The window
-doesn't show the picture yet (a later stage), only where the pointer is.
-[SPEED TEST] measures the link. Nothing is written to the card over USB.
+Up / Page Down L / R. The status line says PC REMOTE: CONNECTED. The picture
+builds up in about a second and then follows the screen; while a game runs it
+stays as it was. [SCREENSHOT] saves it as a PNG, [SPEED TEST] measures the
+link. Nothing is written to the card over USB.
 
 Files the OS writes on its disk: SETTINGS.CFG, STATE.CFG (the drawer after
 a reset), DESKTOP.CFG (while a game runs), ICONS.DAT (the cover icon

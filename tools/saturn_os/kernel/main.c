@@ -6,7 +6,7 @@
 * starts it at power-on and reset, phase 3). Desktop icons:
 *
 *   Hard disk   the files on DISK.VHD (FAT16, FatFs): [OPEN] shows text files,
-*               [DELETE] (click twice), [NEW DIR]; DISK menu COPY / CUT / PASTE (1.12); the PC remote over USB (1.13, sarview.py); WAV and MID files open the player, BMP and TGA the
+*               [DELETE] (click twice), [NEW DIR]; DISK menu COPY / CUT / PASTE (1.12); the PC remote over USB (1.13, sarview.py; the screen mirror 1.14); WAV and MID files open the player, BMP and TGA the
 *               picture viewer ([BACKDROP] makes the picture the desktop backdrop)
 *   Games       a drawer window: a cover icon for every CD image on the SD
 *               card; open one to boot the game; reset during the game (or
@@ -57,7 +57,7 @@
 #include "snd.h"
 #include "dbg.h"
 
-#define VERSION     "1.13"
+#define VERSION     "1.14"
 
 /* screen: 320 or 352 x 224 or 240 (Settings), text cells of 8 x 8: up to 44 x 30 */
 #define COLS_MAX    44
@@ -255,6 +255,37 @@ static int          click_item = -1, click_age = 99, drag = -1, drag_dx, drag_dy
 static unsigned int rm_btn, rm_old;
 static int          rm_on, rm_pt, rm_x, rm_y;
 static void         rm_state(int s);
+
+/* the screen mirror (1.14): the sprites drawn this frame, as id, x, y, z
+   (7 bytes each, big-endian: what the viewer needs to draw them again), and
+   how many rows of each sprite image the viewer has (255: all) */
+#define RM_DRAWS    32
+#define RM_IDS      64
+static unsigned char rm_dl[RM_DRAWS * 7], rm_db[RM_DRAWS * 7];
+static int          rm_ndl, rm_ndb;
+static unsigned char rm_irow[RM_IDS];
+
+static void rm_draw_add(int id, int x, int y, int z)
+{
+    unsigned char *p = &rm_db[rm_ndb * 7];
+
+    if (rm_ndb >= RM_DRAWS || id < 0 || id >= RM_IDS)
+        return;
+    p[0] = (unsigned char)id;
+    p[1] = (unsigned char)(x >> 8);
+    p[2] = (unsigned char)x;
+    p[3] = (unsigned char)(y >> 8);
+    p[4] = (unsigned char)y;
+    p[5] = (unsigned char)(z >> 8);
+    p[6] = (unsigned char)z;
+    ++rm_ndb;
+}
+
+static void rm_forget(int id)                       /* a sprite image changed: send it again */
+{
+    if (id >= 0 && id < RM_IDS)
+        rm_irow[id] = 0;
+}
 
 static int key_held(int k)                          /* held (pad, mouse or the viewer) */
 {
@@ -900,7 +931,10 @@ static void make_sprites(void)
 static void sprite_for(int owner, int id, int x, int y, int w, int h, int z)
 {
     if (owner_at(x + w / 2, y + h / 2) == owner)
+    {
         jo_sprite_draw3D(id, CX(x, w), CY(y, h), z);
+        rm_draw_add(id, x, y, z);
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -1226,6 +1260,7 @@ static void show_page(void)
             jo_img img = { TH_W, TH_H, thumb(g) };
 
             jo_sprite_replace(&img, slot_id[i]);
+            rm_forget(slot_id[i]);
             slot_shown[i] = g;
         }
     }
@@ -2392,6 +2427,7 @@ static void draw(void)
     if (dirty)
         build_cover();
     ngads = 0;                                      /* the windows declare their gadgets again */
+    rm_ndb = 0;                                     /* (the sprite list, for the PC remote) */
     text_begin();
     draw_desktop();
     for (i = 0; i < nopen; i++)
@@ -2426,6 +2462,10 @@ static void draw(void)
     }
     text_end();
     jo_sprite_draw3D(ptr_id, CX(ptr_x, 16), CY(ptr_y, 16), 400);   /* last: on top */
+    rm_draw_add(ptr_id, ptr_x, ptr_y, 400);
+    for (i = 0; i < rm_ndb * 7; i++)
+        rm_dl[i] = rm_db[i];
+    rm_ndl = rm_ndb;
 }
 
 /* ------------------------------------------------------------------ */
@@ -3305,11 +3345,40 @@ static int is_control(int h)
      'S' state: 'D' desktop, 'G' a game is starting
      'T' a speed test piece: its number (2 bytes), filler
      'R' the speed test's result: pieces (2), bytes, us, waits for room (4 each)
+   and for the screen mirror (1.14, stage R2), sent as one piece a frame at
+   most, the viewer redrawing the screen from them:
+     'K' the text colours: 8 x RGB555 (2 bytes each)
+     'F' the font: first character, count, 8 bytes each (a bit a pixel, left
+         pixel in bit 7), read back from jo's text cells in VDP2 VRAM
+     'X' a text row: row, first column, count, the characters, their colours
+     'D' the sprites drawn: count, then id, x, y (top left, signed), z (2
+         bytes each; the larger z further back)
+     'I' rows of a sprite image: id, width, height, first row, rows, RGB555
+         pixels (0: transparent)
+     'B' window-layer tiles (NBG1, 8 x 8): count, then each tile's number
+         (row * 44 + column, 2 bytes) and its 64 RGB555 pixels
+     'Q' mirror numbers: the scan's time last frame (us, 2 bytes), tiles
+         waiting (2 bytes)
+   Changed tiles are found by a hash of each tile, a few rows of tiles a frame
+   (1.5 ms at most), so the desktop never waits for the viewer; nothing is
+   committed as sent until the module takes the piece.
    Polled once a frame; nothing at all without the os147 module. */
 #define RM_TEST_PIECE   3584
+#define RM_PIECE        3584
+#define RM_TW           44                          /* tiles: 44 x 30 at most */
+#define RM_TH           30
+#define RM_NT           (RM_TW * RM_TH)
+#define RM_FONT_VRAM    ((const volatile unsigned int *)0x25E60000u)   /* jo's text cells (JO_VDP2_PRINTF_CELL_OFFSET) */
 
-static unsigned char rm_msg[64];
+static unsigned char rm_msg[RM_PIECE];
 static int           rm_last_x = -1, rm_last_y = -1;
+static int           rm_hw, rm_hh, rm_scan, rm_tnext, rm_scan_us, rm_frames;
+static unsigned int  rm_hash[RM_NT];
+static unsigned char rm_tdirty[RM_NT];
+static char          rm_vtxt[ROWS_MAX][COLS_MAX];   /* the text the viewer has */
+static unsigned char rm_vcol[ROWS_MAX][COLS_MAX];
+static unsigned char rm_vdl[RM_DRAWS * 7];          /* the sprite list it has */
+static int           rm_nvdl = -1;
 
 static int rm_put(int k, int type, const unsigned char *d, int n)   /* a message into rm_msg at k */
 {
@@ -3382,11 +3451,148 @@ static void rm_speed_test(int pieces)
     set_status(r < 0 ? "PC REMOTE: SPEED TEST STOPPED" : "PC REMOTE: SPEED TEST DONE");
 }
 
+/* the screen mirror's pieces */
+static void rm_resync(void)                         /* the viewer has nothing: everything again */
+{
+    int i;
+
+    for (i = 0; i < RM_NT; i++)
+    {
+        rm_hash[i] = 0;
+        rm_tdirty[i] = 1;
+    }
+    for (i = 0; i < ROWS_MAX * COLS_MAX; i++)
+        rm_vtxt[i / COLS_MAX][i % COLS_MAX] = 0;    /* (no text cell holds 0) */
+    for (i = 0; i < RM_IDS; i++)
+        rm_irow[i] = 0;
+    rm_nvdl = -1;
+    rm_last_x = -1;
+    rm_hw = SCR_W;
+    rm_hh = SCR_H;
+}
+
+static void rm_scan_tiles(void)                     /* hash tiles of the window layer for 1.5 ms at most */
+{
+    const volatile unsigned int *vram = (const volatile unsigned int *)NBG1_VRAM;
+    unsigned int t0 = saroo_time_us();
+    int tw = SCR_W / 8, th = SCR_H / 8, n = 0;
+
+    while (n < tw * th)                             /* (one round at most) */
+    {
+        int tx = rm_scan % RM_TW, ty = rm_scan / RM_TW;
+
+        if (tx < tw && ty < th)
+        {
+            const volatile unsigned int *p = vram + ty * 8 * 256 + tx * 4;   /* rows of 512 pixels: 256 words */
+            unsigned int h = 0x9E3779B9u ^ (unsigned int)rm_scan;
+            int r;
+
+            for (r = 0; r < 8; r++, p += 256)
+            {
+                h = ((h << 5) | (h >> 27)) + p[0];
+                h = ((h << 5) | (h >> 27)) ^ p[1];
+                h = ((h << 5) | (h >> 27)) + p[2];
+                h = ((h << 5) | (h >> 27)) ^ p[3];
+            }
+            if (h != rm_hash[rm_scan])
+            {
+                rm_hash[rm_scan] = h;
+                rm_tdirty[rm_scan] = 1;
+            }
+            ++n;
+        }
+        if (++rm_scan >= RM_NT)
+            rm_scan = 0;
+        if (rm_scan % RM_TW == 0 && saroo_time_us() - t0 > 1500u)
+            break;
+    }
+    rm_scan_us = (int)(saroo_time_us() - t0);
+}
+
+static const jo_color *rm_image(int id, int *w, int *h)   /* a sprite id's pixels */
+{
+    int i;
+
+    for (i = 0; i < N_ICONS; i++)
+        if (id == icon_id[i])
+        {
+            *w = *h = ICON;
+            return icon_px[i];
+        }
+    for (i = 0; i < PAGE; i++)
+        if (id == slot_id[i])
+        {
+            *w = TH_W;
+            *h = TH_H;
+            return slot_shown[i] >= 0 ? thumb(slot_shown[i]) : slot_px;
+        }
+    *w = 16;
+    *h = 16;
+    if (id == ptr_id)
+        return ptr_px;
+    *w = FR_W;
+    *h = FR_H;
+    if (id == frame_id)
+        return frame_px;
+    *w = 48;
+    *h = 44;
+    return id == dframe_id ? dframe_px : 0;
+}
+
+static int rm_hello(int k)                          /* hello, state, colours, font */
+{
+    static const jo_color pal[8] =
+    {
+        JO_COLOR_White, JO_COLOR_Black, JO_COLOR_Red, JO_COLOR_Green, JO_COLOR_Yellow, JO_COLOR_Blue,
+        JO_COLOR_Purple, JO_COLOR_White
+    };
+    unsigned char d[16], *f;
+    int n = 4, i, c, y;
+
+    d[0] = (unsigned char)(SCR_W >> 8);
+    d[1] = (unsigned char)SCR_W;
+    d[2] = (unsigned char)(SCR_H >> 8);
+    d[3] = (unsigned char)SCR_H;
+    for (i = 0; VERSION[i] && n < (int)sizeof(d); i++)
+        d[n++] = (unsigned char)VERSION[i];
+    k = rm_put(k, 'H', d, n);
+    d[0] = 'D';
+    k = rm_put(k, 'S', d, 1);
+    for (i = 0; i < 8; i++)
+    {
+        d[2 * i] = (unsigned char)(pal[i] >> 8);
+        d[2 * i + 1] = (unsigned char)pal[i];
+    }
+    k = rm_put(k, 'K', d, 16);
+    if (k + 3 + 2 + 128 * 8 > RM_PIECE)
+        return k;
+    rm_msg[k] = 'F';                                /* the font, 0-127 */
+    rm_msg[k + 1] = (unsigned char)((2 + 128 * 8) >> 8);
+    rm_msg[k + 2] = (unsigned char)(2 + 128 * 8);
+    rm_msg[k + 3] = 0;
+    rm_msg[k + 4] = 128;
+    f = &rm_msg[k + 5];
+    for (c = 0; c < 128; c++)
+        for (y = 0; y < 8; y++)
+        {
+            unsigned int w = RM_FONT_VRAM[c * 8 + y], b = 0;
+            int x;
+
+            for (x = 0; x < 8; x++)                 /* 4 bits a pixel, left in the high bits; 1 is the glyph */
+                if (((w >> (28 - 4 * x)) & 15u) == 1u)
+                    b |= 0x80u >> x;
+            *f++ = (unsigned char)b;
+        }
+    return k + 5 + 128 * 8;
+}
+
 static void remote_step(void)
 {
     saroo_link_in in;
     unsigned char d[16];
-    int k = 0;
+    unsigned int rows = 0;                          /* the text rows in this piece */
+    int k = 0, r, c, i, ntiles = 0, dl = 0, img = -1, img_rows = 0, waiting = 0;
+    static unsigned short tlist[RM_PIECE / 130];
 
     rm_old = rm_btn;
     rm_pt = 0;
@@ -3405,23 +3611,25 @@ static void remote_step(void)
         rm_x = (int)in.x;
         rm_y = (int)in.y;
     }
-    if (!rm_on)                                     /* a viewer has come: hello */
-    {
-        int n = 4;
-
-        d[0] = (unsigned char)(SCR_W >> 8);
-        d[1] = (unsigned char)SCR_W;
-        d[2] = (unsigned char)(SCR_H >> 8);
-        d[3] = (unsigned char)SCR_H;
-        for (k = 0; VERSION[k] && n < (int)sizeof(d); k++)
-            d[n++] = (unsigned char)VERSION[k];
-        k = rm_put(0, 'H', d, n);
-        d[0] = 'D';
-        k = rm_put(k, 'S', d, 1);
-        rm_last_x = -1;
-    }
     if (in.cmd == 'T' && rm_on)
         rm_speed_test((int)in.arg);
+    if (!rm_on || rm_hw != SCR_W || rm_hh != SCR_H)    /* a viewer has come, or a new screen size: hello */
+    {
+        rm_resync();
+        k = rm_hello(0);
+        if (saroo_link_send(rm_msg, (unsigned int)k) != 0)
+        {
+            rm_hw = 0;                              /* (again next frame) */
+            return;
+        }
+        if (!rm_on)
+            set_status("PC REMOTE: CONNECTED");
+        rm_on = 1;
+        return;
+    }
+
+    rm_scan_tiles();
+    k = 0;
     if (ptr_x != rm_last_x || ptr_y != rm_last_y)   /* (last frame's pointer: this one is set later) */
     {
         d[0] = (unsigned char)(ptr_x >> 8);
@@ -3430,11 +3638,144 @@ static void remote_step(void)
         d[3] = (unsigned char)ptr_y;
         k = rm_put(k, 'P', d, 4);
     }
-    if (k > 0 && saroo_link_send(rm_msg, (unsigned int)k) == 0)
+    if (rm_ndl != rm_nvdl || jo_memcmp(rm_dl, rm_vdl, (unsigned int)(rm_ndl * 7)) != 0)
     {
-        if (!rm_on)
-            set_status("PC REMOTE: CONNECTED");
-        rm_on = 1;                                  /* (hello taken; else it goes again next frame) */
+        d[0] = (unsigned char)rm_ndl;
+        rm_msg[k] = 'D';
+        rm_msg[k + 1] = (unsigned char)((1 + rm_ndl * 7) >> 8);
+        rm_msg[k + 2] = (unsigned char)(1 + rm_ndl * 7);
+        rm_msg[k + 3] = (unsigned char)rm_ndl;
+        for (i = 0; i < rm_ndl * 7; i++)
+            rm_msg[k + 4 + i] = rm_dl[i];
+        k += 4 + rm_ndl * 7;
+        dl = 1;
+    }
+    for (r = 0; r < ROWS; r++)                      /* text rows: from the first change to the last */
+    {
+        int c0 = -1, c1 = -1, n;
+
+        for (c = 0; c < COLS; c++)
+            if (txt[r][c] != rm_vtxt[r][c] || tcol[r][c] != rm_vcol[r][c])
+            {
+                if (c0 < 0)
+                    c0 = c;
+                c1 = c;
+            }
+        if (c0 < 0)
+            continue;
+        n = c1 - c0 + 1;
+        if (k + 6 + 2 * n > RM_PIECE)
+            break;
+        rm_msg[k] = 'X';
+        rm_msg[k + 1] = (unsigned char)((3 + 2 * n) >> 8);
+        rm_msg[k + 2] = (unsigned char)(3 + 2 * n);
+        rm_msg[k + 3] = (unsigned char)r;
+        rm_msg[k + 4] = (unsigned char)c0;
+        rm_msg[k + 5] = (unsigned char)n;
+        for (c = 0; c < n; c++)
+        {
+            rm_msg[k + 6 + c] = (unsigned char)txt[r][c0 + c];
+            rm_msg[k + 6 + n + c] = tcol[r][c0 + c];
+        }
+        k += 6 + 2 * n;
+        rows |= 1u << r;
+    }
+    for (i = 0; i < rm_ndl && img < 0; i++)         /* the first image drawn that the viewer hasn't got all of */
+    {
+        int id = rm_dl[i * 7], w, h, y0, n;
+        const jo_color *px;
+
+        if (rm_irow[id] == 255 || (px = rm_image(id, &w, &h)) == 0)
+            continue;
+        y0 = rm_irow[id];
+        n = (RM_PIECE - k - 8) / (w * 2);
+        if (n > h - y0)
+            n = h - y0;
+        if (n <= 0)
+            break;
+        rm_msg[k] = 'I';
+        rm_msg[k + 1] = (unsigned char)((5 + n * w * 2) >> 8);
+        rm_msg[k + 2] = (unsigned char)(5 + n * w * 2);
+        rm_msg[k + 3] = (unsigned char)id;
+        rm_msg[k + 4] = (unsigned char)w;
+        rm_msg[k + 5] = (unsigned char)h;
+        rm_msg[k + 6] = (unsigned char)y0;
+        rm_msg[k + 7] = (unsigned char)n;
+        jo_memcpy(&rm_msg[k + 8], px + y0 * w, (unsigned int)(n * w * 2));
+        k += 8 + n * w * 2;
+        img = id;
+        img_rows = y0 + n >= h ? 255 : y0 + n;
+    }
+    if (k + 4 + 130 <= RM_PIECE)                    /* window-layer tiles, round from where the last piece stopped */
+    {
+        const volatile unsigned short *vram = (const volatile unsigned short *)NBG1_VRAM;
+        int k0 = k, t = rm_tnext;
+
+        k += 4;
+        for (i = 0; i < RM_NT && k + 130 <= RM_PIECE; i++, t = t + 1 >= RM_NT ? 0 : t + 1)
+        {
+            const volatile unsigned short *p;
+            int y, x;
+
+            if (!rm_tdirty[t] || t % RM_TW >= SCR_W / 8 || t / RM_TW >= SCR_H / 8)
+                continue;
+            p = vram + (t / RM_TW) * 8 * 512 + (t % RM_TW) * 8;
+            rm_msg[k] = (unsigned char)(t >> 8);
+            rm_msg[k + 1] = (unsigned char)t;
+            k += 2;
+            for (y = 0; y < 8; y++, p += 512)
+                for (x = 0; x < 8; x++, k += 2)
+                {
+                    unsigned short v = p[x];
+
+                    rm_msg[k] = (unsigned char)(v >> 8);
+                    rm_msg[k + 1] = (unsigned char)v;
+                }
+            tlist[ntiles++] = (unsigned short)t;
+        }
+        if (ntiles)
+        {
+            rm_msg[k0] = 'B';
+            rm_msg[k0 + 1] = (unsigned char)((k - k0 - 3) >> 8);
+            rm_msg[k0 + 2] = (unsigned char)(k - k0 - 3);
+            rm_msg[k0 + 3] = (unsigned char)ntiles;
+        }
+        else
+            k = k0;
+    }
+    if (++rm_frames >= 30 && k + 7 <= RM_PIECE)     /* twice a second: the mirror's numbers */
+    {
+        for (i = 0; i < RM_NT; i++)
+            waiting += rm_tdirty[i];
+        waiting -= ntiles;
+        d[0] = (unsigned char)(rm_scan_us >> 8);
+        d[1] = (unsigned char)rm_scan_us;
+        d[2] = (unsigned char)(waiting >> 8);
+        d[3] = (unsigned char)waiting;
+        k = rm_put(k, 'Q', d, 4);
+        rm_frames = 0;
+    }
+    if (k > 0 && saroo_link_send(rm_msg, (unsigned int)k) == 0)
+    {                                               /* taken: what it carried is the viewer's now */
+        for (r = 0; r < ROWS; r++)
+            if (rows & (1u << r))
+                for (c = 0; c < COLS; c++)
+                {
+                    rm_vtxt[r][c] = txt[r][c];
+                    rm_vcol[r][c] = tcol[r][c];
+                }
+        if (dl)
+        {
+            for (i = 0; i < rm_ndl * 7; i++)
+                rm_vdl[i] = rm_dl[i];
+            rm_nvdl = rm_ndl;
+        }
+        if (img >= 0)
+            rm_irow[img] = (unsigned char)img_rows;
+        for (i = 0; i < ntiles; i++)
+            rm_tdirty[tlist[i]] = 0;
+        if (ntiles)
+            rm_tnext = tlist[ntiles - 1] + 1 >= RM_NT ? 0 : tlist[ntiles - 1] + 1;
         rm_last_x = ptr_x;
         rm_last_y = ptr_y;
     }
