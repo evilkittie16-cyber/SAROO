@@ -990,10 +990,14 @@ static u32 tm_pre, tm_lock, tm_post, tm_do;
 static const u32 rc_ra[2] = { 8, 32 };
 static u32 rc_lo[2] = { 0, 0 }, rc_hi[2] = { 0, 0 }, rc_hit[2] = { 0, 0 }, rc_inv[2] = { 0, 0 };
 static u32 rc_small = 0, rc_one = 0, rc_rep = 0, rc_big = 0, rc_wr = 0, rc_last = 0xffffffff;
+/* os145: only plain reads (command 1) count as small; the overlapped reads'
+ * pieces (command 5) still fill the window but are counted apart */
+static u32 rc_hit1[2] = { 0, 0 }, rc_ovl = 0;
 
 static void rc_note(u32 cmd, u32 lba, u32 cnt)
 {
 	u32 k, e = lba + cnt, lo;
+	int small = (cmd == 1 && cnt <= 7);
 	if(cmd == 2 || cmd == 6){
 		rc_wr++;
 		for(k=0; k<2; k++)
@@ -1003,7 +1007,9 @@ static void rc_note(u32 cmd, u32 lba, u32 cnt)
 			}
 		return;
 	}
-	if(cnt > 7)
+	if(cmd == 5)
+		rc_ovl++;
+	else if(!small)
 		rc_big++;
 	else{
 		rc_small++;
@@ -1015,7 +1021,11 @@ static void rc_note(u32 cmd, u32 lba, u32 cnt)
 	}
 	for(k=0; k<2; k++){
 		if(cnt <= 7 && lba >= rc_lo[k] && e <= rc_hi[k]){
-			rc_hit[k]++;
+			if(small){
+				rc_hit[k]++;
+				if(cnt == 1)
+					rc_hit1[k]++;
+			}
 			if(e + rc_ra[k] > rc_hi[k])
 				rc_hi[k] = e + rc_ra[k];
 		}else{
@@ -1374,18 +1384,21 @@ static void link_worker(void *arg)
 			}
 			{                                       /* [HDC] os144: at most every 10 s */
 				static u32 rc_logged = 0, rc_wait = 0;
-				u32 all = rc_small + rc_big + rc_wr;
+				u32 all = rc_small + rc_big + rc_ovl + rc_wr;
 				if(rc_wait)
 					rc_wait--;
 				else if(all != rc_logged){
 					rc_logged = all;
 					rc_wait = 4;
-					log_num("[hd] cache sim: small reads ", rc_small, 0, "");
+					log_num("[hd] cache sim 2: plain small reads ", rc_small, 0, "");
 					log_num(" (1-sector ", rc_one, 0, "");
 					log_num(", same sector again ", rc_rep, 0, ")");
 					log_num("; would hit: ahead 8 ", rc_hit[0], 0, "");
+					log_num(" (1-sector ", rc_hit1[0], 0, ")");
 					log_num(", ahead 32 ", rc_hit[1], 0, "");
-					log_num("; big reads ", rc_big, 0, "");
+					log_num(" (1-sector ", rc_hit1[1], 0, ")");
+					log_num("; overlapped pieces ", rc_ovl, 0, "");
+					log_num(", big reads ", rc_big, 0, "");
 					log_num(", writes ", rc_wr, 0, "");
 					log_num(" (cleared 8: ", rc_inv[0], 0, "");
 					log_num(", 32: ", rc_inv[1], 0, ")\r\n");
