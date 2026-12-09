@@ -1,5 +1,5 @@
 /*
- * saroo_dev.h 6 - SD card files, an emulated hard disk, the game list and
+ * saroo_dev.h 7 - SD card files, an emulated hard disk, the game list and
  * game boot, a log file, crash dumps, a microsecond timer and the cart RAM
  * size for Saturn homebrew running on a SAROO (saturn-owned-sdram phase 5
  * firmware or newer; the disk needs no newer firmware than the file calls,
@@ -404,7 +404,7 @@ typedef struct
 #define SAROO_HD_SECT_H     SAROO_REG16(0x25807050u)    /* image size in sectors, 0 = no fast path */
 #define SAROO_HD_SECT_L     SAROO_REG16(0x25807052u)
 #define SAROO_HD_BUF        ((volatile unsigned int *)0x25804000u)
-#define SAROO_HD_MAX        16u                         /* sectors per command */
+#define SAROO_HD_MAX        15u                         /* sectors per command (the 16th: the trailer) */
 #define SAROO_HD_PATH       "/SAROO/DISK.VHD"           /* the one image the SAROO maps */
 
 /* image sectors the controller offers, or 0 */
@@ -421,22 +421,28 @@ static inline int saroo_same_(const char *a, const char *b)
     return *a == *b;
 }
 
-/* Retries the command protocol needed (header 6, for tests): a register
-   write that read back wrong, a command the controller never took. */
+/* Retries the protocol needed (for tests and the log): a register write that
+   read back wrong, a command the controller never took (header 6); a read
+   whose trailer was stale (another command's), for another sector, or whose
+   data didn't add up; a write the STM32 refused (header 7). */
 static unsigned int saroo_hd_fix_regs_, saroo_hd_fix_cmd_, saroo_hd_seq_;
+static unsigned int saroo_hd_bad_stale_, saroo_hd_bad_lba_, saroo_hd_bad_sum_, saroo_hd_bad_write_;
 
-/* One controller command; returns 0 or < 0. Header 6 (os129) trusts no
-   single bus cycle: LBA and count are read back before the command, the
-   command carries a 4-bit tag that the STM32 echoes in the result, and only
-   a result with this command's tag counts as done (header 5 took any "not
-   busy", and once read the previous command's data: a directory sector came
-   back as zeros). A command that never showed up in HD_CMD is sent again. */
-static inline int saroo_hd_cmd_(unsigned int cmd, unsigned int lba, unsigned int n)
+#define SAROO_HD_TRL        (SAROO_HD_BUF + 0x1E00u / 4u)   /* the trailer: the buffer's last sector */
+#define SAROO_HD_MAGIC      0x48445431u                     /* "HDT1" */
+
+/* One controller command with tag seq; returns 0 or < 0. Header 6 (os129)
+   trusts no single bus cycle: LBA and count are read back before the
+   command, the command carries a 4-bit tag that the STM32 echoes in the
+   result, and only a result with this command's tag counts as done (header
+   5 took any "not busy", and once read the previous command's data: a
+   directory sector came back as zeros). A command that never showed up in
+   HD_CMD is sent again. */
+static inline int saroo_hd_cmd_(unsigned int cmd, unsigned int lba, unsigned int n, unsigned int seq)
 {
     unsigned int t0, t1, st, k, c;
 
-    saroo_hd_seq_ = (saroo_hd_seq_ % 15u) + 1u;     /* 1..15: 0 is what a fresh controller reads */
-    c = (cmd & 0xffu) | (saroo_hd_seq_ << 12);
+    c = (cmd & 0xffu) | (seq << 12);
     for (k = 0; ; k++)
     {
         SAROO_HD_LBA_H = (unsigned short)(lba >> 16);
@@ -454,7 +460,7 @@ static inline int saroo_hd_cmd_(unsigned int cmd, unsigned int lba, unsigned int
     for (;;)
     {
         st = SAROO_HD_STAT;
-        if (!(st & 0x8000u) && ((st >> 4) & 15u) == saroo_hd_seq_)
+        if (!(st & 0x8000u) && ((st >> 4) & 15u) == seq)
             break;
         if (saroo_time_us() - t0 > 3000000u)        /* 3 s: a slow card write is ~0.3 s */
             return -4;
@@ -469,11 +475,87 @@ static inline int saroo_hd_cmd_(unsigned int cmd, unsigned int lba, unsigned int
     return (st & 15u) ? -5 - (int)(st & 15u) : 0;
 }
 
-static inline int saroo_hd_xfer_(unsigned int cmd, unsigned int lba, unsigned int count, void *buf)
+/* Header 7 (os130): every transfer is checked end to end. Up to 15 sectors
+   per command; the buffer's last sector holds a trailer: "HDT1", the LBA,
+   seq<<16 | cmd<<8 | count, and the sum of the data words. A write sends
+   one and the STM32 refuses the write (result 4) unless the data it reads
+   adds up; a read gets one and is retried unless it matches this command
+   and the data copied out adds up. Up to 3 tries; each failure is counted
+   and logged (/SAROO/saroo.log), so a fault is seen instead of handed on. */
+static inline int saroo_hd_part_(unsigned int cmd, unsigned int lba, unsigned int n, unsigned int *p)
 {
     volatile unsigned int *f = SAROO_HD_BUF;
+    unsigned int i, sum, seq, tries;
+    int r = -1;
+
+    for (tries = 0u; tries < 3u; tries++)
+    {
+        saroo_hd_seq_ = (saroo_hd_seq_ % 15u) + 1u; /* 1..15: 0 is what a fresh controller reads */
+        seq = saroo_hd_seq_;
+        sum = 0u;
+        if (cmd == 2u)
+        {
+            for (i = 0u; i < n * 128u; i++)
+            {
+                f[i] = p[i];
+                sum += p[i];
+            }
+            SAROO_HD_TRL[0] = SAROO_HD_MAGIC;
+            SAROO_HD_TRL[1] = lba;
+            SAROO_HD_TRL[2] = (seq << 16) | (cmd << 8) | n;
+            SAROO_HD_TRL[3] = sum;
+            r = saroo_hd_cmd_(cmd, lba, n, seq);
+            if (r == -9)                            /* result 4: the STM32's check refused it */
+            {
+                ++saroo_hd_bad_write_;
+                saroo_logf("saroo_dev: disk write at %u (%u sectors) refused by the check, try %u\n", lba, n, tries + 1u);
+                continue;
+            }
+            return r;
+        }
+        r = saroo_hd_cmd_(cmd, lba, n, seq);
+        if (r < 0)
+            return r;
+        for (i = 0u; i < n * 128u; i++)
+        {
+            unsigned int w = f[i];
+
+            p[i] = w;
+            sum += w;
+        }
+        {
+            unsigned int t0 = SAROO_HD_TRL[0], t1 = SAROO_HD_TRL[1], t2 = SAROO_HD_TRL[2], t3 = SAROO_HD_TRL[3];
+            const char *why;
+
+            if (t0 == SAROO_HD_MAGIC && t1 == lba && t2 == ((seq << 16) | (cmd << 8) | n) && t3 == sum)
+                return 0;
+            if (t0 != SAROO_HD_MAGIC || (t2 >> 16) != seq)
+            {
+                ++saroo_hd_bad_stale_;
+                why = "stale trailer";
+            }
+            else if (t1 != lba || (t2 & 0xffffu) != ((cmd << 8) | n))
+            {
+                ++saroo_hd_bad_lba_;
+                why = "other sector";
+            }
+            else
+            {
+                ++saroo_hd_bad_sum_;
+                why = "bad data";
+            }
+            saroo_logf("saroo_dev: disk read at %u (%u sectors): %s (trailer %08x %u %08x %08x, sum %08x), try %u\n",
+                       lba, n, why, t0, t1, t2, t3, sum, tries + 1u);
+            r = -10;
+        }
+    }
+    return r;
+}
+
+static inline int saroo_hd_xfer_(unsigned int cmd, unsigned int lba, unsigned int count, void *buf)
+{
     unsigned int *p = (unsigned int *)buf;
-    unsigned int done, n, i;
+    unsigned int done, n;
     int r;
 
     for (done = 0u; done < count; done += n)
@@ -481,15 +563,9 @@ static inline int saroo_hd_xfer_(unsigned int cmd, unsigned int lba, unsigned in
         n = count - done;
         if (n > SAROO_HD_MAX)
             n = SAROO_HD_MAX;
-        if (cmd == 2u)
-            for (i = 0u; i < n * 128u; i++)
-                f[i] = *p++;
-        r = saroo_hd_cmd_(cmd, lba + done, n);
+        r = saroo_hd_part_(cmd, lba + done, n, p + done * 128u);
         if (r < 0)
             return r;
-        if (cmd == 1u)
-            for (i = 0u; i < n * 128u; i++)
-                *p++ = f[i];
     }
     return (int)count;
 }

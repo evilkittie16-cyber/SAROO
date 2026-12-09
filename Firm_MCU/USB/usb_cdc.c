@@ -921,20 +921,46 @@ static void hd_map(void)
 	log_num(" from card sector ", hd_first, 1, "\r\n");
 }
 
+/* [HDC] os130: end-to-end check. A tagged command (seq != 0) of up to 15
+ * sectors has a trailer in the buffer's last sector (offset 0x1E00), four
+ * big-endian words as the Saturn reads them: magic "HDT1", LBA,
+ * seq<<16 | cmd<<8 | count, and the sum of the data words (as the Saturn
+ * sees them, i.e. byte-swapped here). Writes: the Saturn's trailer must match
+ * the command and the data before anything reaches the card (else result 4).
+ * Reads: written after the data, the Saturn checks it. Untagged commands
+ * (HDTest's old-protocol test) work as in os128. */
+#define HD_TRL       (HD_BUF + 0x1E00/4)
+#define HD_MAGIC     0x48445431u
+#define HD_R_CHECK   4                      /* write trailer or sum didn't match */
+
+static u32 hd_rejects = 0;                  /* writes refused by the check (logged by the worker) */
+
 static void hd_do(void)
 {
 	u32 lba = ((u32)HD_LBA_H << 16) | HD_LBA_L;
 	u32 cnt = HD_COUNT;
 	u32 cmd = HD_CMD & 0xff;
 	u32 seq = (HD_CMD >> 12) & 15;          /* the Saturn's tag, echoed in the result (os129) */
-	u32 res = HD_R_OK, done, n, i, s;
+	u32 res = HD_R_OK, done, n, i, s, sum = 0;
 	u32 *a = HD_AXI;
+	int trl = (seq != 0);
 
 	if(hd_sect == 0)                        /* also before start(): svc not set yet */
 		res = HD_R_NOMAP;
-	else if((cmd != 1 && cmd != 2) || cnt == 0 || cnt > HD_MAX || lba >= hd_sect || cnt > hd_sect - lba)
+	else if((cmd != 1 && cmd != 2) || cnt == 0 || cnt > (trl ? HD_MAX-1 : HD_MAX) || lba >= hd_sect || cnt > hd_sect - lba)
 		res = HD_R_BAD;
-	else for(done=0; done<cnt; done+=n){
+	else if(cmd == 2 && trl){
+		/* check the whole write before any of it reaches the card */
+		for(i=0; i<cnt*128; i++)
+			sum += __builtin_bswap32(HD_BUF[i]);
+		if(__builtin_bswap32(HD_TRL[0]) != HD_MAGIC || __builtin_bswap32(HD_TRL[1]) != lba
+		   || __builtin_bswap32(HD_TRL[2]) != ((seq<<16) | (cmd<<8) | cnt) || __builtin_bswap32(HD_TRL[3]) != sum){
+			res = HD_R_CHECK;
+			hd_rejects++;
+		}
+		sum = 0;
+	}
+	if(res == HD_R_OK) for(done=0; done<cnt; done+=n){
 		volatile u32 *f = HD_BUF + done*128;
 		n = cnt - done;
 		if(n > HD_PART)
@@ -948,8 +974,11 @@ static void hd_do(void)
 				res = HD_R_IO;
 				break;
 			}
-			for(i=0; i<n*128; i++)
-				f[i] = a[i];
+			for(i=0; i<n*128; i++){
+				u32 w = a[i];
+				f[i] = w;
+				sum += __builtin_bswap32(w);
+			}
 		}else{
 			for(i=0; i<n*128; i++)
 				a[i] = f[i];
@@ -964,6 +993,12 @@ static void hd_do(void)
 				break;
 			}
 		}
+	}
+	if(cmd == 1 && trl && res == HD_R_OK){
+		HD_TRL[0] = __builtin_bswap32(HD_MAGIC);
+		HD_TRL[1] = __builtin_bswap32(lba);
+		HD_TRL[2] = __builtin_bswap32((seq<<16) | (cmd<<8) | cnt);
+		HD_TRL[3] = __builtin_bswap32(sum);
 	}
 	HD_STAT = (seq << 4) | res;             /* the result + the tag; clears busy */
 }
@@ -1007,8 +1042,13 @@ static void link_worker(void *arg)
 	hd_map();                                       /* [HDC] */
 	for(;;){
 		if(++tick >= 2000/TICK_MS){                 /* [FPGA_CHECK] every 2 s */
+			static u32 rej_logged = 0;
 			tick = 0;
 			fpga_check();
+			if(hd_rejects != rej_logged){           /* [HDC] os130 */
+				rej_logged = hd_rejects;
+				log_num("[hd] writes refused by the check: ", rej_logged, 0, "\r\n");
+			}
 		}
 		if(!cmd_pending){
 			DELAY(1);                  /* one tick: 10 ms */
