@@ -4,7 +4,30 @@ Plan, 2026-12-09. This is phase 6 of the Saturn OS plan ("disk
 controller: registers + 8 KB buffer in the 0x25807000 range, direct SD
 sectors for a contiguous disk image").
 
-## Status (2026-12-09): built, not yet run on hardware
+## Status (2026-12-09, later): working on hardware (os133)
+
+hdc1 is flashed and kept; ale1 is the rollback in SAROO/fpga_rollback.
+os133 (os132 firmware + Saturn OS 1.08 + SAROO-HDTest 1.5) passed all 11
+HDTest tests on 10 runs in a row (about 60,000 back-to-back reads). Timings:
+fast read 1 sector 0.58 ms, 16 sectors 5.3 ms, 64 sectors 20.8 ms (file
+calls: 16 sectors 10.5 ms); fast write 64 sectors 50 ms, 1 sector 1.9 ms
+(every write is read back).
+
+How it got there:
+
+| Set | Change | Result |
+|---|---|---|
+| os128 | first run, saroo_dev.h 5 | HDTest passed, but in OS use one read returned the previous command's data (zeros) and the OS wiped a DISK.VHD root sector (repaired by hand) |
+| os129 | 4-bit tag in HD_CMD[15:12], echoed in HD_STAT[7:4]; LBA/count read back | passed; OS used without damage |
+| os130 | trailer at buffer 0x1E00 (HDT1, LBA, seq/cmd/count, sum) on tagged commands of up to 15 sectors, both ways; bad write refused (result 4) | 1 bad read in 3000 not caught by the checks |
+| os131 | STM32 poisons the AXI buffer before each SD read, reads back each write | the bad reads were timeouts (-4), no data |
+| os132 | STM32 reads registers until two agree, rereads its result; Saturn resends stalled commands | still -4, with 0 resends: not real stalls |
+| os133 | saroo_time_us returned 0 on one bad read of the SAROO ID; header 10: ID must fail 3 times, disk loops ignore clock steps of 50 ms or more | 10/10 runs pass, 653 bad clock reads ignored |
+
+Lesson: the Saturn's reads of SAROO registers go wrong about 65 times per
+million. No decision may rest on a single read.
+
+### Original build status (os128)
 
 | Part | Where | State |
 |---|---|---|
