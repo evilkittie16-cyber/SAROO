@@ -625,11 +625,60 @@ static inline int saroo_hd_part_(unsigned int cmd, unsigned int lba, unsigned in
 #define SAROO_HD_OVL        7u
 static unsigned int saroo_hd_ovl_;                  /* 0 not known yet, 1 yes, 2 no */
 
+/* Header 12, opt-in: #define SAROO_HD_DMA 1 (the SH-2 DMA channel, 0 or 1)
+   before including this header and overlapped reads copy each piece out of
+   the buffer with that DMA channel instead of the CPU: about 7% faster (the
+   cartridge bus is the limit either way; HDTest 1.9: 2592 vs 2776 us for 15
+   sectors). Only for programs that never use that channel themselves (jo
+   engine uses channel 0, so 1 is free there). The channel must be idle when
+   a disk read starts; a transfer that doesn't end within ~50 ms is stopped
+   and that piece copied by the CPU (counted in saroo_hd_dma_fail_). Clear
+   saroo_hd_dma_on_ to switch it off at run time. */
+#if defined(SAROO_HD_DMA)
+static unsigned int saroo_hd_dma_on_ = 1u, saroo_hd_dma_fail_;
+
+static inline int saroo_hd_dma_copy_(volatile unsigned int *src, unsigned int *dst, unsigned int words)
+{
+    volatile unsigned int *ch = (volatile unsigned int *)((SAROO_HD_DMA) ? 0xFFFFFF90u : 0xFFFFFF80u);
+    volatile unsigned int *dmaor = (volatile unsigned int *)0xFFFFFFB0u;
+    unsigned int a = (unsigned int)dst, e = a + words * 4u, k;
+
+    if (a < 0x20000000u)                            /* cached: drop the lines the DMA overwrites */
+        for (a &= ~15u; a < e; a += 16u)
+            *(volatile unsigned int *)(0x40000000u | a) = 0u;
+    (void)ch[3];                                    /* SAR, DAR, TCR, CHCR: read then 0 clears TE */
+    ch[3] = 0u;
+    ch[0] = (unsigned int)src;
+    ch[1] = (unsigned int)dst;
+    ch[2] = words;
+    if (*dmaor != 1u)                               /* clears the address error / NMI flags, enables */
+        *dmaor = 1u;
+    ch[3] = (1u << 14) | (1u << 12) | (2u << 10) | (1u << 9) | 1u;   /* dest+, src+, 32-bit, auto, enable */
+    for (k = 0u; !(ch[3] & 2u); k++)                /* TE */
+        if (k > 250000u)                        /* ~50 ms; a piece takes ~1.2 ms */
+        {
+            ch[3] = 0u;
+            ++saroo_hd_dma_fail_;
+            return -1;
+        }
+    ch[3] = 0u;
+    return 0;
+}
+#endif
+
 static inline int saroo_hd_ovl_get_(unsigned int lba, unsigned int n, unsigned int h, unsigned int seq, unsigned int *p)
 {
     volatile unsigned int *f = SAROO_HD_BUF + h * 1024u, *tr = f + 7u * 128u;
     unsigned int i, sum = 0u, t0, t1, t2, t3;
 
+#if defined(SAROO_HD_DMA)
+    if (saroo_hd_dma_on_ && ((unsigned int)p & 3u) == 0u && saroo_hd_dma_copy_(f, p, n * 128u) == 0)
+    {
+        for (i = 0u; i < n * 128u; i++)
+            sum += p[i];
+    }
+    else
+#endif
     for (i = 0u; i < n * 128u; i++)
     {
         unsigned int w = f[i];
