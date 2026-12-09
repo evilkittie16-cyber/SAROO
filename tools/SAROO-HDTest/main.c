@@ -1,5 +1,5 @@
 /*******************************************************************
-* SAROO-HDTest 1.7: tests the FPGA hard disk controller (saroo_dev.h 11,
+* SAROO-HDTest 1.8: tests the FPGA hard disk controller (saroo_dev.h 11,
 * FPGA/HARD-DISK-PLAN.md) against the file calls, on /SAROO/DISK.VHD.
 *
 *  1. controller: HD_ID "HD" and the size the STM32 mapped (HD_SECT)
@@ -27,6 +27,8 @@
 * 1.7: registers that never change read 1M times each, Saturn side (row 2:
 *      ID, VER, HD_ID, CD HIRQ mask) and STM32 side (row 26, os135 module:
 *      ID, VER, HD_ID, ST_CTRL, 200k each); 1ST BAD now only in the log.
+* 1.8: a 15-sector read timed in pieces (row 25, os136 module command 4);
+*      the CARD counts now only in the log.
 * 1.3: every bad back-to-back read is logged (rc, words differing, whether it
 * is the other sector); the STM32's card-side counts are shown (os131).
 *******************************************************************/
@@ -48,6 +50,7 @@ static int          val[NTESTS];
 static unsigned int runs, t_f1, t_f16, t_f64, t_s16, t_w64, t_w1, cmp_bad, cmp_places;
 static unsigned int old_bad, old_instant, new_bad, last_nd, last_other, raw_bad;
 #define RAW_N 1000000u
+static unsigned int tb_cmd, tb_copy, tb_nop, tb_all, tb_sd, tb_chk, tb_fmc;
 static unsigned int ss_bad[4], ss_first[4], ss_want[4], st_bad[4], st_first[4], st_n, st_us;
 static int          st_rc;
 static int          last_rc;
@@ -159,7 +162,7 @@ static void run_tests(void)
     }
     ++runs;
     seed = runs * 0x9E3779B9u;
-    saroo_logf("SAROO-HDTest 1.7 run %u\n", runs);
+    saroo_logf("SAROO-HDTest 1.8 run %u\n", runs);
 
     /* 1 */
     if (!saroo_present())
@@ -224,6 +227,51 @@ static void run_tests(void)
     t_s16 = saroo_time_us() - t0;
     set(4, a == 16 && b == 64 && n == 16, (int)t_f16);
     saroo_logf("  times: fast 1 sector %u us, 16 %u us, 64 %u us; file 16 sectors %u us\n", t_f1, t_f16, t_f64, t_s16);
+
+    /* 1.8: where a 15-sector read's time goes. CMD: the command until done
+       (the STM32's work + the handshake); COPY: the Saturn copying the
+       buffer out with the sum; from the os136 module's command 4: SD (card
+       reads), CHK (the read-landed pattern fill + check), FMC (the STM32's
+       copy into the FPGA buffer), STM32 total; NOP: command 4's own round
+       trip (the handshake alone). */
+    {
+        volatile unsigned int *f = SAROO_HD_BUF;
+        unsigned int j, s = 0, c;
+
+        saroo_hd_seq_ = (saroo_hd_seq_ % 15u) + 1u;
+        t0 = saroo_time_us();
+        a = saroo_hd_cmd_(1u, 8192u, 15u, saroo_hd_seq_);
+        tb_cmd = saroo_time_us() - t0;
+        t0 = saroo_time_us();
+        for (j = 0; j < 15u * 128u; j++)
+        {
+            unsigned int w = f[j];
+
+            BUF[j] = w;
+            s += w;
+        }
+        tb_copy = saroo_time_us() - t0;
+        saroo_hd_seq_ = (saroo_hd_seq_ % 15u) + 1u;
+        t0 = saroo_time_us();
+        b = saroo_hd_cmd_(4u, 0u, 1u, saroo_hd_seq_);
+        tb_nop = saroo_time_us() - t0;
+        if (a == 0 && b == 0 && f[0] == 0x54494D45u && f[6] != 0u)
+        {
+            c = f[6] / 1000000u;                    /* cycles per us */
+            tb_all = f[2] / c;
+            tb_sd = f[3] / c;
+            tb_chk = f[4] / c;
+            tb_fmc = f[5] / c;
+            saroo_logf("  15-sector read: command %u us (STM32 %u: SD %u, check %u, FPGA copy %u), Saturn copy %u us, handshake %u us; sum %08x\n",
+                       tb_cmd, tb_all, tb_sd, tb_chk, tb_fmc, tb_copy, tb_nop, s);
+        }
+        else
+        {
+            tb_all = tb_sd = tb_chk = tb_fmc = 0;
+            saroo_logf("  15-sector read: command %u us (rc %d), Saturn copy %u us; STM32 breakdown not available (rc %d, needs os136 mcuusb.bin)\n",
+                       tb_cmd, a, tb_copy, b);
+        }
+    }
 
     /* 6: only in the gap between the partition table and the partition */
     fill(BUF, 128u, 0);
@@ -441,6 +489,7 @@ static void run_tests(void)
         }
     }
 
+    saroo_logf("  card side: reads not landed %u, writes not verified %u\n", saroo_hd_card_ & 0xffffu, saroo_hd_card_ >> 16);
     saroo_logf("  results:");
     for (i = 0; i < NTESTS; i++)
         saroo_logf(" %d=%s", i + 1, res[i] == R_PASS ? "ok" : res[i] == R_SKIP ? "skip" : "FAIL");
@@ -452,7 +501,7 @@ static void draw(void)
     int i;
 
     jo_set_printf_color_index(JO_COLOR_INDEX_White);
-    jo_printf(1, 1, "SAROO-HDTEST 1.7   RUN %u", runs);
+    jo_printf(1, 1, "SAROO-HDTEST 1.8   RUN %u", runs);
     jo_printf(1, 2, "RAW: CLK %u ID %u VER %u HD %u CD %u   ", raw_bad, ss_bad[0], ss_bad[1], ss_bad[2], ss_bad[3]);
     for (i = 0; i < NTESTS; i++)
     {
@@ -477,7 +526,7 @@ static void draw(void)
     jo_printf(1, 22, "OLD: %u BAD %u AT ONCE       ", old_bad, old_instant);
     jo_printf(1, 23, "NEW: REG FIX %u RESEND %u TIME %u   ", saroo_hd_fix_regs_, saroo_hd_fix_cmd_, saroo_hd_fix_time_);
     jo_printf(1, 24, "CHK: STALE %u LBA %u SUM %u WR %u    ", saroo_hd_bad_stale_, saroo_hd_bad_lba_, saroo_hd_bad_sum_, saroo_hd_bad_write_);
-    jo_printf(1, 25, "CARD: NOT LANDED %u WR VERIFY %u  ", saroo_hd_card_ & 0xffffu, saroo_hd_card_ >> 16);
+    jo_printf(1, 25, "RD15 US: CMD %u CP %u SD %u CK %u FM %u  ", tb_cmd, tb_copy, tb_sd, tb_chk, tb_fmc);
     if (st_n)
         jo_printf(1, 26, "STM32: ID %u VER %u HD %u CTRL %u   ", st_bad[0], st_bad[1], st_bad[2], st_bad[3]);
     else

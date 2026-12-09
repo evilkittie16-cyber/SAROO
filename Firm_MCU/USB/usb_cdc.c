@@ -969,17 +969,43 @@ static int pz_left(const u32 *a, u32 n)
 	return 0;
 }
 
+/* [HDC] os136: where a read's time goes, in 400 MHz CPU cycles (the
+ * Cortex-M7 cycle counter): card reads, the pattern fill + check, and the
+ * copy into the FPGA buffer (with the sum). Command 4 reports the last
+ * read's figures (SAROO-HDTest 1.8). */
+#define DWT_DEMCR    (*(volatile u32 *)0xE000EDFCu)
+#define DWT_CTRL     (*(volatile u32 *)0xE0001000u)
+#define DWT_CYCCNT   (*(volatile u32 *)0xE0001004u)
+static u32 tm_sd, tm_pz, tm_fmc, tm_all, tm_n;
+
+static inline u32 cyc(void)
+{
+	if((DWT_CTRL & 1) == 0){
+		DWT_DEMCR |= 1u << 24;              /* TRCENA */
+		DWT_CTRL |= 1;                      /* CYCCNTENA */
+	}
+	return DWT_CYCCNT;
+}
+
 static int sd_read_checked(u32 s, u32 n, u32 *a)
 {
 	int t, r = -1;
+	u32 c0;
 	for(t=0; t<3; t++){
+		c0 = cyc();
 		pz_fill(a, n);
+		tm_pz += cyc() - c0;
+		c0 = cyc();
 		LOCK();
 		r = SVC(USB_SVC_SD_READ, sdio_t)(s, n, (u8 *)a);
 		UNLOCK();
+		tm_sd += cyc() - c0;
 		if(r)
 			continue;
-		if(!pz_left(a, n))
+		c0 = cyc();
+		r = pz_left(a, n);
+		tm_pz += cyc() - c0;
+		if(!r)
 			return 0;
 		hd_sd_stale++;
 		r = -1;
@@ -1075,7 +1101,7 @@ static void hd_diag(void)
 
 static void hd_do(void)
 {
-	u32 lba, cnt, cmd, seq, c16, k;
+	u32 lba, cnt, cmd, seq, c16, k, c0, c_all = 0;
 	u32 res = HD_R_OK, done, n, i, s, sum = 0;
 	u32 *a = HD_AXI;
 	int trl;
@@ -1091,8 +1117,18 @@ static void hd_do(void)
 	seq = (c16 >> 12) & 15;                 /* the Saturn's tag, echoed in the result (os129) */
 	trl = (seq != 0);
 
-	if(cmd == 3){                           /* os135: diagnostic, no card access */
-		hd_diag();
+	if(cmd == 3 || cmd == 4){               /* os135: diagnostic; os136: 4 = last read's timing */
+		if(cmd == 3)
+			hd_diag();
+		else{
+			HD_BUF[0] = __builtin_bswap32(0x54494D45u);   /* "TIME" */
+			HD_BUF[1] = __builtin_bswap32(tm_n);
+			HD_BUF[2] = __builtin_bswap32(tm_all);
+			HD_BUF[3] = __builtin_bswap32(tm_sd);
+			HD_BUF[4] = __builtin_bswap32(tm_pz);
+			HD_BUF[5] = __builtin_bswap32(tm_fmc);
+			HD_BUF[6] = __builtin_bswap32(400000000u);   /* cycles per second */
+		}
 		for(k=0; k<6; k++){
 			HD_STAT = seq << 4;
 			if((reg_stable(&HD_STAT) & 0x80ff) == (seq << 4))
@@ -1117,6 +1153,11 @@ static void hd_do(void)
 		}
 		sum = 0;
 	}
+	if(cmd == 1 && res == HD_R_OK){         /* os136 timing */
+		tm_sd = tm_pz = tm_fmc = 0;
+		tm_n = cnt;
+		c_all = cyc();
+	}
 	if(res == HD_R_OK) for(done=0; done<cnt; done+=n){
 		volatile u32 *f = HD_BUF + done*128;
 		n = cnt - done;
@@ -1128,11 +1169,13 @@ static void hd_do(void)
 				res = HD_R_IO;
 				break;
 			}
+			c0 = cyc();
 			for(i=0; i<n*128; i++){
 				u32 w = a[i];
 				f[i] = w;
 				sum += __builtin_bswap32(w);
 			}
+			tm_fmc += cyc() - c0;
 		}else{
 			if(sd_write_verified(s, n, a, f)){
 				res = HD_R_IO;
@@ -1147,6 +1190,7 @@ static void hd_do(void)
 		HD_TRL[3] = __builtin_bswap32(sum);
 		HD_TRL[4] = __builtin_bswap32((hd_wr_bad << 16) | (hd_sd_stale & 0xffff));  /* os131: the card-side counts */
 		HD_TRL[5] = __builtin_bswap32((hd_fmc_rewrite << 24) | ((hd_spurious & 0xff) << 16) | (hd_fmc_reread & 0xffff));  /* os132 */
+		tm_all = cyc() - c_all;
 	}
 	for(k=0; k<6; k++){                     /* the result + the tag; clears busy */
 		HD_STAT = (seq << 4) | res;
