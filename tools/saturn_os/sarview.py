@@ -15,6 +15,9 @@ The window shows the Saturn OS screen (1.14 or newer; stage R2) and drives it.
   Enter or Z / Esc or X     A / B   (C: C)
   Tab                       START
   Page Up / Page Down       L / R
+[GAMES] (Saturn OS 1.15) lists the SAROO's games: START (double-click) boots
+one, MOUNT puts it in the CD drive window. The log panel shows the board's
+text in grey and Saturn OS's log lines (1.15) in green.
 [SCREENSHOT] saves the picture as saturn_<date>_<time>.png in the current
 folder. [SPEED TEST] asks Saturn OS to send 64 pieces of 3.5 KB as fast as the link
 takes them and shows the speed both ends measured.
@@ -30,6 +33,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sarlink                                      # the COM port (ctypes)
 
 import tkinter as tk
+from tkinter import messagebox
 
 KEY = dict(RIGHT=1 << 15, LEFT=1 << 14, DOWN=1 << 13, UP=1 << 12, START=1 << 11,
            A=1 << 10, C=1 << 9, B=1 << 8, R=1 << 7, X=1 << 6, Y=1 << 5, Z=1 << 4, L=1 << 3)
@@ -227,6 +231,31 @@ class Mirror:
                         o = ((ty + r) * W + tx) * 3
                         self.base[o:o + 24] = b''.join(LUT[v & 0x7FFF] for v in px)
                 self.tiles += 1
+        elif typ == 'C' and len(d) >= 1:            # (1.15) the same, each tile's pixels as runs
+            n, k, W = d[0], 1, self.w
+            for _ in range(n):
+                if k + 2 > len(d):
+                    break
+                t = (d[k] << 8) | d[k + 1]
+                k += 2
+                px = []
+                while len(px) < 64 and k < len(d):
+                    c = d[k]
+                    k += 1
+                    if c < 128:
+                        px.extend(struct.unpack_from('>%dH' % (c + 1), d, k))
+                        k += 2 * (c + 1)
+                    else:
+                        px.extend([(d[k] << 8) | d[k + 1]] * (c - 127))
+                        k += 2
+                if len(px) != 64:
+                    break                           # (a damaged tile: stop here)
+                tx, ty = (t % 44) * 8, (t // 44) * 8
+                for r in range(8):
+                    if ty + r < self.h and tx + 8 <= W:
+                        o = ((ty + r) * W + tx) * 3
+                        self.base[o:o + 24] = b''.join(LUT[v & 0x7FFF] for v in px[r * 8:r * 8 + 8])
+                self.tiles += 1
         else:
             return
         self.changed = True
@@ -306,6 +335,8 @@ class Viewer:
         self.last_render = 0.0
         self.renders = 0
         self.quality = ''
+        self.games, self.games_total = [], 0
+        self.games_win = self.games_box = None
 
         self.root = tk.Tk()
         self.root.title('Saturn OS remote (%s)' % port_name)
@@ -314,6 +345,7 @@ class Viewer:
         top.pack(fill='x')
         tk.Button(top, text='SPEED TEST', command=self.speed_test).pack(side='left', padx=4, pady=4)
         tk.Button(top, text='SCREENSHOT', command=self.screenshot).pack(side='left', padx=4, pady=4)
+        tk.Button(top, text='GAMES', command=self.open_games).pack(side='left', padx=4, pady=4)
         self.status = tk.Label(top, text='', fg='#e0e0e0', bg='#202020', anchor='w', font=('Consolas', 10))
         self.status.pack(side='left', fill='x', expand=True)
         self.canvas = tk.Canvas(self.root, width=self.w * scale, height=self.h * scale, bg='#103050',
@@ -321,6 +353,7 @@ class Viewer:
         self.canvas.pack()
         self.image_item = self.canvas.create_image(0, 0, anchor='nw')
         self.log = tk.Text(self.root, height=6, bg='#101010', fg='#a0a0a0', font=('Consolas', 9))
+        self.log.tag_configure('os', foreground='#80e080')
         self.log.pack(fill='x')
 
         c = self.canvas
@@ -414,6 +447,19 @@ class Viewer:
                                                       / self.test['n'] / 1024 / dt)
                 self.result = s
                 self.test = None
+            elif typ == 'N' and len(d) >= 5:
+                total, first, n = struct.unpack('>HHB', d[:5])
+                if first == 0:
+                    self.games = []
+                k = 5
+                for _ in range(n):
+                    ln = d[k]
+                    self.games.append(d[k + 1:k + 1 + ln].decode('latin-1'))
+                    k += 1 + ln
+                self.games_total = total
+                self.fill_games()
+            elif typ == 'L':
+                self.log_text(d.decode('latin-1'), 'os')
             elif typ == 'Q' and len(d) >= 4:
                 us, waiting = struct.unpack('>HH', d[:4])
                 self.quality = 'scan %.1f ms, %d tiles waiting' % (us / 1000, waiting)
@@ -427,10 +473,7 @@ class Viewer:
                 if kind == 'packet':
                     self.handle(*v)
                 elif kind == 'text':
-                    self.log.insert('end', v.decode('latin-1').replace('\r', ''))
-                    if int(self.log.index('end-1c').split('.')[0]) > 400:
-                        self.log.delete('1.0', '100.0')
-                    self.log.see('end')
+                    self.log_text(v.decode('latin-1'))
                 elif kind == 'link':
                     self.state = v
                 elif kind == 'bad':
@@ -442,6 +485,59 @@ class Viewer:
             self.send_input()                       # the pointer at ~60 a second; else a keep-alive
         self.draw()
         self.root.after(15, self.poll)
+
+    def log_text(self, s, tag=None):
+        """The board's text (grey) and Saturn OS's log lines (green) in the log panel."""
+        self.log.insert('end', s.replace('\r', ''), tag)
+        if int(self.log.index('end-1c').split('.')[0]) > 400:
+            self.log.delete('1.0', '100.0')
+        self.log.see('end')
+
+    # the games list (1.15)
+    def open_games(self):
+        if self.games_win is None or not self.games_win.winfo_exists():
+            w = self.games_win = tk.Toplevel(self.root)
+            w.title('Games on the SAROO')
+            w.configure(bg='#202020')
+            self.games_box = tk.Listbox(w, width=48, height=20, font=('Consolas', 10))
+            self.games_box.pack(fill='both', expand=True, padx=4, pady=4)
+            self.games_box.bind('<Double-Button-1>', lambda e: self.game_cmd('G'))
+            row = tk.Frame(w, bg='#202020')
+            row.pack(fill='x')
+            tk.Button(row, text='START', command=lambda: self.game_cmd('G')).pack(side='left', padx=4, pady=4)
+            tk.Button(row, text='MOUNT', command=lambda: self.game_cmd('M')).pack(side='left', padx=4, pady=4)
+            tk.Button(row, text='REFRESH', command=self.ask_games).pack(side='left', padx=4, pady=4)
+            self.games_label = tk.Label(row, text='', fg='#e0e0e0', bg='#202020')
+            self.games_label.pack(side='left', padx=4)
+        self.games_win.lift()
+        self.ask_games()
+
+    def ask_games(self):
+        self.games = []
+        self.fill_games()
+        self.link.out.put(packet('C', cmd=ord('L')))
+
+    def fill_games(self):
+        if self.games_win is None or not self.games_win.winfo_exists():
+            return
+        box = self.games_box
+        if box.size() > len(self.games):
+            box.delete(0, 'end')
+        for i in range(box.size(), len(self.games)):
+            box.insert('end', '%3d  %s' % (i + 1, self.games[i]))
+        self.games_label.config(text='%d of %d games' % (len(self.games), self.games_total)
+                                if self.games_total else 'asking...')
+
+    def game_cmd(self, cmd):
+        sel = self.games_box.curselection() if self.games_box else ()
+        if not sel:
+            return
+        g = sel[0]
+        if cmd == 'G' and not messagebox.askyesno('Start game', 'Start %s on the Saturn?\nThe desktop closes.'
+                                                  % self.games[g], parent=self.games_win):
+            return
+        self.link.out.put(packet('C', cmd=ord(cmd), arg=g))
+        self.result = '%s: %s' % ('start' if cmd == 'G' else 'mount', self.games[g])
 
     def screenshot(self):
         if self.photo is None:

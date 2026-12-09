@@ -6,7 +6,7 @@
 * starts it at power-on and reset, phase 3). Desktop icons:
 *
 *   Hard disk   the files on DISK.VHD (FAT16, FatFs): [OPEN] shows text files,
-*               [DELETE] (click twice), [NEW DIR]; DISK menu COPY / CUT / PASTE (1.12); the PC remote over USB (1.13, sarview.py; the screen mirror 1.14); WAV and MID files open the player, BMP and TGA the
+*               [DELETE] (click twice), [NEW DIR]; DISK menu COPY / CUT / PASTE (1.12); the PC remote over USB (1.13, sarview.py; the screen mirror 1.14; games list, log, SYSTEM switch 1.15); WAV and MID files open the player, BMP and TGA the
 *               picture viewer ([BACKDROP] makes the picture the desktop backdrop)
 *   Games       a drawer window: a cover icon for every CD image on the SD
 *               card; open one to boot the game; reset during the game (or
@@ -57,7 +57,40 @@
 #include "snd.h"
 #include "dbg.h"
 
-#define VERSION     "1.14"
+/* the OS's log lines (1.15): to saroo.log as before, and the last 1 KB kept
+   for the PC remote's log panel. (saroo_dev.h's own lines go straight to
+   saroo.log: its macro is replaced only from here on.) */
+static char         rm_log[1024];
+static int          rm_logn;
+
+static int os_logf(const char *fmt, ...)
+{
+    char    buf[512];
+    va_list ap;
+    int     n, i;
+
+    va_start(ap, fmt);
+    jo_vsprintf(buf, fmt, ap);
+    va_end(ap);
+    n = (int)jo_strlen(buf);
+    if (n > (int)sizeof(rm_log))
+        n = (int)sizeof(rm_log);
+    if (rm_logn + n > (int)sizeof(rm_log))          /* full: the oldest lines go */
+    {
+        int drop = rm_logn + n - (int)sizeof(rm_log);
+
+        for (i = drop; i < rm_logn; i++)
+            rm_log[i - drop] = rm_log[i];
+        rm_logn -= drop;
+    }
+    for (i = 0; i < n; i++)
+        rm_log[rm_logn++] = buf[i];
+    return saroo_api_level() >= 1 ? ((saroo_logf_fn)SAROO_TABLE[0x14 / 4])("%s", buf) : -1;
+}
+#undef saroo_logf
+#define saroo_logf  os_logf
+
+#define VERSION     "1.15"
 
 /* screen: 320 or 352 x 224 or 240 (Settings), text cells of 8 x 8: up to 44 x 30 */
 #define COLS_MAX    44
@@ -223,6 +256,7 @@ static char         iso_path[64];
 /* settings (SETTINGS.CFG: COLOUR=n, POINTER=n, FASTSTART=n, SCREEN=n, STYLE=n, EDGE=n, SOUNDS=n, DEBUGGER=n, DEBUGSTART=n, BACKDROP=path) */
 static int          set_colour, set_ptr = 1, set_fast, set_screen = 1, cur_screen = 1, restarted, set_style = PIC_FIT, set_edge, set_tab, set_sounds = 1;   /* set_tab: the Settings tab shown */
 static int          set_debug, set_dbgstart;                /* the game debugger; stop at the game's first instruction */
+static int          set_remote = 1;                         /* the PC remote listens (1.15: SYSTEM > PC REMOTE) */
 static char         set_backdrop[96], pic_file[96];
 static char         text_file[96], play_file[96];   /* full paths of the files shown, for DESKTOP.CFG */
 static int          play_auto = 1;                  /* 0: a player reopened after a game stays stopped */
@@ -1098,6 +1132,7 @@ static void load_settings(void)
     set_sounds = setting(buf, "SOUNDS", 1, 1);
     set_debug = setting(buf, "DEBUGGER", 0, 1);
     set_dbgstart = setting(buf, "DEBUGSTART", 0, 1);
+    set_remote = setting(buf, "REMOTE", 1, 1);
     set_style = setting(buf, "STYLE", PIC_FIT, PIC_STYLES - 1);
     setting_str(buf, "BACKDROP", set_backdrop, sizeof(set_backdrop));
 }
@@ -1123,8 +1158,9 @@ static int save_settings(void)
 
     if (!mounted || cd_real)
         return -1;
-    jo_sprintf(buf, "COLOUR=%d\r\nPOINTER=%d\r\nFASTSTART=%d\r\nSCREEN=%d\r\nSTYLE=%d\r\nEDGE=%d\r\nSOUNDS=%d\r\nDEBUGGER=%d\r\nDEBUGSTART=%d\r\nBACKDROP=%s\r\n",
-               set_colour, set_ptr, set_fast, set_screen, set_style, set_edge, set_sounds, set_debug, set_dbgstart, set_backdrop);
+    jo_sprintf(buf, "COLOUR=%d\r\nPOINTER=%d\r\nFASTSTART=%d\r\nSCREEN=%d\r\nSTYLE=%d\r\nEDGE=%d\r\nSOUNDS=%d\r\nDEBUGGER=%d\r\nDEBUGSTART=%d\r\nREMOTE=%d\r\nBACKDROP=%s\r\n",
+               set_colour, set_ptr, set_fast, set_screen, set_style, set_edge, set_sounds, set_debug, set_dbgstart, set_remote,
+               set_backdrop);
     if (f_open(&f, "/SETTINGS.CFG", FA_WRITE | FA_CREATE_ALWAYS) != FR_OK)
         return -1;
     f_write(&f, buf, jo_strlen(buf), &n);
@@ -1819,7 +1855,8 @@ static void draw_set(void)
         put(W_SET, c, r + 9, set_fast ? "NO RESET: TRY IT PER GAME" : "OFF: THE CONSOLE RESETS (SAFE)", T_BLACK);
         if (set_fast && level < 4)
             put(W_SET, c, r + 10, "FAST NEEDS SAROO API LEVEL 4", T_BLACK);
-        gad_check(W_SET, c, r + 12, "INTERFACE SOUNDS", set_sounds, HIT_SET + 14);
+        gad_check(W_SET, c, r + 11, "INTERFACE SOUNDS", set_sounds, HIT_SET + 14);
+        gad_check(W_SET, c, r + 13, "PC REMOTE (USB)", set_remote, HIT_SET + 24);
     }
     gad_button(W_SET, c, r + p->ch - 2, "SAVE", HIT_SET + 11, 0);
 }
@@ -3359,6 +3396,18 @@ static int is_control(int h)
          (row * 44 + column, 2 bytes) and its 64 RGB555 pixels
      'Q' mirror numbers: the scan's time last frame (us, 2 bytes), tiles
          waiting (2 bytes)
+   and from 1.15 (stage R3):
+     'C' window-layer tiles, compressed (sent instead of 'B'): count, then
+         each tile's number (2 bytes) and its 64 pixels as runs: a byte
+         0-127 is that many plus one pixels as they are, 128-255 that many
+         minus 127 of the one pixel after it
+     'N' the games list (after the viewer's 'L' command): games in all (2
+         bytes), the first one's number (2 bytes), count, then each name as
+         its length and its characters
+     'L' the OS's log lines (os_logf), as text
+   and the viewer's commands (LINK POLL's cmd and arg): 'T' speed test, 'L'
+   send the games list, 'G' start game arg, 'M' mount game arg. Off
+   altogether with SYSTEM > PC REMOTE unticked.
    Changed tiles are found by a hash of each tile, a few rows of tiles a frame
    (1.5 ms at most), so the desktop never waits for the viewer; nothing is
    committed as sent until the module takes the piece.
@@ -3379,6 +3428,42 @@ static char          rm_vtxt[ROWS_MAX][COLS_MAX];   /* the text the viewer has *
 static unsigned char rm_vcol[ROWS_MAX][COLS_MAX];
 static unsigned char rm_vdl[RM_DRAWS * 7];          /* the sprite list it has */
 static int           rm_nvdl = -1;
+static int           rm_list = -1;                  /* the next game name to send (-1: none asked for) */
+
+static int rm_tile_pack(unsigned char *o, const volatile unsigned short *p)   /* a tile as runs: bytes written */
+{
+    unsigned short px[64];
+    int y, x, i = 0, n = 0;
+
+    for (y = 0; y < 8; y++, p += 512)
+        for (x = 0; x < 8; x++)
+            px[y * 8 + x] = p[x];
+    while (i < 64)
+    {
+        int run = 1, lit;
+
+        while (i + run < 64 && px[i + run] == px[i])
+            ++run;
+        if (run >= 3)                               /* a run: 2 + 2 bytes */
+        {
+            o[n++] = (unsigned char)(127 + run);
+            o[n++] = (unsigned char)(px[i] >> 8);
+            o[n++] = (unsigned char)px[i];
+            i += run;
+            continue;
+        }
+        for (lit = 1; i + lit < 64; lit++)          /* pixels as they are, up to the next run of 3 */
+            if (i + lit + 2 < 64 && px[i + lit] == px[i + lit + 1] && px[i + lit] == px[i + lit + 2])
+                break;
+        o[n++] = (unsigned char)(lit - 1);
+        for (x = 0; x < lit; x++, i++)
+        {
+            o[n++] = (unsigned char)(px[i] >> 8);
+            o[n++] = (unsigned char)px[i];
+        }
+    }
+    return n;
+}
 
 static int rm_put(int k, int type, const unsigned char *d, int n)   /* a message into rm_msg at k */
 {
@@ -3591,12 +3676,12 @@ static void remote_step(void)
     saroo_link_in in;
     unsigned char d[16];
     unsigned int rows = 0;                          /* the text rows in this piece */
-    int k = 0, r, c, i, ntiles = 0, dl = 0, img = -1, img_rows = 0, waiting = 0;
-    static unsigned short tlist[RM_PIECE / 130];
+    int k = 0, r, c, i, ntiles = 0, dl = 0, img = -1, img_rows = 0, waiting = 0, logged = 0, listed = -2;   /* (listed -2: no list in this piece) */
+    static unsigned short tlist[255];
 
     rm_old = rm_btn;
     rm_pt = 0;
-    if (cd_real || saroo_link_poll(&in) != 0 || !in.on)    /* (the console drive: the disk path is off) */
+    if (!set_remote || cd_real || saroo_link_poll(&in) != 0 || !in.on)  /* (the console drive: the disk path is off) */
     {
         if (rm_on)
             set_status("PC REMOTE: GONE");
@@ -3613,6 +3698,24 @@ static void remote_step(void)
     }
     if (in.cmd == 'T' && rm_on)
         rm_speed_test((int)in.arg);
+    else if (in.cmd == 'L' && rm_on)
+        rm_list = 0;
+    else if ((in.cmd == 'G' || in.cmd == 'M') && rm_on)  /* start or mount a game: as its click would */
+    {
+        if (in.arg >= (unsigned int)ngames)
+            set_status("PC REMOTE: NO SUCH GAME");
+        else if (cp_on)
+            set_status("PC REMOTE: NOT WHILE COPYING");
+        else
+        {
+            gcur = (int)in.arg;
+            saroo_logf("Saturn OS %s: PC remote: %s game %d\n", VERSION, in.cmd == 'G' ? "start" : "mount", gcur);
+            if (in.cmd == 'G')
+                boot_game(0);
+            else
+                mount_game();
+        }
+    }
     if (!rm_on || rm_hw != SCR_W || rm_hh != SCR_H)    /* a viewer has come, or a new screen size: hello */
     {
         rm_resync();
@@ -3680,6 +3783,41 @@ static void remote_step(void)
         k += 6 + 2 * n;
         rows |= 1u << r;
     }
+    if (rm_logn > 0 && k + 3 + 64 <= RM_PIECE)      /* log lines: as much as fits, at most 1 KB */
+    {
+        logged = rm_logn;
+        if (k + 3 + logged > RM_PIECE)
+            logged = RM_PIECE - k - 3;
+        k = rm_put(k, 'L', (const unsigned char *)rm_log, logged);
+    }
+    if (rm_list >= 0 && k + 8 + NAME_LEN <= RM_PIECE)   /* the games list, a piece at a time */
+    {
+        int k0 = k, g = rm_list;
+
+        k += 8;
+        while (g < ngames && g - rm_list < 255)
+        {
+            int n = (int)jo_strlen(gname[g]);
+
+            if (n > NAME_LEN)
+                n = NAME_LEN;
+            if (k + 1 + n > RM_PIECE)
+                break;
+            rm_msg[k++] = (unsigned char)n;
+            for (c = 0; c < n; c++)
+                rm_msg[k++] = (unsigned char)gname[g][c];
+            ++g;
+        }
+        rm_msg[k0] = 'N';
+        rm_msg[k0 + 1] = (unsigned char)((k - k0 - 3) >> 8);
+        rm_msg[k0 + 2] = (unsigned char)(k - k0 - 3);
+        rm_msg[k0 + 3] = (unsigned char)(ngames >> 8);
+        rm_msg[k0 + 4] = (unsigned char)ngames;
+        rm_msg[k0 + 5] = (unsigned char)(rm_list >> 8);
+        rm_msg[k0 + 6] = (unsigned char)rm_list;
+        rm_msg[k0 + 7] = (unsigned char)(g - rm_list);
+        listed = g >= ngames ? -1 : g;
+    }
     for (i = 0; i < rm_ndl && img < 0; i++)         /* the first image drawn that the viewer hasn't got all of */
     {
         int id = rm_dl[i * 7], w, h, y0, n;
@@ -3706,36 +3844,27 @@ static void remote_step(void)
         img = id;
         img_rows = y0 + n >= h ? 255 : y0 + n;
     }
-    if (k + 4 + 130 <= RM_PIECE)                    /* window-layer tiles, round from where the last piece stopped */
+    if (k + 4 + 131 <= RM_PIECE)                    /* window-layer tiles, round from where the last piece stopped */
     {
         const volatile unsigned short *vram = (const volatile unsigned short *)NBG1_VRAM;
+        unsigned int t0 = saroo_time_us();
         int k0 = k, t = rm_tnext;
 
         k += 4;
-        for (i = 0; i < RM_NT && k + 130 <= RM_PIECE; i++, t = t + 1 >= RM_NT ? 0 : t + 1)
+        for (i = 0; i < RM_NT && k + 131 <= RM_PIECE && ntiles < 255; i++, t = t + 1 >= RM_NT ? 0 : t + 1)
         {
-            const volatile unsigned short *p;
-            int y, x;
-
             if (!rm_tdirty[t] || t % RM_TW >= SCR_W / 8 || t / RM_TW >= SCR_H / 8)
                 continue;
-            p = vram + (t / RM_TW) * 8 * 512 + (t % RM_TW) * 8;
             rm_msg[k] = (unsigned char)(t >> 8);
             rm_msg[k + 1] = (unsigned char)t;
-            k += 2;
-            for (y = 0; y < 8; y++, p += 512)
-                for (x = 0; x < 8; x++, k += 2)
-                {
-                    unsigned short v = p[x];
-
-                    rm_msg[k] = (unsigned char)(v >> 8);
-                    rm_msg[k + 1] = (unsigned char)v;
-                }
+            k += 2 + rm_tile_pack(&rm_msg[k + 2], vram + (t / RM_TW) * 8 * 512 + (t % RM_TW) * 8);
             tlist[ntiles++] = (unsigned short)t;
+            if ((ntiles & 15) == 0 && saroo_time_us() - t0 > 2000u)
+                break;                              /* (2 ms of VRAM reading a frame at most) */
         }
         if (ntiles)
         {
-            rm_msg[k0] = 'B';
+            rm_msg[k0] = 'C';
             rm_msg[k0 + 1] = (unsigned char)((k - k0 - 3) >> 8);
             rm_msg[k0 + 2] = (unsigned char)(k - k0 - 3);
             rm_msg[k0 + 3] = (unsigned char)ntiles;
@@ -3772,6 +3901,14 @@ static void remote_step(void)
         }
         if (img >= 0)
             rm_irow[img] = (unsigned char)img_rows;
+        if (logged)                                 /* (lines logged since stay for the next piece) */
+        {
+            for (i = logged; i < rm_logn; i++)
+                rm_log[i - logged] = rm_log[i];
+            rm_logn -= logged;
+        }
+        if (listed != -2)
+            rm_list = listed;
         for (i = 0; i < ntiles; i++)
             rm_tdirty[tlist[i]] = 0;
         if (ntiles)
@@ -3943,7 +4080,7 @@ static void step(void)
         if (twice)
             boot_game(0);
     }
-    else if (h >= HIT_SET && h < HIT_SET + 24)
+    else if (h >= HIT_SET && h < HIT_SET + 26)
     {
         int b = h - HIT_SET;
 
@@ -3965,6 +4102,8 @@ static void step(void)
         }
         else if (b == 8 || b == 9)
             set_fast ^= 1;
+        else if (b == 24 || b == 25)                /* the PC remote on or off (off: not even polled) */
+            set_remote ^= 1;
         else if (b == 14)                           /* interface sounds */
         {
             set_sounds ^= 1;

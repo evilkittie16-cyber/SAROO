@@ -173,6 +173,11 @@ Each message is a type byte, a length and the data:
     must not slow down).
 
 **R3: speed and extras**
+- Built as os149 (Saturn OS 1.15; mcuusb.bin unchanged from os147): run-length
+  tiles (a flat screen in 6 pieces instead of 49), the viewer's GAMES list
+  with START and MOUNT, Saturn OS's log lines in the log panel, and SYSTEM >
+  PC REMOTE (USB). Screenshots came in R2. "Open a file" was left out: a path
+  doesn't fit LINK POLL's 4-byte argument without a module change.
 - Builds: run-length coded tiles, COMMAND (start or mount a game, open a file),
   screenshots, the LOG panel, and the Settings switch.
 - Tests: a full-screen update time, commands, and a session left running for

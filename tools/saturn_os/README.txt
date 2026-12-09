@@ -1,4 +1,4 @@
-Saturn OS 1.14 for the SAROO (unofficial, experimental)
+Saturn OS 1.15 for the SAROO (unofficial, experimental)
 =======================================================
 An Amiga Workbench-style desktop for the Sega Saturn that starts from a hard
 disk image on the SAROO's SD card: a pointer, menus and windows, the games
@@ -112,7 +112,9 @@ Settings    four tabs, one [SAVE] for all of them (SETTINGS.CFG):
             each edge, for TVs that crop)
   SYSTEM    POINTER SPEED (slow, normal, fast), FAST GAME START (no console
             reset; try it per game, off is the safe way), INTERFACE SOUNDS
-            (a click for buttons and menus, a chime for requesters)
+            (a click for buttons and menus, a chime for requesters), PC
+            REMOTE (USB) (1.15; unticked, the OS doesn't listen for sarview.py
+            at all)
   DEBUG     GAME DEBUGGER, STOP AT THE GAME'S START (see below)
 SAROO       back to the SAROO's own menu (asks first).
 
@@ -173,9 +175,12 @@ desktop and drives it.
 The mouse over the window moves the pointer; left button A, right B, middle
 C; arrows the d-pad, Enter or Z = A, Esc or X = B, C = C, Tab START, Page
 Up / Page Down L / R. The status line says PC REMOTE: CONNECTED. The picture
-builds up in about a second and then follows the screen; while a game runs it
-stays as it was. [SCREENSHOT] saves it as a PNG, [SPEED TEST] measures the
-link. Nothing is written to the card over USB.
+builds up in a moment and then follows the screen; while a game runs it stays
+as it was. [GAMES] (1.15) lists the games: START (or a double-click) boots
+one, MOUNT puts it in the CD drive. The panel under the picture shows the
+board's text in grey and the OS's log lines in green (1.15). [SCREENSHOT]
+saves the picture as a PNG, [SPEED TEST] measures the link. Nothing is
+written to the card over USB.
 
 Files the OS writes on its disk: SETTINGS.CFG, STATE.CFG (the drawer after
 a reset), DESKTOP.CFG (while a game runs), ICONS.DAT (the cover icon
