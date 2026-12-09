@@ -1,4 +1,4 @@
-Saturn OS 1.09 for the SAROO (unofficial, experimental)
+Saturn OS 1.10 for the SAROO (unofficial, experimental)
 =======================================================
 An Amiga Workbench-style desktop for the Sega Saturn that starts from a hard
 disk image on the SAROO's SD card: a pointer, menus and windows, the games
@@ -10,6 +10,9 @@ Needs the saturn-owned-sdram firmware, phase 6 (Saturn firmware API level
 6, with mcuapp.bin and mcuusb.bin from the same release). With the phase 6
 FPGA the hard disk goes through the FPGA's disk controller; without it, or
 without mcuusb.bin, the OS uses the slower file calls by itself.
+1.10 reads the disk about 1.6 times faster with the mcuusb.bin from 2026-12-09
+(os137) or newer, which fills half of the controller's buffer while the
+Saturn copies out the other half; with an older mcuusb.bin it reads as 1.09.
 
 Files
 -----

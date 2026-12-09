@@ -1,5 +1,5 @@
 /*******************************************************************
-* SAROO-HDTest 2.0: tests the FPGA hard disk controller (saroo_dev.h 12,
+* SAROO-HDTest 2.1: tests the FPGA hard disk controller (saroo_dev.h 12,
 * FPGA/HARD-DISK-PLAN.md) against the file calls, on /SAROO/DISK.VHD.
 *
 *  1. controller: HD_ID "HD" and the size the STM32 mapped (HD_SECT)
@@ -32,19 +32,17 @@
 * 1.9: overlapped reads (header 12, os137 command 5) timed against the old
 *      path and compared (row 22); the buffer copy-out by CPU 32-bit, CPU
 *      16-bit and DMA (row 25); OLD and RD15 now only in the log.
-* 2.0: built with SAROO_HD_DMA 1: 64 sectors read overlapped + DMA,
-*      overlapped + CPU and the old way, all compared (row 22).
+* 2.0: (os138) overlapped reads with a DMA copy-out: correct but slower.
+* 2.1: 1.9 again, for header 12 without the DMA opt-in.
 * 1.3: every bad back-to-back read is logged (rc, words differing, whether it
 * is the other sector); the STM32's card-side counts are shown (os131).
 *******************************************************************/
 #include <jo/jo.h>
-#define SAROO_HD_DMA 1                              /* 2.0: overlapped reads copy out by DMA channel 1 */
 #include "saroo_dev.h"
 
 #define BUF         ((unsigned int *)0x00200000u)  /* low work RAM: 4 x 64 KB */
 #define BUF2        ((unsigned int *)0x00210000u)
 #define SAVE        ((unsigned int *)0x00220000u)
-#define BUF3        ((unsigned int *)0x00230000u)  /* 2.0: the third copy of the 64-sector read */
 #define NTESTS      11
 #define GAP_LBA     1024u
 #define GAP_N       64u
@@ -57,7 +55,7 @@ static int          val[NTESTS];
 static unsigned int runs, t_f1, t_f16, t_f64, t_s16, t_w64, t_w1, cmp_bad, cmp_places;
 static unsigned int old_bad, old_instant, new_bad, last_nd, last_other, raw_bad;
 #define RAW_N 1000000u
-static unsigned int tv_cpu, tv_old, tv_new, tv_on, tv_diff, tc_32, tc_16, tc_dma, tc_bad;
+static unsigned int tv_old, tv_new, tv_on, tv_diff, tc_32, tc_16, tc_dma, tc_bad;
 static unsigned int tb_cmd, tb_copy, tb_nop, tb_all, tb_sd, tb_chk, tb_fmc;
 static unsigned int ss_bad[4], ss_first[4], ss_want[4], st_bad[4], st_first[4], st_n, st_us;
 static int          st_rc;
@@ -170,7 +168,7 @@ static void run_tests(void)
     }
     ++runs;
     seed = runs * 0x9E3779B9u;
-    saroo_logf("SAROO-HDTest 2.0 run %u\n", runs);
+    saroo_logf("SAROO-HDTest 2.1 run %u\n", runs);
 
     /* 1 */
     if (!saroo_present())
@@ -300,26 +298,16 @@ static void run_tests(void)
         tv_old = saroo_time_us() - t0;
         saroo_hd_ovl_ = save;
         t0 = saroo_time_us();
-        saroo_hd_dma_on_ = 0u;                      /* 2.0: overlapped, CPU copy-out */
-        t0 = saroo_time_us();
-        n = saroo_disk_read(&hd, 16384u, 64, BUF3);
-        tv_cpu = saroo_time_us() - t0;
-        saroo_hd_dma_on_ = 1u;                      /* overlapped, DMA copy-out (the default here) */
-        t0 = saroo_time_us();
         b = saroo_disk_read(&hd, 16384u, 64, BUF);
         tv_new = saroo_time_us() - t0;
         tv_on = (saroo_hd_ovl_ == 1u);
         tv_diff = 0;
         for (j = 0; j < 64u * 128u; j++)
-        {
             if (BUF[j] != BUF2[j])
                 ++tv_diff;
-            if (BUF3[j] != BUF2[j])
-                ++tv_diff;
-        }
-        saroo_logf("  64-sector read: overlapped + DMA %u us (rc %d, %s), overlapped + CPU %u us (rc %d), one command at a time %u us (rc %d); %u words differ, DMA stopped %u times\n",
-                   tv_new, b, tv_on ? "on" : "off: no command 5 in the module", tv_cpu, n, tv_old, a, tv_diff, saroo_hd_dma_fail_);
-        if (a != 64 || b != 64 || n != 64 || tv_diff)
+        saroo_logf("  64-sector read: overlapped %u us (rc %d, %s), one command at a time %u us (rc %d); %u words differ\n",
+                   tv_new, b, tv_on ? "on" : "off: no command 5 in the module", tv_old, a, tv_diff);
+        if (a != 64 || b != 64 || tv_diff)
             set(4, 0, -11);
 
         t0 = saroo_time_us();
@@ -572,7 +560,7 @@ static void draw(void)
     int i;
 
     jo_set_printf_color_index(JO_COLOR_INDEX_White);
-    jo_printf(1, 1, "SAROO-HDTEST 2.0   RUN %u", runs);
+    jo_printf(1, 1, "SAROO-HDTEST 2.1   RUN %u", runs);
     jo_printf(1, 2, "RAW: CLK %u ID %u VER %u HD %u CD %u   ", raw_bad, ss_bad[0], ss_bad[1], ss_bad[2], ss_bad[3]);
     for (i = 0; i < NTESTS; i++)
     {
@@ -594,7 +582,7 @@ static void draw(void)
     jo_printf(1, 19, "FILE READ 16 SECT %6u US   ", t_s16);
     jo_printf(1, 20, "FAST WRITE 64     %6u US   ", t_w64);
     jo_printf(1, 21, "FAST WRITE 1      %6u US   ", t_w1);
-    jo_printf(1, 22, "64: DMA %u CPU %u OLD %u %s%u ", tv_new, tv_cpu, tv_old, tv_on ? "D" : "OFF ", tv_diff);
+    jo_printf(1, 22, "64 SECT: OVL %u OLD %u US %s%u  ", tv_new, tv_old, tv_on ? "DIFF " : "OFF ", tv_diff);
     jo_printf(1, 23, "NEW: REG FIX %u RESEND %u TIME %u   ", saroo_hd_fix_regs_, saroo_hd_fix_cmd_, saroo_hd_fix_time_);
     jo_printf(1, 24, "CHK: STALE %u LBA %u SUM %u WR %u    ", saroo_hd_bad_stale_, saroo_hd_bad_lba_, saroo_hd_bad_sum_, saroo_hd_bad_write_);
     jo_printf(1, 25, "COPY15 US: CPU32 %u CPU16 %u DMA %u  ", tc_32, tc_16, tc_dma);
