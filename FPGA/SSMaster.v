@@ -202,6 +202,10 @@ module SSMaster(
 	// saves, os119-os122). Now two flops, then one pulse on ale_ack's rising
 	// edge: fsmc_addr has been stable for at least a clock before any reply.
 	// Each STM32 access is one clock (10 ns) longer.
+	// Flashed and kept on a 1.66 board 2026-12-09 (rbf EE9A0052, SEED 1):
+	// boots, RAMCART-Stress MAXL 8 / MINMRG 11 / LATE 0 (was MINMRG 10), saves
+	// OK, the STM32 still flashes the EPCS through the FPGA, Metal Slug and VF2
+	// play. VF2 froze once with the debugger on, not seen again since.
 	reg ale_set;
 	(* preserve *) reg ale_sync;
 	(* preserve *) reg ale_ack;
