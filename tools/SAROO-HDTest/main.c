@@ -1,5 +1,5 @@
 /*******************************************************************
-* SAROO-HDTest 2.1: tests the FPGA hard disk controller (saroo_dev.h 12,
+* SAROO-HDTest 2.2: tests the FPGA hard disk controller (saroo_dev.h 12,
 * FPGA/HARD-DISK-PLAN.md) against the file calls, on /SAROO/DISK.VHD.
 *
 *  1. controller: HD_ID "HD" and the size the STM32 mapped (HD_SECT)
@@ -34,6 +34,9 @@
 *      16-bit and DMA (row 25); OLD and RD15 now only in the log.
 * 2.0: (os138) overlapped reads with a DMA copy-out: correct but slower.
 * 2.1: 1.9 again, for header 12 without the DMA opt-in.
+* 2.2: a 15-sector and a 1-sector write timed in pieces (rows 25-26, the
+*      os140 module's command 4); COPY15 and the STM32 raw counts now only
+*      in the log.
 * 1.3: every bad back-to-back read is logged (rc, words differing, whether it
 * is the other sector); the STM32's card-side counts are shown (os131).
 *******************************************************************/
@@ -55,6 +58,7 @@ static int          val[NTESTS];
 static unsigned int runs, t_f1, t_f16, t_f64, t_s16, t_w64, t_w1, cmp_bad, cmp_places;
 static unsigned int old_bad, old_instant, new_bad, last_nd, last_other, raw_bad;
 #define RAW_N 1000000u
+static unsigned int ws_fill[2], ws_cmd[2], ws_all[2], ws_chk[2], ws_cp[2], ws_wr[2], ws_rb[2], ws_cmp[2];
 static unsigned int tv_old, tv_new, tv_on, tv_diff, tc_32, tc_16, tc_dma, tc_bad;
 static unsigned int tb_cmd, tb_copy, tb_nop, tb_all, tb_sd, tb_chk, tb_fmc;
 static unsigned int ss_bad[4], ss_first[4], ss_want[4], st_bad[4], st_first[4], st_n, st_us;
@@ -168,7 +172,7 @@ static void run_tests(void)
     }
     ++runs;
     seed = runs * 0x9E3779B9u;
-    saroo_logf("SAROO-HDTest 2.1 run %u\n", runs);
+    saroo_logf("SAROO-HDTest 2.2 run %u\n", runs);
 
     /* 1 */
     if (!saroo_present())
@@ -379,6 +383,55 @@ static void run_tests(void)
             fill(BUF2, 16u * 128u, 0);
             ok = ok && saroo_disk_read(&slow, GAP_LBA, 16, BUF2) == 16;
             bad += ok ? diff(BUF, BUF2, 16u * 128u) : 0u;
+            /* 2.2: where a write's time goes, 15 sectors and 1 (the gap's own
+               saved contents, so the restore below checks them too): the
+               Saturn filling the buffer + trailer, the command until done,
+               and from the os140 module's command 4: the trailer check,
+               the copy out of the FPGA buffer, the card write, the
+               read-back, the compare */
+            if (ok)
+            {
+                volatile unsigned int *fb = SAROO_HD_BUF, *db = SAROO_HD_BUF;
+                unsigned int r, nw, sm, sq, c;
+
+                for (r = 0; r < 2u; r++)
+                {
+                    nw = r ? 1u : 15u;
+                    sm = 0;
+                    sq = saroo_hd_next_seq_();
+                    t0 = saroo_time_us();
+                    for (i = 0; i < nw * 128u; i++)
+                    {
+                        fb[i] = SAVE[i];
+                        sm += SAVE[i];
+                    }
+                    SAROO_HD_TRL[0] = SAROO_HD_MAGIC;
+                    SAROO_HD_TRL[1] = GAP_LBA;
+                    SAROO_HD_TRL[2] = (sq << 16) | (2u << 8) | nw;
+                    SAROO_HD_TRL[3] = sm;
+                    ws_fill[r] = saroo_time_us() - t0;
+                    t0 = saroo_time_us();
+                    a = saroo_hd_cmd_(2u, GAP_LBA, nw, sq);
+                    ws_cmd[r] = saroo_time_us() - t0;
+                    b = saroo_hd_cmd_(4u, 0u, 1u, saroo_hd_next_seq_());
+                    if (a == 0 && b == 0 && db[0] == 0x54494D45u && db[6] != 0u && db[7] == nw)
+                    {
+                        c = db[6] / 1000000u;
+                        ws_all[r] = db[8] / c;
+                        ws_chk[r] = db[9] / c;
+                        ws_cp[r] = db[10] / c;
+                        ws_wr[r] = db[11] / c;
+                        ws_rb[r] = db[12] / c;
+                        ws_cmp[r] = db[13] / c;
+                    }
+                    else
+                        ws_all[r] = ws_chk[r] = ws_cp[r] = ws_wr[r] = ws_rb[r] = ws_cmp[r] = 0;
+                    saroo_logf("  %u-sector write: Saturn fill %u us, command %u us (rc %d; STM32 %u: check %u, FPGA copy %u, card write %u, read-back %u, compare %u; rc %d)\n",
+                               nw, ws_fill[r], ws_cmd[r], a, ws_all[r], ws_chk[r], ws_cp[r], ws_wr[r], ws_rb[r], ws_cmp[r], b);
+                    if (a != 0)
+                        ok = 0;
+                }
+            }
             /* put the gap back as it was */
             n = saroo_disk_write(&hd, GAP_LBA, GAP_N, SAVE);
             fill(BUF2, w, 0);
@@ -560,7 +613,7 @@ static void draw(void)
     int i;
 
     jo_set_printf_color_index(JO_COLOR_INDEX_White);
-    jo_printf(1, 1, "SAROO-HDTEST 2.1   RUN %u", runs);
+    jo_printf(1, 1, "SAROO-HDTEST 2.2   RUN %u", runs);
     jo_printf(1, 2, "RAW: CLK %u ID %u VER %u HD %u CD %u   ", raw_bad, ss_bad[0], ss_bad[1], ss_bad[2], ss_bad[3]);
     for (i = 0; i < NTESTS; i++)
     {
@@ -585,11 +638,8 @@ static void draw(void)
     jo_printf(1, 22, "64 SECT: OVL %u OLD %u US %s%u  ", tv_new, tv_old, tv_on ? "DIFF " : "OFF ", tv_diff);
     jo_printf(1, 23, "NEW: REG FIX %u RESEND %u TIME %u   ", saroo_hd_fix_regs_, saroo_hd_fix_cmd_, saroo_hd_fix_time_);
     jo_printf(1, 24, "CHK: STALE %u LBA %u SUM %u WR %u    ", saroo_hd_bad_stale_, saroo_hd_bad_lba_, saroo_hd_bad_sum_, saroo_hd_bad_write_);
-    jo_printf(1, 25, "COPY15 US: CPU32 %u CPU16 %u DMA %u  ", tc_32, tc_16, tc_dma);
-    if (st_n)
-        jo_printf(1, 26, "STM32: ID %u VER %u HD %u CTRL %u   ", st_bad[0], st_bad[1], st_bad[2], st_bad[3]);
-    else
-        jo_printf(1, 26, "STM32: N/A (RC %d)                 ", st_rc);
+    jo_printf(1, 25, "WR15: S%u C%u CK%u CP%u W%u R%u M%u  ", ws_fill[0], ws_cmd[0], ws_chk[0], ws_cp[0], ws_wr[0], ws_rb[0], ws_cmp[0]);
+    jo_printf(1, 26, "WR1:  S%u C%u CK%u CP%u W%u R%u M%u  ", ws_fill[1], ws_cmd[1], ws_chk[1], ws_cp[1], ws_wr[1], ws_rb[1], ws_cmp[1]);
     jo_printf(1, 13 + 1, "FPGA: REREAD %u IGNORED %u REWRITE %u  ", saroo_hd_fmc_ & 0xffffu, (saroo_hd_fmc_ >> 16) & 0xffu, saroo_hd_fmc_ >> 24);
     jo_printf(1, 27, "LOG: /SAROO/SAROO.LOG  START: AGAIN");
 }

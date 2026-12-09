@@ -978,6 +978,10 @@ static int pz_left(const u32 *a, u32 n)
 #define DWT_CTRL     (*(volatile u32 *)0xE0001000u)
 #define DWT_CYCCNT   (*(volatile u32 *)0xE0001004u)
 static u32 tm_sd, tm_pz, tm_fmc, tm_all, tm_n;
+/* os140: the last write's steps: the trailer check (sum over the FPGA
+ * buffer), the copy out of the FPGA buffer, the card write, the read-back
+ * (sd_read_checked), the compare (against the FPGA buffer again) */
+static u32 tw_n, tw_all, tw_chk, tw_cp, tw_wr, tw_rb, tw_cmp;
 
 static inline u32 cyc(void)
 {
@@ -1020,20 +1024,30 @@ static int sd_write_verified(u32 s, u32 n, u32 *a, volatile u32 *f)
 	FATFS *fs = (FATFS *)svc[USB_SVC_FATFS];
 	int t, r = -1;
 	u32 i;
+	u32 c0;
 	for(t=0; t<3; t++){
+		c0 = cyc();
 		for(i=0; i<n*128; i++)
 			a[i] = f[i];
+		tw_cp += cyc() - c0;
+		c0 = cyc();
 		LOCK();
 		r = SVC(USB_SVC_SD_WRITE, sdio_t)(s, n, (u8 *)a);
 		if(fs->winsect >= s && fs->winsect < s + n)
 			fs->winsect = (LBA_t)0 - 1;
 		UNLOCK();
+		tw_wr += cyc() - c0;
 		if(r)
 			continue;
-		if(sd_read_checked(s, n, a) == 0){
+		c0 = cyc();
+		r = sd_read_checked(s, n, a);
+		tw_rb += cyc() - c0;
+		if(r == 0){
+			c0 = cyc();
 			for(i=0; i<n*128; i++)
 				if(a[i] != f[i])
 					break;
+			tw_cmp += cyc() - c0;
 			if(i == n*128)
 				return 0;
 		}
@@ -1130,6 +1144,13 @@ static void hd_do(void)
 			HD_BUF[4] = __builtin_bswap32(tm_pz);
 			HD_BUF[5] = __builtin_bswap32(tm_fmc);
 			HD_BUF[6] = __builtin_bswap32(400000000u);   /* cycles per second */
+			HD_BUF[7] = __builtin_bswap32(tw_n);         /* os140: the last write */
+			HD_BUF[8] = __builtin_bswap32(tw_all);
+			HD_BUF[9] = __builtin_bswap32(tw_chk);
+			HD_BUF[10] = __builtin_bswap32(tw_cp);
+			HD_BUF[11] = __builtin_bswap32(tw_wr);
+			HD_BUF[12] = __builtin_bswap32(tw_rb);
+			HD_BUF[13] = __builtin_bswap32(tw_cmp);
 		}
 		for(k=0; k<6; k++){
 			HD_STAT = seq << 4;
@@ -1147,6 +1168,9 @@ static void hd_do(void)
 		res = HD_R_BAD;
 	else if(cmd == 2 && trl){
 		/* check the whole write before any of it reaches the card */
+		tw_cp = tw_wr = tw_rb = tw_cmp = 0;     /* os140 timing */
+		tw_n = cnt;
+		c_all = cyc();
 		for(i=0; i<cnt*128; i++)
 			sum += __builtin_bswap32(HD_BUF[i]);
 		if(__builtin_bswap32(HD_TRL[0]) != HD_MAGIC || __builtin_bswap32(HD_TRL[1]) != lba
@@ -1154,6 +1178,7 @@ static void hd_do(void)
 			res = HD_R_CHECK;
 			hd_rejects++;
 		}
+		tw_chk = cyc() - c_all;
 		sum = 0;
 	}
 	/* os137: command 5 reads into half (CMD bits 11-8) of the buffer, up to 7
@@ -1203,6 +1228,8 @@ static void hd_do(void)
 		ht[5] = __builtin_bswap32((hd_fmc_rewrite << 24) | ((hd_spurious & 0xff) << 16) | (hd_fmc_reread & 0xffff));  /* os132 */
 		tm_all = cyc() - c_all;
 	}
+	if(cmd == 2 && trl)
+		tw_all = cyc() - c_all;
 	for(k=0; k<6; k++){                     /* the result + the tag; clears busy */
 		HD_STAT = (seq << 4) | res;
 		if((reg_stable(&HD_STAT) & 0x80ff) == ((seq << 4) | res))
