@@ -1,5 +1,5 @@
 /*
- * saroo_dev.h 8 - SD card files, an emulated hard disk, the game list and
+ * saroo_dev.h 9 - SD card files, an emulated hard disk, the game list and
  * game boot, a log file, crash dumps, a microsecond timer and the cart RAM
  * size for Saturn homebrew running on a SAROO (saturn-owned-sdram phase 5
  * firmware or newer; the disk needs no newer firmware than the file calls,
@@ -431,6 +431,9 @@ static unsigned int saroo_hd_bad_stale_, saroo_hd_bad_lba_, saroo_hd_bad_sum_, s
    bits 15-0 card reads that didn't land (read again), 31-16 writes that
    didn't verify (written again) */
 static unsigned int saroo_hd_card_;
+/* os132: the STM32's FPGA register fixes: bits 15-0 re-reads, 23-16
+   interrupts with nothing pending, 31-24 result rewrites */
+static unsigned int saroo_hd_fmc_;
 
 #define SAROO_HD_TRL        (SAROO_HD_BUF + 0x1E00u / 4u)   /* the trailer: the buffer's last sector */
 #define SAROO_HD_MAGIC      0x48445431u                     /* "HDT1" */
@@ -463,13 +466,20 @@ static inline int saroo_hd_cmd_(unsigned int cmd, unsigned int lba, unsigned int
     t0 = t1 = saroo_time_us();
     for (;;)
     {
+        unsigned int now;
+
         st = SAROO_HD_STAT;
-        if (!(st & 0x8000u) && ((st >> 4) & 15u) == seq)
+        /* done: not busy with this tag, on two reads in a row (header 9) */
+        if (!(st & 0x8000u) && ((st >> 4) & 15u) == seq && SAROO_HD_STAT == st)
             break;
-        if (saroo_time_us() - t0 > 3000000u)        /* 3 s: a slow card write is ~0.3 s */
+        now = saroo_time_us();
+        if (now - t0 > 5000000u)                    /* 5 s: a slow card write is ~0.3 s */
             return -4;
-        /* not busy, not ours, and HD_CMD doesn't hold it: the write was lost */
-        if (!(st & 0x8000u) && saroo_time_us() - t1 > 500u && SAROO_HD_CMD != (unsigned short)c)
+        /* Stalled (header 9, os132): "done" with another tag for 2 ms, or busy
+           for 0.4 s: the STM32 missed the command or one register access went
+           wrong (HDTest 1.3 saw such a -4). Send it again: a read again gives
+           the same data, a stray write is refused by the trailer check. */
+        if ((!(st & 0x8000u) && now - t1 > 2000u) || ((st & 0x8000u) && now - t1 > 400000u))
         {
             ++saroo_hd_fix_cmd_;
             SAROO_HD_CMD = (unsigned short)c;
@@ -534,6 +544,7 @@ static inline int saroo_hd_part_(unsigned int cmd, unsigned int lba, unsigned in
             if (t0 == SAROO_HD_MAGIC && t1 == lba && t2 == ((seq << 16) | (cmd << 8) | n) && t3 == sum)
             {
                 saroo_hd_card_ = SAROO_HD_TRL[4];
+                saroo_hd_fmc_ = SAROO_HD_TRL[5];
                 return 0;
             }
             if (t0 != SAROO_HD_MAGIC || (t2 >> 16) != seq)

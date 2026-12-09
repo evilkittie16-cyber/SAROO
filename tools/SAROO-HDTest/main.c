@@ -1,5 +1,5 @@
 /*******************************************************************
-* SAROO-HDTest 1.3: tests the FPGA hard disk controller (saroo_dev.h 8,
+* SAROO-HDTest 1.4: tests the FPGA hard disk controller (saroo_dev.h 9,
 * FPGA/HARD-DISK-PLAN.md) against the file calls, on /SAROO/DISK.VHD.
 *
 *  1. controller: HD_ID "HD" and the size the STM32 mapped (HD_SECT)
@@ -20,7 +20,8 @@
 *     must be refused (result 4) and leave the sector as it was
 * Results on screen and appended to /SAROO/saroo.log. START runs it again.
 *
-* Public domain. Uses tools/saroo_dev/saroo_dev.h (8).
+* Public domain. Uses tools/saroo_dev/saroo_dev.h (9).
+* 1.4: the STM32's FPGA register fixes shown (os132); the log says 1.4.
 * 1.3: every bad back-to-back read is logged (rc, words differing, whether it
 * is the other sector); the STM32's card-side counts are shown (os131).
 *******************************************************************/
@@ -150,7 +151,7 @@ static void run_tests(void)
     }
     ++runs;
     seed = runs * 0x9E3779B9u;
-    saroo_logf("SAROO-HDTest 1.1 run %u\n", runs);
+    saroo_logf("SAROO-HDTest 1.4 run %u\n", runs);
 
     /* 1 */
     if (!saroo_present())
@@ -364,7 +365,7 @@ static void draw(void)
     int i;
 
     jo_set_printf_color_index(JO_COLOR_INDEX_White);
-    jo_printf(1, 1, "SAROO-HDTEST 1.3   RUN %u", runs);
+    jo_printf(1, 1, "SAROO-HDTEST 1.4   RUN %u", runs);
     for (i = 0; i < NTESTS; i++)
     {
         jo_printf_with_color(1, 3 + i, JO_COLOR_INDEX_White, "%d %-16s", i + 1, names[i]);
@@ -390,6 +391,7 @@ static void draw(void)
     jo_printf(1, 24, "CHK: STALE %u LBA %u SUM %u WR %u    ", saroo_hd_bad_stale_, saroo_hd_bad_lba_, saroo_hd_bad_sum_, saroo_hd_bad_write_);
     jo_printf(1, 25, "CARD: NOT LANDED %u WR VERIFY %u  ", saroo_hd_card_ & 0xffffu, saroo_hd_card_ >> 16);
     jo_printf(1, 26, "1ST BAD: RC %d DIFF %u OTHER %u  ", last_rc, last_nd, last_other);
+    jo_printf(1, 13 + 1, "FPGA: REREAD %u IGNORED %u REWRITE %u  ", saroo_hd_fmc_ & 0xffffu, (saroo_hd_fmc_ >> 16) & 0xffu, saroo_hd_fmc_ >> 24);
     jo_printf(1, 27, "LOG: /SAROO/SAROO.LOG  START: AGAIN");
 }
 

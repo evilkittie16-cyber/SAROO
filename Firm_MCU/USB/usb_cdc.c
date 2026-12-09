@@ -1016,15 +1016,44 @@ static int sd_write_verified(u32 s, u32 n, u32 *a, volatile u32 *f)
 	return r;
 }
 
+/* [HDC] os132: HDTest 1.3 saw a command time out (-4) on both protocols:
+ * one FMC register access that went wrong (the os127 FPGA_CHECK kind). So
+ * the registers are read until two reads agree, and the result is read back
+ * and written again until it shows (busy clear, this tag and result). An
+ * interrupt with no command pending (busy clear: a resend that was already
+ * done) is ignored. Counted: register re-reads, result rewrites, ignored. */
+static u32 hd_fmc_reread = 0, hd_fmc_rewrite = 0, hd_spurious = 0;
+
+static u32 reg_stable(volatile u16 *r)
+{
+	u32 a = *r, b, k;
+	for(k=0; k<6; k++){
+		b = *r;
+		if(a == b)
+			return a;
+		hd_fmc_reread++;
+		a = b;
+	}
+	return a;
+}
+
 static void hd_do(void)
 {
-	u32 lba = ((u32)HD_LBA_H << 16) | HD_LBA_L;
-	u32 cnt = HD_COUNT;
-	u32 cmd = HD_CMD & 0xff;
-	u32 seq = (HD_CMD >> 12) & 15;          /* the Saturn's tag, echoed in the result (os129) */
+	u32 lba, cnt, cmd, seq, c16, k;
 	u32 res = HD_R_OK, done, n, i, s, sum = 0;
 	u32 *a = HD_AXI;
-	int trl = (seq != 0);
+	int trl;
+
+	if((reg_stable(&HD_STAT) & 0x8000) == 0){   /* nothing pending */
+		hd_spurious++;
+		return;
+	}
+	lba = (reg_stable(&HD_LBA_H) << 16) | reg_stable(&HD_LBA_L);
+	cnt = reg_stable(&HD_COUNT);
+	c16 = reg_stable(&HD_CMD);
+	cmd = c16 & 0xff;
+	seq = (c16 >> 12) & 15;                 /* the Saturn's tag, echoed in the result (os129) */
+	trl = (seq != 0);
 
 	if(hd_sect == 0)                        /* also before start(): svc not set yet */
 		res = HD_R_NOMAP;
@@ -1070,8 +1099,14 @@ static void hd_do(void)
 		HD_TRL[2] = __builtin_bswap32((seq<<16) | (cmd<<8) | cnt);
 		HD_TRL[3] = __builtin_bswap32(sum);
 		HD_TRL[4] = __builtin_bswap32((hd_wr_bad << 16) | (hd_sd_stale & 0xffff));  /* os131: the card-side counts */
+		HD_TRL[5] = __builtin_bswap32((hd_fmc_rewrite << 24) | ((hd_spurious & 0xff) << 16) | (hd_fmc_reread & 0xffff));  /* os132 */
 	}
-	HD_STAT = (seq << 4) | res;             /* the result + the tag; clears busy */
+	for(k=0; k<6; k++){                     /* the result + the tag; clears busy */
+		HD_STAT = (seq << 4) | res;
+		if((reg_stable(&HD_STAT) & 0x80ff) == ((seq << 4) | res))
+			break;
+		hd_fmc_rewrite++;
+	}
 }
 
 /* [FPGA_CHECK] (os127, a test; moved here from mcuapp's led_task). Every 2 s:
@@ -1121,12 +1156,17 @@ static void link_worker(void *arg)
 				log_num("[hd] writes refused by the check: ", rej_logged, 0, "\r\n");
 			}
 			{                                       /* [HDC] os131 */
-				static u32 st_logged = 0, wb_logged = 0;
-				if(hd_sd_stale != st_logged || hd_wr_bad != wb_logged){
+				static u32 st_logged = 0, wb_logged = 0, fm_logged = 0;
+				u32 fm = hd_fmc_reread + hd_fmc_rewrite + hd_spurious;
+				if(hd_sd_stale != st_logged || hd_wr_bad != wb_logged || fm != fm_logged){
 					st_logged = hd_sd_stale;
 					wb_logged = hd_wr_bad;
+					fm_logged = fm;
 					log_num("[hd] card reads that didn't land: ", st_logged, 0, "");
-					log_num(", writes that didn't verify: ", wb_logged, 0, "\r\n");
+					log_num(", writes that didn't verify: ", wb_logged, 0, "");
+					log_num("; FPGA register re-reads: ", hd_fmc_reread, 0, "");
+					log_num(", result rewrites: ", hd_fmc_rewrite, 0, "");
+					log_num(", interrupts with nothing pending: ", hd_spurious, 0, "\r\n");
 				}
 			}
 		}
