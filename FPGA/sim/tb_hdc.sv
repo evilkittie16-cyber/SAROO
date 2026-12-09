@@ -110,7 +110,7 @@ module tb;
 		end
 	endtask
 
-	reg [15:0] v;
+	reg [15:0] v, v1, v2;
 	integer k;
 
 	initial begin
@@ -173,8 +173,44 @@ module tb;
 		#50 if (st_gpio2 !== 0) begin $display("FAIL ST_IRQ not cleared"); errors = errors + 1; end else $display("ok   ST_IRQ cleared");
 		fmc_write(32'h60000050, 16'h0040);	// HD_SECT
 		fmc_write(32'h60000052, 16'h1234);
-		fmc_write(32'h6000004c, 16'h0003);	// result 3, busy off
+		// [HOLD] the STM32 finishes while the Saturn is reading HD_STAT: the
+		// value on the bus must not change within that read
+		fork
+			begin
+				ss_addr = 24'h80704c;
+				#5 ss_cs2 = 0; ss_rd = 0;
+				#150 v1 = ss_data;
+				#1500 v2 = ss_data;
+				ss_rd = 1;
+				#10 ss_cs2 = 1;
+				#50;
+			end
+			begin
+				#400 fmc_write(32'h6000004c, 16'h0003);	// result 3, busy off
+			end
+		join
+		chk("HOLD HD_STAT start of read", v1, 16'h8000);
+		chk("HOLD HD_STAT end of read", v2, 16'h8000);
 		ss_read(32'h2580704c, v);   chk("HD_STAT done", v, 16'h0003);
+
+		// [HOLD] the 1 us timer: steady through a 3 us read, moved on after
+		// (timer and prescaler have no reset: X in simulation, 0 on the chip
+		// after configuration; the prescaler is set as the chip would have it)
+		dut.ss_timer_feed = 0;
+		ss_write(32'h2580700c, 16'h0000);
+		#2000;
+		ss_addr = 24'h80700e;
+		#5 ss_cs2 = 0; ss_rd = 0;
+		#150 v1 = ss_data;
+		#3000 v2 = ss_data;
+		ss_rd = 1;
+		#10 ss_cs2 = 1;
+		#50;
+		chk("HOLD timer through a 3 us read", v2, v1);
+		ss_read(32'h2580700e, v);
+		if (v - v1 >= 3 && v - v1 <= 5) $display("ok   timer moved on by %0d us", v - v1);
+		else begin $display("FAIL timer after the read: %04h, before %04h", v, v1); errors = errors + 1; end
+		ss_read(32'h25807000, v);   chk("SS ID after the hold tests", v, 16'h5253);
 		ss_read(32'h25807050, v);   chk("HD_SECT_H", v, 16'h0040);
 		ss_read(32'h25807052, v);   chk("HD_SECT_L", v, 16'h1234);
 		fmc_read(32'h60000004, v);  chk("ST_CTRL at the end", v, 16'h000b);

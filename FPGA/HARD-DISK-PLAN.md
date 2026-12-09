@@ -27,6 +27,22 @@ How it got there:
 Lesson: the Saturn's reads of SAROO registers go wrong about 65 times per
 million. No decision may rest on a single read.
 
+Cause of the clock misreads, found in SSMaster.v: ss_bcr_data_out was
+reloaded on every 100 MHz clock, also while the Saturn latched it, so a
+register that changed then (the 1 us timer, HD_STAT) could come out with
+old and new bits mixed. Two fixes (os134, built, not yet on the card):
+
+- saroo_dev.h 11 (Saturn OS 1.09): saroo_time_us reads HI-LO-HI-LO and
+  accepts only when the two low halves are within 8 us. SAROO-HDTest 1.6
+  counts bad steps in 1M raw clock reads (row 2), to compare FPGA images.
+- FPGA ssh1 ([HOLD], SAROO-release/test/SSMaster_ssh1_UNTESTED.rbf, CRC
+  16B085CC, seed 4; worst setup +0.501 ns, hold +0.168 ns at all corners):
+  the register value follows the address until a chip select has been seen
+  for 3 clocks and RD for 2, then holds until the cycle ends. Data is valid
+  as early as before. tb_hdc.sv: HD_STAT finishing and the timer ticking
+  during a long read keep the value steady (both checks fail without the
+  hold); 35 checks pass.
+
 ### Original build status (os128)
 
 | Part | Where | State |

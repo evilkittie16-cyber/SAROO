@@ -598,7 +598,24 @@ module SSMaster(
 	// hard disk registers. The writes use ss_reg_lo so the two never alias.
 	wire ss_reg_lo = ss_reg_cs && (SS_ADDR[6]==0);
 
+	// [HOLD] ssh1: ss_bcr_data_out was reloaded on every clock, also while
+	// the Saturn latched it, so a register that changed then (the 1 us
+	// timer, HD_STAT) could be read with old and new bits mixed: 0x00FF ->
+	// 0x0100 read as 0x0000, about 65 reads in a million (HDTest 1.5). Now it
+	// follows the address until the read is under way (a chip select seen
+	// for 3 clocks and RD for 2, so the address has settled), then holds
+	// until the chip select goes away. The value is taken 2-3 clocks after RD
+	// falls, as before the reload kept it within one clock of the address.
+	reg ssrd_s0, ssrd_s1;
 	always @(posedge mclk)
+	begin
+		ssrd_s0 <= SS_RD;
+		ssrd_s1 <= ssrd_s0;
+	end
+	wire ss_bcr_hold = (sscs_s0==0 && sscs_s1==0 && sscs_s2==0 && ssrd_s0==0 && ssrd_s1==0);
+
+	always @(posedge mclk)
+	if(!ss_bcr_hold)
 	begin
 		ss_bcr_data_out <=
 			(SS_ADDR[6]==1)? ss_hd_reg_out :	// [HDC] 0x25807040

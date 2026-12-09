@@ -1,5 +1,5 @@
 /*
- * saroo_dev.h 10 - SD card files, an emulated hard disk, the game list and
+ * saroo_dev.h 11 - SD card files, an emulated hard disk, the game list and
  * game boot, a log file, crash dumps, a microsecond timer and the cart RAM
  * size for Saturn homebrew running on a SAROO (saturn-owned-sdram phase 5
  * firmware or newer; the disk needs no newer firmware than the file calls,
@@ -137,18 +137,28 @@ static inline int saroo_log(const char *text)
    SAROO. */
 static inline unsigned int saroo_time_us(void)
 {
-    unsigned int h1, h2, l;
+    unsigned int h1, h2, l, l2, k;
 
     /* header 10: one bad read of the ID made this return 0 (HDTest 1.4's
        false disk timeouts), so the ID must fail three times */
     if (SAROO_ID != 0x5253u && SAROO_ID != 0x5253u && SAROO_ID != 0x5253u)
         return 0;
-    do {                                    /* two bus reads: retry on a carry */
+    /* Header 11: the FPGA (before ssh1) can change the counter on the bus
+       while the Saturn samples it, so a read can mix old and new bits (0x00FF
+       -> 0x0100 read as 0x0000): HDTest 1.5 ignored 653 such steps in 10
+       runs. The low half is read twice; a mixed read lands far from the
+       other one, so they must be within 8 us. HI-LO-HI-LO also catches a
+       carry into the high half. */
+    for (k = 0; k < 16u; k++)
+    {
         h1 = SAROO_TIMER_HI;
         l = SAROO_TIMER_LO;
         h2 = SAROO_TIMER_HI;
-    } while (h1 != h2);
-    return (h1 << 16) | l;
+        l2 = SAROO_TIMER_LO;
+        if (h1 == h2 && l2 - l < 8u)
+            break;
+    }
+    return (h2 << 16) | l2;
 }
 
 /* FPGA timing monitor counter sel (0 reads, 1 longest read in clocks, 2

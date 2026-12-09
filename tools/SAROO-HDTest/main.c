@@ -1,5 +1,5 @@
 /*******************************************************************
-* SAROO-HDTest 1.5: tests the FPGA hard disk controller (saroo_dev.h 10,
+* SAROO-HDTest 1.6: tests the FPGA hard disk controller (saroo_dev.h 11,
 * FPGA/HARD-DISK-PLAN.md) against the file calls, on /SAROO/DISK.VHD.
 *
 *  1. controller: HD_ID "HD" and the size the STM32 mapped (HD_SECT)
@@ -23,6 +23,7 @@
 * Public domain. Uses tools/saroo_dev/saroo_dev.h (9).
 * 1.4: the STM32's FPGA register fixes shown (os132); the log says 1.4.
 * 1.5: bad timer reads can't fake a timeout (header 10); counted as TIME.
+* 1.6: 1M raw clock reads, bad steps counted (row 2); header 11's clock.
 * 1.3: every bad back-to-back read is logged (rc, words differing, whether it
 * is the other sector); the STM32's card-side counts are shown (os131).
 *******************************************************************/
@@ -42,7 +43,8 @@ enum { R_WAIT, R_PASS, R_FAIL, R_SKIP };
 static int          res[NTESTS];
 static int          val[NTESTS];
 static unsigned int runs, t_f1, t_f16, t_f64, t_s16, t_w64, t_w1, cmp_bad, cmp_places;
-static unsigned int old_bad, old_instant, new_bad, last_nd, last_other;
+static unsigned int old_bad, old_instant, new_bad, last_nd, last_other, raw_bad;
+#define RAW_N 1000000u
 static int          last_rc;
 static saroo_disk   hd, slow;
 
@@ -152,7 +154,7 @@ static void run_tests(void)
     }
     ++runs;
     seed = runs * 0x9E3779B9u;
-    saroo_logf("SAROO-HDTest 1.5 run %u\n", runs);
+    saroo_logf("SAROO-HDTest 1.6 run %u\n", runs);
 
     /* 1 */
     if (!saroo_present())
@@ -355,6 +357,24 @@ static void run_tests(void)
         saroo_logf("  write guard: result %d (want -9), sector %s\n", n, k ? "CHANGED" : "unchanged");
     }
 
+    /* 1.6: raw clock reads, unfiltered: steps of the low half that go
+       backwards or jump over 1 ms are reads that mixed old and new bits
+       (the FPGA before ssh1); a mixed read makes about two bad steps */
+    {
+        unsigned int p = SAROO_TIMER_LO, q, d;
+
+        raw_bad = 0;
+        for (k = 0; k < RAW_N; k++)
+        {
+            q = SAROO_TIMER_LO;
+            d = (q - p) & 0xffffu;
+            if (d > 1000u)
+                ++raw_bad;
+            p = q;
+        }
+        saroo_logf("  raw clock: %u bad steps in %u reads\n", raw_bad, RAW_N);
+    }
+
     saroo_logf("  results:");
     for (i = 0; i < NTESTS; i++)
         saroo_logf(" %d=%s", i + 1, res[i] == R_PASS ? "ok" : res[i] == R_SKIP ? "skip" : "FAIL");
@@ -366,7 +386,8 @@ static void draw(void)
     int i;
 
     jo_set_printf_color_index(JO_COLOR_INDEX_White);
-    jo_printf(1, 1, "SAROO-HDTEST 1.5   RUN %u", runs);
+    jo_printf(1, 1, "SAROO-HDTEST 1.6   RUN %u", runs);
+    jo_printf(1, 2, "RAW CLOCK: %u BAD STEPS IN 1M READS  ", raw_bad);
     for (i = 0; i < NTESTS; i++)
     {
         jo_printf_with_color(1, 3 + i, JO_COLOR_INDEX_White, "%d %-16s", i + 1, names[i]);
