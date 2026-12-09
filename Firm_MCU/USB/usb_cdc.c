@@ -837,6 +837,7 @@ static void cmd_list(u8 tag, const char *path)
 #define HD_BUF      ((volatile u32 *)0x60800000)
 #define HD_AXI      ((u32 *)0x24001000)     /* free: sdbuf is 0x24000000-0FFF, the sector buffers start at 0x24002000 */
 #define HD_MAX      16                      /* sectors per command (the 8 KB buffer) */
+#define HD_HALF     8                       /* os137: sectors per half (cmd 5: 7 + its trailer) */
 #define HD_PART     8                       /* sectors per card access (4 KB) */
 
 #define HD_R_OK     0
@@ -1104,6 +1105,7 @@ static void hd_do(void)
 	u32 lba, cnt, cmd, seq, c16, k, c0, c_all = 0;
 	u32 res = HD_R_OK, done, n, i, s, sum = 0;
 	u32 *a = HD_AXI;
+	volatile u32 *hb = HD_BUF, *ht = HD_TRL;   /* os137: buffer + trailer (half for cmd 5) */
 	int trl;
 
 	if((reg_stable(&HD_STAT) & 0x8000) == 0){   /* nothing pending */
@@ -1140,7 +1142,8 @@ static void hd_do(void)
 
 	if(hd_sect == 0)                        /* also before start(): svc not set yet */
 		res = HD_R_NOMAP;
-	else if((cmd != 1 && cmd != 2) || cnt == 0 || cnt > (trl ? HD_MAX-1 : HD_MAX) || lba >= hd_sect || cnt > hd_sect - lba)
+	else if((cmd != 1 && cmd != 2 && cmd != 5) || cnt == 0 || cnt > (cmd == 5 ? HD_HALF-1 : trl ? HD_MAX-1 : HD_MAX)
+	        || (cmd == 5 && !trl) || lba >= hd_sect || cnt > hd_sect - lba)
 		res = HD_R_BAD;
 	else if(cmd == 2 && trl){
 		/* check the whole write before any of it reaches the card */
@@ -1153,18 +1156,26 @@ static void hd_do(void)
 		}
 		sum = 0;
 	}
-	if(cmd == 1 && res == HD_R_OK){         /* os136 timing */
+	/* os137: command 5 reads into half (CMD bits 11-8) of the buffer, up to 7
+	 * sectors, with its trailer in the half's last sector (0x0E00 / 0x1E00), so
+	 * the Saturn can copy one half out while the other fills (overlapped reads;
+	 * the buffer is true dual-port RAM). */
+	if(cmd == 5){
+		hb = HD_BUF + ((c16 >> 8) & 1) * (HD_HALF*128);
+		ht = hb + (HD_HALF-1)*128;
+	}
+	if((cmd == 1 || cmd == 5) && res == HD_R_OK){         /* os136 timing */
 		tm_sd = tm_pz = tm_fmc = 0;
 		tm_n = cnt;
 		c_all = cyc();
 	}
 	if(res == HD_R_OK) for(done=0; done<cnt; done+=n){
-		volatile u32 *f = HD_BUF + done*128;
+		volatile u32 *f = hb + done*128;
 		n = cnt - done;
 		if(n > HD_PART)
 			n = HD_PART;
 		s = hd_first + lba + done;
-		if(cmd == 1){
+		if(cmd == 1 || cmd == 5){
 			if(sd_read_checked(s, n, a)){
 				res = HD_R_IO;
 				break;
@@ -1183,13 +1194,13 @@ static void hd_do(void)
 			}
 		}
 	}
-	if(cmd == 1 && trl && res == HD_R_OK){
-		HD_TRL[0] = __builtin_bswap32(HD_MAGIC);
-		HD_TRL[1] = __builtin_bswap32(lba);
-		HD_TRL[2] = __builtin_bswap32((seq<<16) | (cmd<<8) | cnt);
-		HD_TRL[3] = __builtin_bswap32(sum);
-		HD_TRL[4] = __builtin_bswap32((hd_wr_bad << 16) | (hd_sd_stale & 0xffff));  /* os131: the card-side counts */
-		HD_TRL[5] = __builtin_bswap32((hd_fmc_rewrite << 24) | ((hd_spurious & 0xff) << 16) | (hd_fmc_reread & 0xffff));  /* os132 */
+	if((cmd == 1 || cmd == 5) && trl && res == HD_R_OK){
+		ht[0] = __builtin_bswap32(HD_MAGIC);
+		ht[1] = __builtin_bswap32(lba);
+		ht[2] = __builtin_bswap32((seq<<16) | (cmd<<8) | cnt);
+		ht[3] = __builtin_bswap32(sum);
+		ht[4] = __builtin_bswap32((hd_wr_bad << 16) | (hd_sd_stale & 0xffff));  /* os131: the card-side counts */
+		ht[5] = __builtin_bswap32((hd_fmc_rewrite << 24) | ((hd_spurious & 0xff) << 16) | (hd_fmc_reread & 0xffff));  /* os132 */
 		tm_all = cyc() - c_all;
 	}
 	for(k=0; k<6; k++){                     /* the result + the tag; clears busy */

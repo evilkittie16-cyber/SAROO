@@ -1,5 +1,5 @@
 /*
- * saroo_dev.h 11 - SD card files, an emulated hard disk, the game list and
+ * saroo_dev.h 12 - SD card files, an emulated hard disk, the game list and
  * game boot, a log file, crash dumps, a microsecond timer and the cart RAM
  * size for Saturn homebrew running on a SAROO (saturn-owned-sdram phase 5
  * firmware or newer; the disk needs no newer firmware than the file calls,
@@ -475,11 +475,13 @@ static inline unsigned int saroo_hd_tick_(unsigned int *last, unsigned int *elap
     return *elapsed;
 }
 
-static inline int saroo_hd_cmd_(unsigned int cmd, unsigned int lba, unsigned int n, unsigned int seq)
+/* Header 12: a command is sent and waited for separately, so an overlapped
+   read can send the next piece and copy the last one while it runs. cmd
+   bits 11-8 go to the controller too (command 5's buffer half). */
+static inline int saroo_hd_send_(unsigned int cmd, unsigned int lba, unsigned int n, unsigned int seq)
 {
-    unsigned int last, el = 0, t1 = 0, st, k, c;
+    unsigned int k;
 
-    c = (cmd & 0xffu) | (seq << 12);
     for (k = 0; ; k++)
     {
         SAROO_HD_LBA_H = (unsigned short)(lba >> 16);
@@ -492,7 +494,14 @@ static inline int saroo_hd_cmd_(unsigned int cmd, unsigned int lba, unsigned int
         if (k >= 8u)
             return -3;
     }
-    SAROO_HD_CMD = (unsigned short)c;
+    SAROO_HD_CMD = (unsigned short)((cmd & 0xfffu) | (seq << 12));
+    return 0;
+}
+
+static inline int saroo_hd_wait_(unsigned int cmd, unsigned int seq)
+{
+    unsigned int last, el = 0, t1 = 0, st, c = (cmd & 0xfffu) | (seq << 12);
+
     last = saroo_time_us();
     for (;;)
     {
@@ -519,6 +528,12 @@ static inline int saroo_hd_cmd_(unsigned int cmd, unsigned int lba, unsigned int
     return (st & 15u) ? -5 - (int)(st & 15u) : 0;
 }
 
+static inline int saroo_hd_cmd_(unsigned int cmd, unsigned int lba, unsigned int n, unsigned int seq)
+{
+    int r = saroo_hd_send_(cmd, lba, n, seq);
+
+    return r < 0 ? r : saroo_hd_wait_(cmd, seq);
+}
 /* Header 7 (os130): every transfer is checked end to end. Up to 15 sectors
    per command; the buffer's last sector holds a trailer: "HDT1", the LBA,
    seq<<16 | cmd<<8 | count, and the sum of the data words. A write sends
@@ -600,12 +615,131 @@ static inline int saroo_hd_part_(unsigned int cmd, unsigned int lba, unsigned in
     return r;
 }
 
+/* Header 12 (os137): overlapped reads. Command 5 reads up to 7 sectors into
+   one half of the buffer (trailer in the half's last sector); while the
+   STM32 fills one half the Saturn copies the other out (the buffer is
+   dual-port RAM). Every piece is checked as in saroo_hd_part_; a bad piece is
+   read again on its own (up to 3 tries) once the piece in flight is done.
+   An older module answers command 5 with "bad command": then reads go one
+   15-sector command at a time, as before. */
+#define SAROO_HD_OVL        7u
+static unsigned int saroo_hd_ovl_;                  /* 0 not known yet, 1 yes, 2 no */
+
+static inline int saroo_hd_ovl_get_(unsigned int lba, unsigned int n, unsigned int h, unsigned int seq, unsigned int *p)
+{
+    volatile unsigned int *f = SAROO_HD_BUF + h * 1024u, *tr = f + 7u * 128u;
+    unsigned int i, sum = 0u, t0, t1, t2, t3;
+
+    for (i = 0u; i < n * 128u; i++)
+    {
+        unsigned int w = f[i];
+
+        p[i] = w;
+        sum += w;
+    }
+    t0 = tr[0]; t1 = tr[1]; t2 = tr[2]; t3 = tr[3];
+    if (t0 == SAROO_HD_MAGIC && t1 == lba && t2 == ((seq << 16) | (5u << 8) | n) && t3 == sum)
+    {
+        saroo_hd_card_ = tr[4];
+        saroo_hd_fmc_ = tr[5];
+        return 0;
+    }
+    if (t0 != SAROO_HD_MAGIC || (t2 >> 16) != seq)
+        ++saroo_hd_bad_stale_;
+    else if (t1 != lba || (t2 & 0xffffu) != ((5u << 8) | n))
+        ++saroo_hd_bad_lba_;
+    else
+        ++saroo_hd_bad_sum_;
+    saroo_logf("saroo_dev: overlapped read at %u (%u sectors, half %u): bad (trailer %08x %u %08x %08x, sum %08x)\n",
+               lba, n, h, t0, t1, t2, t3, sum);
+    return -10;
+}
+
+static inline unsigned int saroo_hd_next_seq_(void)
+{
+    saroo_hd_seq_ = (saroo_hd_seq_ % 15u) + 1u;
+    return saroo_hd_seq_;
+}
+
+/* reads count sectors (> 0) from lba; returns count, -6 if the module has no
+   command 5, or another error < 0 */
+static inline int saroo_hd_read_ovl_(unsigned int lba, unsigned int count, unsigned int *p)
+{
+    unsigned int done = 0u, n, h = 0u, seq, nn, nh = 0u, nseq = 0u, tries, waited;
+    int r;
+
+    n = count < SAROO_HD_OVL ? count : SAROO_HD_OVL;
+    seq = saroo_hd_next_seq_();
+    r = saroo_hd_cmd_(5u, lba, n, seq);
+    if (r < 0)
+        return r;
+    for (;;)
+    {
+        /* piece (lba + done, n) is in half h: send the next one, copy this one */
+        nn = count - done - n;
+        if (nn > SAROO_HD_OVL)
+            nn = SAROO_HD_OVL;
+        waited = 0u;
+        if (nn)
+        {
+            nh = h ^ 1u;
+            nseq = saroo_hd_next_seq_();
+            r = saroo_hd_send_(5u | (nh << 8), lba + done + n, nn, nseq);
+            if (r < 0)
+                return r;
+        }
+        if (saroo_hd_ovl_get_(lba + done, n, h, seq, p + done * 128u) < 0)
+        {
+            if (nn)
+            {
+                r = saroo_hd_wait_(5u | (nh << 8), nseq);
+                if (r < 0)
+                    return r;
+                waited = 1u;
+            }
+            for (tries = 1u; ; tries++)
+            {
+                if (tries >= 3u)
+                    return -10;
+                seq = saroo_hd_next_seq_();
+                r = saroo_hd_cmd_(5u | (h << 8), lba + done, n, seq);
+                if (r < 0)
+                    return r;
+                if (saroo_hd_ovl_get_(lba + done, n, h, seq, p + done * 128u) == 0)
+                    break;
+            }
+        }
+        done += n;
+        if (!nn)
+            return (int)count;
+        if (!waited)
+        {
+            r = saroo_hd_wait_(5u | (nh << 8), nseq);
+            if (r < 0)
+                return r;
+        }
+        n = nn;
+        h = nh;
+        seq = nseq;
+    }
+}
+
 static inline int saroo_hd_xfer_(unsigned int cmd, unsigned int lba, unsigned int count, void *buf)
 {
     unsigned int *p = (unsigned int *)buf;
     unsigned int done, n;
     int r;
 
+    if (cmd == 1u && count > SAROO_HD_OVL && saroo_hd_ovl_ != 2u)
+    {
+        if (saroo_hd_ovl_ == 0u)                    /* first use: does the module know command 5? */
+        {
+            r = saroo_hd_cmd_(5u, 0u, 1u, saroo_hd_next_seq_());
+            saroo_hd_ovl_ = (r == 0) ? 1u : 2u;
+        }
+        if (saroo_hd_ovl_ == 1u)
+            return saroo_hd_read_ovl_(lba, count, p);
+    }
     for (done = 0u; done < count; done += n)
     {
         n = count - done;
@@ -617,7 +751,6 @@ static inline int saroo_hd_xfer_(unsigned int cmd, unsigned int lba, unsigned in
     }
     return (int)count;
 }
-
 /* 1 if sector n of the image exists (reads its last 4 bytes) */
 static inline int saroo_disk_has_(const char *path, unsigned int n)
 {
