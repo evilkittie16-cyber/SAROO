@@ -30,7 +30,10 @@ million. No decision may rest on a single read.
 Cause of the clock misreads, found in SSMaster.v: ss_bcr_data_out was
 reloaded on every 100 MHz clock, also while the Saturn latched it, so a
 register that changed then (the 1 us timer, HD_STAT) could come out with
-old and new bits mixed. Two fixes (os134, built, not yet on the card):
+old and new bits mixed. Two fixes (os134). On hardware: OS 1.09 on hdc1
+gave TIME 0 with RAW CLOCK 401 bad steps per 1M reads; with ssh1 flashed
+(hdc1 kept as the rollback) HDTest 1.6 passed 11 of 11 runs with RAW CLOCK
+0 and every fix counter 0.
 
 - saroo_dev.h 11 (Saturn OS 1.09): saroo_time_us reads HI-LO-HI-LO and
   accepts only when the two low halves are within 8 us. SAROO-HDTest 1.6
