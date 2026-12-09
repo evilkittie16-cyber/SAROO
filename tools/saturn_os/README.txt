@@ -1,4 +1,4 @@
-Saturn OS 1.11 for the SAROO (unofficial, experimental)
+Saturn OS 1.12 for the SAROO (unofficial, experimental)
 =======================================================
 An Amiga Workbench-style desktop for the Sega Saturn that starts from a hard
 disk image on the SAROO's SD card: a pointer, menus and windows, the games
@@ -67,7 +67,7 @@ Menus
 PROJECT  ABOUT... (version, disk, boot count, API level, screen, cart RAM),
          SAROO MENU...
 WINDOW   HARD DISK, GAMES, CD DRIVE, SETTINGS, CLOSE ALL
-DISK     OPEN, DELETE..., NEW DIR, PARENT
+DISK     OPEN, DELETE..., NEW DIR, PARENT, COPY, CUT, PASTE
 DEBUG    DEBUGGER: ON/OFF, STOP AT START: ON/OFF, DEBUG SETTINGS...,
          LAST STOP... (opens DEBUG.LOG), LOAD STATE...
 The right end of the menu bar shows the free cart RAM.
@@ -77,6 +77,11 @@ The desktop
 Hard disk   the files on DISK.VHD. [OPEN] (or click twice) opens a file or
             a folder, [DELETE] asks first (KERNEL.BIN is protected), [NEW
             DIR] makes a folder.
+            COPY or CUT (DISK menu) picks the file; open another folder and
+            PASTE puts it there. CUT + PASTE moves a file or a folder; COPY +
+            PASTE copies a file (B stops it), as NAME_2.EXT if the folder has
+            one of that name already: nothing is overwritten. The window's
+            bottom line shows what PASTE would put there.
               .TXT .CFG .LOG .INI   text viewer (the whole file)
               .BMP .TGA             picture viewer: BMP 8/24/32-bit, TGA
                                     16/24/32-bit plain or RLE; [BACKDROP]

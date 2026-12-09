@@ -6,7 +6,7 @@
 * starts it at power-on and reset, phase 3). Desktop icons:
 *
 *   Hard disk   the files on DISK.VHD (FAT16, FatFs): [OPEN] shows text files,
-*               [DELETE] (click twice), [NEW DIR]; WAV and MID files open the player, BMP and TGA the
+*               [DELETE] (click twice), [NEW DIR]; DISK menu COPY / CUT / PASTE (1.12); WAV and MID files open the player, BMP and TGA the
 *               picture viewer ([BACKDROP] makes the picture the desktop backdrop)
 *   Games       a drawer window: a cover icon for every CD image on the SD
 *               card; open one to boot the game; reset during the game (or
@@ -57,7 +57,7 @@
 #include "snd.h"
 #include "dbg.h"
 
-#define VERSION     "1.11"
+#define VERSION     "1.12"
 
 /* screen: 320 or 352 x 224 or 240 (Settings), text cells of 8 x 8: up to 44 x 30 */
 #define COLS_MAX    44
@@ -174,6 +174,8 @@ static entry        files[MAX_FILES];
 static int          nfiles, fcur, ftop;
 static char         path[64];
 static int          del_target = -1;                /* the file a DELETE requester asks about */
+static char         clip_path[128], clip_name[NAME_LEN];   /* COPY / CUT: the item's full path and name */
+static int          clip_cut, clip_dir, cp_on;      /* cp_on: a copy running, a piece per frame */
 
 /* text viewer */
 static char         *text_buf;                      /* the whole file (cart RAM, cmem) while the viewer is open */
@@ -1226,7 +1228,7 @@ static void slot_pos(int i, int *x, int *y)
    click anywhere else (or B, C) closes the menu. START opens the first. */
 
 #define N_MENUS     4
-#define MENU_ITEMS  6
+#define MENU_ITEMS  8
 static const char  *const menu_title[N_MENUS] = { "PROJECT", "WINDOW", "DISK", "DEBUG" };
 static const unsigned char menu_col[N_MENUS] = { 0, 9, 17, 23 };
 static char         dbg_item[2][24];                /* the DEBUG menu's switches, with their state */
@@ -1234,7 +1236,7 @@ static const char  *menu_items[N_MENUS][MENU_ITEMS] =
 {
     { "ABOUT...", "SAROO MENU...", 0 },
     { "HARD DISK", "GAMES", "CD DRIVE", "SETTINGS", "CLOSE ALL", 0 },
-    { "OPEN", "DELETE...", "NEW DIR", "PARENT", 0 },
+    { "OPEN", "DELETE...", "NEW DIR", "PARENT", "COPY", "CUT", "PASTE", 0 },
     { dbg_item[0], dbg_item[1], "DEBUG SETTINGS...", "LAST STOP...", "LOAD STATE...", 0 },
 };
 static int          menu_open = -1;
@@ -1408,7 +1410,10 @@ static void draw_disk(void)
             putf(W_DISK, c, r + 3 + i, e == fcur ? T_BLUE : T_BLACK, "%s %-20s %8u", e == fcur ? ">" : " ", cut(files[e].name, 20), files[e].size);
     }
     gad_scroll(W_DISK, p->c + p->cw - 2, r + 3, DISK_ROWS, &ftop, nfiles, DISK_ROWS);
-    putf(W_DISK, c, r + p->ch - 4, T_BLACK, "%d ITEMS", nfiles);
+    if (clip_path[0])                               /* what PASTE would put here */
+        putf(W_DISK, c, r + p->ch - 4, T_BLACK, "%d ITEMS  %s %s", nfiles, clip_cut ? "CUT:" : "COPY:", cut(clip_name, p->cw - 18));
+    else
+        putf(W_DISK, c, r + p->ch - 4, T_BLACK, "%d ITEMS", nfiles);
     gad_button(W_DISK, c, r + p->ch - 2, "OPEN", HIT_DBTN, 0);
     gad_button(W_DISK, c + 7, r + p->ch - 2, "DELETE", HIT_DBTN + 1, 0);
     gad_button(W_DISK, c + 16, r + p->ch - 2, "NEW DIR", HIT_DBTN + 2, 0);
@@ -1990,6 +1995,16 @@ static void file_open(void)
         set_status("NO VIEWER FOR THIS FILE YET");
 }
 
+/* the free space shown in the Hard Disk window's title, read again */
+static void refresh_free(void)
+{
+    DWORD  nclst;
+    FATFS *pfs;
+
+    if (mounted && !cd_real && f_getfree("", &nclst, &pfs) == FR_OK)
+        free_mb = (unsigned int)(nclst * pfs->csize / 2048u);
+}
+
 static void file_delete(void)
 {
     if (nfiles == 0)
@@ -2009,11 +2024,19 @@ static void file_delete_now(void)
     if (del_target < 0 || del_target >= nfiles)
         return;
     if (f_unlink(files[del_target].name) == FR_OK)
+    {
+        char full[128];
+
+        full_path(full, sizeof(full), files[del_target].name);
+        if (full[0] && same_str(full, clip_path))   /* nothing left to paste */
+            clip_path[0] = 0;
         set_status("DELETED");
+    }
     else
         set_status(files[del_target].dir ? "FOLDER NOT EMPTY" : "NOT DELETED");
     del_target = -1;
     read_dir();
+    refresh_free();
 }
 
 static void file_new_dir(void)
@@ -2031,10 +2054,250 @@ static void file_new_dir(void)
         {
             set_status("FOLDER MADE");
             read_dir();
+            refresh_free();
             return;
         }
     }
     set_status("NO FOLDER MADE");
+}
+
+/* COPY, CUT, PASTE (1.12). COPY or CUT remembers the item's full path; PASTE
+   in the folder shown puts it there. CUT + PASTE moves it (a rename: nothing
+   is copied, a folder can move too, not into itself). COPY + PASTE copies a
+   file, a 32 KB piece each frame with the progress in the status line (B or C
+   stops it and deletes the part copied); in a folder that has a file of that
+   name already the copy is called NAME_2.EXT (_3 ...): nothing is overwritten. */
+#define CP_PIECE    32768u
+static FIL           cp_src, cp_dst;
+static unsigned char *cp_buf;
+static unsigned int  cp_size, cp_done;
+static char          cp_name[NAME_LEN];
+
+static void select_file(const char *name)           /* the cursor on name, scrolled into view */
+{
+    int i;
+
+    for (i = 0; i < nfiles && !same_str(files[i].name, name); i++)
+        ;
+    if (i == nfiles)
+        return;
+    fcur = i;
+    if (fcur < ftop || fcur >= ftop + DISK_ROWS)
+        ftop = fcur - DISK_ROWS / 2 < 0 ? 0 : fcur - DISK_ROWS / 2;
+}
+
+static void file_clip(int cut_it)
+{
+    if (nfiles == 0 || cp_on)
+        return;
+    if (files[fcur].dir && !cut_it)
+    {
+        set_status("FOLDERS CAN ONLY BE CUT AND MOVED");
+        return;
+    }
+    if (cut_it && path[0] == '/' && path[1] == 0 && same_str(files[fcur].name, "KERNEL.BIN"))
+    {
+        set_status("KERNEL.BIN IS PROTECTED");
+        return;
+    }
+    full_path(clip_path, sizeof(clip_path), files[fcur].name);
+    if (!clip_path[0])
+    {
+        set_status("THE PATH IS TOO LONG");
+        return;
+    }
+    copy_str(clip_name, files[fcur].name, sizeof(clip_name));
+    clip_cut = cut_it;
+    clip_dir = files[fcur].dir;
+    set_status(cut_it ? "CUT: OPEN A FOLDER, THEN PASTE" : "COPY: OPEN A FOLDER, THEN PASTE");
+}
+
+/* name, or NAME_k.EXT for k = 2..99: the first not in this folder; 0 if none */
+static int free_name(char *d, const char *name)
+{
+    FILINFO fi;
+    int k, dot, n = jo_strlen(name);
+
+    for (dot = n; dot > 0 && name[dot] != '.'; dot--)
+        ;
+    if (dot == 0)
+        dot = n;
+    for (k = 1; k < 100; k++)
+    {
+        if (k == 1)
+            copy_str(d, name, NAME_LEN);
+        else
+        {
+            char sfx[4];
+            int  b = dot, s;
+
+            jo_sprintf(sfx, "_%d", k);
+            s = jo_strlen(sfx);
+            if (b + s + (n - dot) >= NAME_LEN)
+                b = NAME_LEN - 1 - s - (n - dot);
+            if (b < 1)
+                return 0;
+            copy_str(d, name, b + 1);
+            copy_str(d + b, sfx, NAME_LEN - b);
+            copy_str(d + b + s, name + dot, NAME_LEN - b - s);
+        }
+        if (f_stat(d, &fi) == FR_NO_FILE)
+            return 1;
+    }
+    return 0;
+}
+
+static void copy_end(const char *msg, int keep)
+{
+    f_close(&cp_src);
+    if (f_close(&cp_dst) != FR_OK)
+        keep = 0, msg = "COPY FAILED";
+    if (!keep)
+        f_unlink(cp_name);                          /* no half copies */
+    cmem_free(cp_buf);
+    cp_buf = 0;
+    cp_on = 0;
+    set_status(msg);
+    read_dir();
+    if (keep)
+        select_file(cp_name);
+    refresh_free();
+}
+
+static void file_paste(void)
+{
+    char    here[128];
+    FILINFO fi;
+    DWORD   nclst;
+    FATFS   *pfs;
+
+    if (cp_on || !mounted || cd_real)
+        return;
+    if (!clip_path[0])
+    {
+        set_status("NOTHING TO PASTE: COPY OR CUT FIRST");
+        return;
+    }
+    if (f_stat(clip_path, &fi) != FR_OK)
+    {
+        clip_path[0] = 0;
+        set_status("IT ISN'T THERE ANY MORE");
+        return;
+    }
+    full_path(here, sizeof(here), clip_name);
+    if (clip_cut)
+    {
+        int k = jo_strlen(clip_path);
+
+        if (same_str(here, clip_path))
+        {
+            set_status("IT IS IN THIS FOLDER ALREADY");
+            return;
+        }
+        if (clip_dir && f_getcwd(here, sizeof(here)) == FR_OK)   /* not into itself */
+        {
+            int i;
+
+            for (i = 0; i < k && here[i] == clip_path[i]; i++)
+                ;
+            if (i == k && (here[k] == 0 || here[k] == '/'))
+            {
+                set_status("A FOLDER CAN'T GO INTO ITSELF");
+                return;
+            }
+        }
+        if (f_stat(clip_name, &fi) != FR_NO_FILE)
+        {
+            set_status("THIS FOLDER HAS ONE OF THAT NAME");
+            return;
+        }
+        if (f_rename(clip_path, clip_name) != FR_OK)
+        {
+            set_status("NOT MOVED");
+            return;
+        }
+        if (same_str(set_backdrop, clip_path))     /* the backdrop moved with it */
+        {
+            full_path(set_backdrop, sizeof(set_backdrop), clip_name);
+            save_settings();
+        }
+        clip_path[0] = 0;
+        set_status("MOVED");
+        read_dir();
+        select_file(clip_name);
+        return;
+    }
+    if (!free_name(cp_name, clip_name))
+    {
+        set_status("NO FREE NAME FOR THE COPY");
+        return;
+    }
+    if (f_open(&cp_src, clip_path, FA_READ) != FR_OK)
+    {
+        set_status("CAN'T READ IT");
+        return;
+    }
+    cp_size = (unsigned int)f_size(&cp_src);
+    if (f_getfree("", &nclst, &pfs) != FR_OK ||
+        (unsigned long long)cp_size + 65536u > (unsigned long long)nclst * pfs->csize * 512u)
+    {
+        f_close(&cp_src);
+        set_status("NOT ENOUGH SPACE ON THE DISK");
+        return;
+    }
+    if ((cp_buf = (unsigned char *)cmem_alloc(CP_PIECE)) == 0)
+    {
+        f_close(&cp_src);
+        set_status("NOT ENOUGH FREE MEMORY");
+        return;
+    }
+    if (f_open(&cp_dst, cp_name, FA_WRITE | FA_CREATE_NEW) != FR_OK)
+    {
+        f_close(&cp_src);
+        cmem_free(cp_buf);
+        cp_buf = 0;
+        set_status("CAN'T MAKE THE COPY");
+        return;
+    }
+    cp_done = 0;
+    cp_on = 1;
+    set_status("COPYING   0%  (B: STOP)");
+}
+
+/* a copy running: one piece per frame; 1 while it runs (nothing else then) */
+static int copy_step(void)
+{
+    UINT n = 0, w = 0;
+    char s[44];
+
+    if (!cp_on)
+        return 0;
+    if (jo_is_input_key_down(0, JO_KEY_B) || jo_is_input_key_down(0, JO_KEY_C))
+    {
+        copy_end("COPY STOPPED", 0);
+        return 1;
+    }
+    if (f_read(&cp_src, cp_buf, CP_PIECE, &n) != FR_OK ||
+        (n && (f_write(&cp_dst, cp_buf, n, &w) != FR_OK || w != n)))
+    {
+        copy_end("COPY FAILED", 0);
+        return 1;
+    }
+    cp_done += n;
+    if (n < CP_PIECE || cp_done >= cp_size)
+    {
+        if (cp_done != cp_size)
+            copy_end("COPY FAILED", 0);
+        else
+        {
+            jo_sprintf(s, "COPIED AS %s", cut(cp_name, 32));
+            copy_end(same_str(cp_name, clip_name) ? "COPIED" : s, 1);
+        }
+        return 1;
+    }
+    jo_sprintf(s, "COPYING %3u%%  (B: STOP)", cp_done / (cp_size / 100u + 1u));
+    set_status(s);
+    return 1;
 }
 
 static void draw_text(void)
@@ -2392,7 +2655,7 @@ static void menu_action(int m, int i)
             open_icon(I_DISK);
         else
             raise_win(W_DISK);
-        if (!win[W_DISK].open || (!was_open && i != 2))  /* just opened: nothing chosen in it yet */
+        if (!win[W_DISK].open || (!was_open && i != 2 && i != 6))  /* just opened: nothing chosen in it yet */
             return;
         if (i == 0)
             file_open();
@@ -2400,6 +2663,10 @@ static void menu_action(int m, int i)
             file_delete();
         else if (i == 2)
             file_new_dir();
+        else if (i == 4 || i == 5)
+            file_clip(i == 5);
+        else if (i == 6)
+            file_paste();
         else if (path[0] && !(path[0] == '/' && path[1] == 0) && f_chdir("..") == FR_OK)
             read_dir();
     }
@@ -3016,6 +3283,8 @@ static void step(void)
     wav_step();
     midi_step();
     mod_step();
+    if (copy_step())                                /* a copy running: only it (and the pointer) */
+        return;
     if (win[W_CD].open && ++cd_poll >= 20)          /* the CD status, three times a second */
     {
         cd_poll = 0;
