@@ -77,6 +77,57 @@ static volatile u8  link_busy = 0;           /* a reply is being sent: hold prin
 static volatile u32 dropped = 0;             /* printk bytes held back meanwhile */
 static void *const *svc = 0;
 
+/* [REMOTE] R1 (os147): the remote desktop viewer's input, from 02 'S' 'L' 'V'
+ * packets (handled in the interrupt, never queued for the worker): 'H' hello,
+ * 'B' bye, 'I' pointer + buttons + typed keys, 'C' a command. Collected by the
+ * Saturn's LINK POLL (disk controller command 8). */
+#define RV_KEYS 16
+static volatile u8  rv_on = 0;              /* a viewer is there */
+static volatile u16 rv_x = 0, rv_y = 0, rv_btn = 0, rv_pt = 0;  /* rv_pt: pointer given */
+static volatile u8  rv_key[RV_KEYS] = {1};
+static volatile u32 rv_kh = 0, rv_kt = 0;   /* typed keys: a ring */
+static volatile u32 rv_cmd = 0, rv_arg = 0; /* a command not yet collected (0 none) */
+
+static void rv_packet(const u8 *p)
+{
+	u32 i, n;
+
+	switch(p[4]){
+	case 'H':
+		rv_kh = rv_kt = 0;
+		rv_btn = rv_pt = 0;
+		rv_cmd = 0;
+		rv_on = 1;
+		break;
+	case 'B':
+		rv_on = 0;
+		rv_btn = rv_pt = 0;
+		break;
+	case 'I':
+		rv_on = 1;
+		rv_btn = p[12] | (p[13] << 8);
+		if(p[15] & 1){
+			rv_x = p[8] | (p[9] << 8);
+			rv_y = p[10] | (p[11] << 8);
+			rv_pt = 1;
+		}
+		n = p[14];
+		for(i=0; i<n && i<RV_KEYS && 16+i<64; i++){
+			u32 nh = (rv_kh + 1) & (RV_KEYS-1);
+			if(nh == rv_kt)
+				break;
+			rv_key[rv_kh] = p[16+i];
+			rv_kh = nh;
+		}
+		break;
+	case 'C':
+		rv_on = 1;
+		rv_cmd = p[8];
+		rv_arg = p[12] | (p[13] << 8) | (p[14] << 16) | ((u32)p[15] << 24);
+		break;
+	}
+}
+
 /******************************************************************************/
 /* Descriptors                                                                 */
 
@@ -367,6 +418,10 @@ static void read_rx_fifo(u32 ep, u32 bcnt)
 
 	/* U2: a link command is one whole packet starting 02 'S' 'L' */
 	if(bcnt>=16 && pkt[0]==0x02 && pkt[1]=='S' && pkt[2]=='L'){
+		if(pkt[3] == 'V' && bcnt == 64){    /* [REMOTE] viewer input: at once */
+			rv_packet(pkt);
+			return;
+		}
 		if(!cmd_pending){
 			for(i=0; i<64; i++)
 				cmd_buf[i] = (i<bcnt)? pkt[i] : 0;
@@ -982,61 +1037,6 @@ static u32 tm_sd, tm_pz, tm_fmc, tm_all, tm_n;
  * (pre), the wait for fs_lock (lock, inside sd's time before), the trailer
  * + result written (post), entry to exit (do) */
 static u32 tm_pre, tm_lock, tm_post, tm_do;
-
-/* os144: a read cache, simulated only (nothing is cached). For read-ahead of
- * 8 and 32 sectors: the window a cache would hold after each read (the last
- * up to 8 sectors read + the read-ahead, extended on a hit), cleared by a
- * write into it. Counts the small reads (1-7 sectors) it would have served. */
-static const u32 rc_ra[2] = { 8, 32 };
-static u32 rc_lo[2] = { 0, 0 }, rc_hi[2] = { 0, 0 }, rc_hit[2] = { 0, 0 }, rc_inv[2] = { 0, 0 };
-static u32 rc_small = 0, rc_one = 0, rc_rep = 0, rc_big = 0, rc_wr = 0, rc_last = 0xffffffff;
-/* os145: only plain reads (command 1) count as small; the overlapped reads'
- * pieces (command 5) still fill the window but are counted apart */
-static u32 rc_hit1[2] = { 0, 0 }, rc_ovl = 0;
-
-static void rc_note(u32 cmd, u32 lba, u32 cnt)
-{
-	u32 k, e = lba + cnt, lo;
-	int small = (cmd == 1 && cnt <= 7);
-	if(cmd == 2 || cmd == 6){
-		rc_wr++;
-		for(k=0; k<2; k++)
-			if(lba < rc_hi[k] && e > rc_lo[k]){
-				rc_lo[k] = rc_hi[k] = 0;
-				rc_inv[k]++;
-			}
-		return;
-	}
-	if(cmd == 5)
-		rc_ovl++;
-	else if(!small)
-		rc_big++;
-	else{
-		rc_small++;
-		if(cnt == 1)
-			rc_one++;
-		if(lba == rc_last)
-			rc_rep++;
-		rc_last = lba;
-	}
-	for(k=0; k<2; k++){
-		if(cnt <= 7 && lba >= rc_lo[k] && e <= rc_hi[k]){
-			if(small){
-				rc_hit[k]++;
-				if(cnt == 1)
-					rc_hit1[k]++;
-			}
-			if(e + rc_ra[k] > rc_hi[k])
-				rc_hi[k] = e + rc_ra[k];
-		}else{
-			rc_lo[k] = e - (cnt < 8 ? cnt : 8);
-			rc_hi[k] = e + rc_ra[k];
-		}
-		lo = rc_hi[k] - (rc_ra[k] + 8);         /* a cache of ra + 8 sectors */
-		if(rc_hi[k] > rc_ra[k] + 8 && rc_lo[k] < lo)
-			rc_lo[k] = lo;
-	}
-}
 /* os140: the last write's steps: the trailer check (sum over the FPGA
  * buffer), the copy out of the FPGA buffer, the card write, the read-back
  * (sd_read_checked), the compare (against the FPGA buffer again) */
@@ -1182,6 +1182,110 @@ static void hd_diag(void)
 	}
 }
 
+/* [REMOTE] R1 (os147): the remote desktop link through the buffer's halves.
+ * Command 7, LINK SEND: LBA bytes (at most 3.5 KB) in the half, trailer in the
+ * half's last sector ("HDT1", the length, seq<<16 | 7<<8 | 1, the sum of the
+ * words). They go to the PC as one 'SLR1' reply, command 'V', tag = seq, then
+ * the CRC32 and 'E', written straight into the TX ring here: never waiting,
+ * so the result is BUSY when there's no room yet (the Saturn tries again
+ * later) or NOPC when no viewer has said hello. Command 8, LINK POLL: the
+ * viewer's input since the last poll into the half: "RIN1", seq<<16 | 8<<8 | 1,
+ * flags (1 viewer there, 2 pointer given), x<<16 | y, buttons (JO_KEY_ bits),
+ * command, its argument, the number of typed keys, 16 key bytes, and the
+ * counts of packets sent and refused for room. */
+#define HD_R_BUSY   5
+#define HD_R_NOPC   6
+#define LINK_MAX    ((HD_HALF-1)*512)
+static u32 rv_sent = 0, rv_full = 0;
+
+static u32 link_send(volatile u32 *hb, volatile u32 *ht, u32 len, u32 seq)
+{
+	u32 i, k, w, nw = (len + 3) / 4, sum = 0, h, c = 0xffffffff, pm;
+	u8 hd[12] = { 'S','L','R','1','V', (u8)seq, 0, 0, (u8)len, (u8)(len>>8), 0, 0 }, t[8];
+
+	if(len == 0 || len > LINK_MAX || __builtin_bswap32(ht[0]) != HD_MAGIC || __builtin_bswap32(ht[1]) != len
+	   || __builtin_bswap32(ht[2]) != ((seq<<16) | (7u<<8) | 1u))
+		return HD_R_BAD;
+	if(!rv_on || !configured)
+		return HD_R_NOPC;
+	if(link_busy)                           /* a file reply is on its way */
+		return HD_R_BUSY;
+	if(((tx_tail - tx_head - 1) & (TXN-1)) < 12 + len + 8){
+		rv_full++;
+		return HD_R_BUSY;
+	}
+	link_busy = 1;                          /* printk text held back: nothing else moves tx_head */
+	h = tx_head;
+	for(i=0; i<12; i++){
+		tx_ring[h] = hd[i];
+		h = (h+1) & (TXN-1);
+	}
+	for(i=0; i<nw; i++){                    /* the bytes as the Saturn wrote them */
+		w = hb[i];
+		sum += __builtin_bswap32(w);
+		for(k=0; k<4 && i*4+k < len; k++){
+			u8 b = (u8)(w >> (8*k));
+			tx_ring[h] = b;
+			h = (h+1) & (TXN-1);
+			c = crc_tab[(c ^ b) & 0xff] ^ (c >> 8);
+		}
+	}
+	if(sum != __builtin_bswap32(ht[3])){    /* not published: tx_head never moved */
+		link_busy = 0;
+		hd_rejects++;
+		return HD_R_CHECK;
+	}
+	c = ~c;
+	t[0] = (u8)c; t[1] = (u8)(c>>8); t[2] = (u8)(c>>16); t[3] = (u8)(c>>24);
+	t[4] = 'E'; t[5] = 0; t[6] = 0; t[7] = 0;
+	for(i=0; i<8; i++){
+		tx_ring[h] = t[i];
+		h = (h+1) & (TXN-1);
+	}
+	pm = irq_off();
+	tx_head = h;
+	kick();
+	irq_restore(pm);
+	link_busy = 0;
+	rv_sent++;
+	return HD_R_OK;
+}
+
+static u32 link_poll(volatile u32 *hb, u32 seq)
+{
+	u32 i, n = 0, kw[4] = { 0, 0, 0, 0 }, pm, on, pt, x, y, b, cm, ar;
+
+	pm = irq_off();
+	on = rv_on && configured;
+	pt = rv_pt;
+	x = rv_x;
+	y = rv_y;
+	b = rv_btn;
+	cm = rv_cmd;
+	ar = rv_arg;
+	rv_pt = 0;
+	rv_cmd = 0;
+	while(rv_kt != rv_kh && n < RV_KEYS){
+		kw[n/4] |= (u32)rv_key[rv_kt] << (24 - 8*(n%4));
+		rv_kt = (rv_kt + 1) & (RV_KEYS-1);
+		n++;
+	}
+	irq_restore(pm);
+	hb[0] = __builtin_bswap32(0x52494E31u);     /* "RIN1" */
+	hb[1] = __builtin_bswap32((seq<<16) | (8u<<8) | 1u);
+	hb[2] = __builtin_bswap32(on | (pt << 1));
+	hb[3] = __builtin_bswap32((x << 16) | y);
+	hb[4] = __builtin_bswap32(b);
+	hb[5] = __builtin_bswap32(cm);
+	hb[6] = __builtin_bswap32(ar);
+	hb[7] = __builtin_bswap32(n);
+	for(i=0; i<4; i++)
+		hb[8+i] = __builtin_bswap32(kw[i]);
+	hb[12] = __builtin_bswap32(rv_sent);
+	hb[13] = __builtin_bswap32(rv_full);
+	return HD_R_OK;
+}
+
 static void hd_do(void)
 {
 	u32 lba, cnt, cmd, seq, c16, k, c0, c_all = 0, c_in = cyc();
@@ -1238,11 +1342,21 @@ static void hd_do(void)
 	 * the Saturn can copy one half out while the other fills (overlapped reads;
 	 * the buffer is true dual-port RAM). os141: command 6 writes from a half the
 	 * same way, so the Saturn fills one half while the other is written. */
-	if(cmd == 5 || cmd == 6){
+	if(cmd == 5 || cmd == 6 || cmd == 7 || cmd == 8){
 		hb = HD_BUF + ((c16 >> 8) & 1) * (HD_HALF*128);
 		ht = hb + (HD_HALF-1)*128;
 	}
-	if(hd_sect == 0)                        /* also before start(): svc not set yet */
+	if(cmd == 7 || cmd == 8){               /* [REMOTE] R1: needs no DISK.VHD */
+		res = trl ? (cmd == 7 ? link_send(hb, ht, lba, seq) : link_poll(hb, seq)) : HD_R_BAD;
+		for(k=0; k<6; k++){
+			HD_STAT = (seq << 4) | res;
+			if((reg_stable(&HD_STAT) & 0x80ff) == ((seq << 4) | res))
+				break;
+			hd_fmc_rewrite++;
+		}
+		return;
+	}
+	if(hd_sect == 0)                       /* also before start(): svc not set yet */
 		res = HD_R_NOMAP;
 	else if((cmd != 1 && cmd != 2 && cmd != 5 && cmd != 6) || cnt == 0
 	        || cnt > ((cmd == 5 || cmd == 6) ? HD_HALF-1 : trl ? HD_MAX-1 : HD_MAX)
@@ -1314,8 +1428,6 @@ static void hd_do(void)
 			break;
 		hd_fmc_rewrite++;
 	}
-	if(res == HD_R_OK && cmd != 3 && cmd != 4)
-		rc_note(cmd, lba, cnt);
 	if((cmd == 1 || cmd == 5) && trl && res == HD_R_OK){
 		tm_do = cyc() - c_in;
 		tm_post = tm_do - tm_pre - tm_all;
@@ -1380,28 +1492,6 @@ static void link_worker(void *arg)
 					log_num("; FPGA register re-reads: ", hd_fmc_reread, 0, "");
 					log_num(", result rewrites: ", hd_fmc_rewrite, 0, "");
 					log_num(", interrupts with nothing pending: ", hd_spurious, 0, "\r\n");
-				}
-			}
-			{                                       /* [HDC] os144: at most every 10 s */
-				static u32 rc_logged = 0, rc_wait = 0;
-				u32 all = rc_small + rc_big + rc_ovl + rc_wr;
-				if(rc_wait)
-					rc_wait--;
-				else if(all != rc_logged){
-					rc_logged = all;
-					rc_wait = 4;
-					log_num("[hd] cache sim 2: plain small reads ", rc_small, 0, "");
-					log_num(" (1-sector ", rc_one, 0, "");
-					log_num(", same sector again ", rc_rep, 0, ")");
-					log_num("; would hit: ahead 8 ", rc_hit[0], 0, "");
-					log_num(" (1-sector ", rc_hit1[0], 0, ")");
-					log_num(", ahead 32 ", rc_hit[1], 0, "");
-					log_num(" (1-sector ", rc_hit1[1], 0, ")");
-					log_num("; overlapped pieces ", rc_ovl, 0, "");
-					log_num(", big reads ", rc_big, 0, "");
-					log_num(", writes ", rc_wr, 0, "");
-					log_num(" (cleared 8: ", rc_inv[0], 0, "");
-					log_num(", 32: ", rc_inv[1], 0, ")\r\n");
 				}
 			}
 		}

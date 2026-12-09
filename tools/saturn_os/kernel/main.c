@@ -6,7 +6,7 @@
 * starts it at power-on and reset, phase 3). Desktop icons:
 *
 *   Hard disk   the files on DISK.VHD (FAT16, FatFs): [OPEN] shows text files,
-*               [DELETE] (click twice), [NEW DIR]; DISK menu COPY / CUT / PASTE (1.12); WAV and MID files open the player, BMP and TGA the
+*               [DELETE] (click twice), [NEW DIR]; DISK menu COPY / CUT / PASTE (1.12); the PC remote over USB (1.13, sarview.py); WAV and MID files open the player, BMP and TGA the
 *               picture viewer ([BACKDROP] makes the picture the desktop backdrop)
 *   Games       a drawer window: a cover icon for every CD image on the SD
 *               card; open one to boot the game; reset during the game (or
@@ -57,7 +57,7 @@
 #include "snd.h"
 #include "dbg.h"
 
-#define VERSION     "1.12"
+#define VERSION     "1.13"
 
 /* screen: 320 or 352 x 224 or 240 (Settings), text cells of 8 x 8: up to 44 x 30 */
 #define COLS_MAX    44
@@ -249,6 +249,22 @@ static const unsigned char ptr_speed[3][3] = { { 1, 2, 3 }, { 1, 3, 6 }, { 2, 5,
 static jo_color     ptr_px[16 * 16];
 static int          ptr_id, ptr_x = 176, ptr_y = 112, held, mouse, last_mx, last_my;
 static int          click_item = -1, click_age = 99, drag = -1, drag_dx, drag_dy;
+
+/* the PC remote (1.13): the viewer's buttons (JO_KEY_ bits) held now and last
+   frame, ORed into the pad's, and its pointer (rm_pt: given this frame) */
+static unsigned int rm_btn, rm_old;
+static int          rm_on, rm_pt, rm_x, rm_y;
+static void         rm_state(int s);
+
+static int key_held(int k)                          /* held (pad, mouse or the viewer) */
+{
+    return jo_is_input_key_pressed(0, (jo_gamepad_keys)k) || (rm_btn & (unsigned int)k);
+}
+
+static int key_hit(int k)                           /* pressed this frame */
+{
+    return jo_is_input_key_down(0, (jo_gamepad_keys)k) || ((rm_btn & (unsigned int)k) && !(rm_old & (unsigned int)k));
+}
 
 /* ------------------------------------------------------------------ */
 /* small helpers */
@@ -2272,7 +2288,7 @@ static int copy_step(void)
 
     if (!cp_on)
         return 0;
-    if (jo_is_input_key_down(0, JO_KEY_B) || jo_is_input_key_down(0, JO_KEY_C))
+    if (key_hit(JO_KEY_B) || key_hit(JO_KEY_C))
     {
         copy_end("COPY STOPPED", 0);
         return 1;
@@ -2894,6 +2910,7 @@ static void boot_game(int load_slot)
     midi_close();
     mod_close();
     save_desktop();                                 /* (the player's window is still open: it comes back stopped) */
+    rm_state('G');                                  /* the PC remote: a game, the desktop is gone */
     save_state(1);
     if (load_slot)
         saroo_logf("Saturn OS %s: booting %s with the debugger, loading state S%d\n", VERSION, gname[gcur], load_slot);
@@ -3213,20 +3230,25 @@ static void move_pointer(void)
     else
     {
         mouse = 0;
-        if (jo_is_pad1_key_pressed(JO_KEY_LEFT) || jo_is_pad1_key_pressed(JO_KEY_RIGHT) ||
-            jo_is_pad1_key_pressed(JO_KEY_UP) || jo_is_pad1_key_pressed(JO_KEY_DOWN))
+        if (key_held(JO_KEY_LEFT) || key_held(JO_KEY_RIGHT) ||
+            key_held(JO_KEY_UP) || key_held(JO_KEY_DOWN))
             ++held;
         else
             held = 0;
         sp = ptr_speed[set_ptr][held < 6 ? 0 : held < 20 ? 1 : 2];  /* faster the longer it is held */
-        if (jo_is_pad1_key_pressed(JO_KEY_LEFT))
+        if (key_held(JO_KEY_LEFT))
             ptr_x -= sp;
-        if (jo_is_pad1_key_pressed(JO_KEY_RIGHT))
+        if (key_held(JO_KEY_RIGHT))
             ptr_x += sp;
-        if (jo_is_pad1_key_pressed(JO_KEY_UP))
+        if (key_held(JO_KEY_UP))
             ptr_y -= sp;
-        if (jo_is_pad1_key_pressed(JO_KEY_DOWN))
+        if (key_held(JO_KEY_DOWN))
             ptr_y += sp;
+    }
+    if (rm_pt)                                      /* the PC remote's pointer: where it says */
+    {
+        ptr_x = rm_x;
+        ptr_y = rm_y;
     }
     if (ptr_x < 0)
         ptr_x = 0;
@@ -3244,7 +3266,7 @@ static void drag_step(void)
     window *p = &win[drag];
     int c = (ptr_x - drag_dx + 4) / 8, r = (ptr_y - drag_dy + 4) / 8;
 
-    if (!jo_is_input_key_pressed(0, JO_KEY_A))
+    if (!key_held(JO_KEY_A))
     {
         drag = -1;
         return;
@@ -3273,10 +3295,156 @@ static int is_control(int h)
            (h >= HIT_MTITLE && h < HIT_MTITLE + N_MENUS);
 }
 
+/* ------------------------------------------------------------------ */
+/* the PC remote (1.13, stage R1 of Firm_MCU/REMOTE-DESKTOP-PLAN.md): the
+   viewer on the PC (tools/saturn_os/sarview.py, USB) moves the pointer and
+   presses the buttons; the OS tells it the screen size and where the pointer
+   is. Messages to the PC: type, length (2 bytes, big-endian), data:
+     'H' hello: width, height (2 bytes each), the OS version
+     'P' pointer: x, y (2 bytes each)
+     'S' state: 'D' desktop, 'G' a game is starting
+     'T' a speed test piece: its number (2 bytes), filler
+     'R' the speed test's result: pieces (2), bytes, us, waits for room (4 each)
+   Polled once a frame; nothing at all without the os147 module. */
+#define RM_TEST_PIECE   3584
+
+static unsigned char rm_msg[64];
+static int           rm_last_x = -1, rm_last_y = -1;
+
+static int rm_put(int k, int type, const unsigned char *d, int n)   /* a message into rm_msg at k */
+{
+    int i;
+
+    if (k + 3 + n > (int)sizeof(rm_msg))
+        return k;
+    rm_msg[k] = (unsigned char)type;
+    rm_msg[k + 1] = (unsigned char)(n >> 8);
+    rm_msg[k + 2] = (unsigned char)n;
+    for (i = 0; i < n; i++)
+        rm_msg[k + 3 + i] = d[i];
+    return k + 3 + n;
+}
+
+static void rm_state(int s)                         /* 'G' as a game starts */
+{
+    unsigned char c = (unsigned char)s;
+
+    if (rm_on && rm_put(0, 'S', &c, 1) > 0)
+        saroo_link_send(rm_msg, 4);
+}
+
+static void rm_speed_test(int pieces)
+{
+    unsigned char *b = (unsigned char *)cmem_alloc(RM_TEST_PIECE);
+    unsigned int t0, t, waits = 0, sent = 0;
+    unsigned char res[14];
+    int i, k, r = 0;
+
+    if (!b)
+        return;
+    if (pieces < 1 || pieces > 1000)
+        pieces = 64;
+    set_status("PC REMOTE: SPEED TEST");
+    for (k = 0; k < RM_TEST_PIECE; k++)
+        b[k] = (unsigned char)(k * 7);
+    b[0] = 'T';
+    b[1] = (unsigned char)((RM_TEST_PIECE - 3) >> 8);
+    b[2] = (unsigned char)(RM_TEST_PIECE - 3);
+    t0 = saroo_time_us();
+    for (i = 0; i < pieces; i++)
+    {
+        unsigned int tw = saroo_time_us();
+
+        b[3] = (unsigned char)(i >> 8);
+        b[4] = (unsigned char)i;
+        while ((r = saroo_link_send(b, RM_TEST_PIECE)) == -10 && saroo_time_us() - tw < 3000000u)
+            ++waits;
+        if (r < 0)
+            break;
+        sent += RM_TEST_PIECE;
+    }
+    t = saroo_time_us() - t0;
+    cmem_free(b);
+    res[0] = (unsigned char)(i >> 8);
+    res[1] = (unsigned char)i;
+    for (k = 0; k < 4; k++)
+    {
+        res[2 + k] = (unsigned char)(sent >> (24 - 8 * k));
+        res[6 + k] = (unsigned char)(t >> (24 - 8 * k));
+        res[10 + k] = (unsigned char)(waits >> (24 - 8 * k));
+    }
+    k = rm_put(0, 'R', res, 14);
+    t0 = saroo_time_us();
+    while (saroo_link_send(rm_msg, (unsigned int)k) == -10 && saroo_time_us() - t0 < 3000000u)
+        ;
+    saroo_logf("Saturn OS %s: PC remote speed test: %d pieces, %u bytes in %u us, %u waits (rc %d)\n",
+               VERSION, i, sent, t, waits, r);
+    set_status(r < 0 ? "PC REMOTE: SPEED TEST STOPPED" : "PC REMOTE: SPEED TEST DONE");
+}
+
+static void remote_step(void)
+{
+    saroo_link_in in;
+    unsigned char d[16];
+    int k = 0;
+
+    rm_old = rm_btn;
+    rm_pt = 0;
+    if (cd_real || saroo_link_poll(&in) != 0 || !in.on)    /* (the console drive: the disk path is off) */
+    {
+        if (rm_on)
+            set_status("PC REMOTE: GONE");
+        rm_on = 0;
+        rm_btn = 0;
+        return;
+    }
+    rm_btn = in.buttons & 0xffffu;
+    if (in.pointer)
+    {
+        rm_pt = 1;
+        rm_x = (int)in.x;
+        rm_y = (int)in.y;
+    }
+    if (!rm_on)                                     /* a viewer has come: hello */
+    {
+        int n = 4;
+
+        d[0] = (unsigned char)(SCR_W >> 8);
+        d[1] = (unsigned char)SCR_W;
+        d[2] = (unsigned char)(SCR_H >> 8);
+        d[3] = (unsigned char)SCR_H;
+        for (k = 0; VERSION[k] && n < (int)sizeof(d); k++)
+            d[n++] = (unsigned char)VERSION[k];
+        k = rm_put(0, 'H', d, n);
+        d[0] = 'D';
+        k = rm_put(k, 'S', d, 1);
+        rm_last_x = -1;
+    }
+    if (in.cmd == 'T' && rm_on)
+        rm_speed_test((int)in.arg);
+    if (ptr_x != rm_last_x || ptr_y != rm_last_y)   /* (last frame's pointer: this one is set later) */
+    {
+        d[0] = (unsigned char)(ptr_x >> 8);
+        d[1] = (unsigned char)ptr_x;
+        d[2] = (unsigned char)(ptr_y >> 8);
+        d[3] = (unsigned char)ptr_y;
+        k = rm_put(k, 'P', d, 4);
+    }
+    if (k > 0 && saroo_link_send(rm_msg, (unsigned int)k) == 0)
+    {
+        if (!rm_on)
+            set_status("PC REMOTE: CONNECTED");
+        rm_on = 1;                                  /* (hello taken; else it goes again next frame) */
+        rm_last_x = ptr_x;
+        rm_last_y = ptr_y;
+    }
+}
+
 static void step(void)
 {
     int h, w, hw, twice;
 
+    remote_step();
     move_pointer();
     if (click_age < 99)
         ++click_age;
@@ -3290,7 +3458,7 @@ static void step(void)
         cd_poll = 0;
         cd_refresh();
     }
-    if (!jo_is_input_key_pressed(0, JO_KEY_A))
+    if (!key_held(JO_KEY_A))
     {
         held_hit = HIT_NONE;                        /* a button is up again */
         act_kind = -1;
@@ -3318,12 +3486,12 @@ static void step(void)
     }
     if (win[W_REQ].open)                            /* a requester: nothing else takes clicks */
     {
-        if (jo_is_input_key_down(0, JO_KEY_B) || jo_is_input_key_down(0, JO_KEY_C))
+        if (key_hit(JO_KEY_B) || key_hit(JO_KEY_C))
         {
             req_answer(0);
             return;
         }
-        if (!jo_is_input_key_down(0, JO_KEY_A))
+        if (!key_hit(JO_KEY_A))
             return;
         h = hit();
         held_hit = h;
@@ -3351,12 +3519,12 @@ static void step(void)
             if (m != menu_open && ptr_y >= TOP_ROW * 8 && ptr_y < TOP_ROW * 8 + 8 && ptr_x >= (menu_col[m] + EDGE) * 8 &&
                 ptr_x < (menu_col[m] + EDGE + jo_strlen(menu_title[m]) + 2) * 8)
                 open_menu(m);
-        if (jo_is_input_key_down(0, JO_KEY_B) || jo_is_input_key_down(0, JO_KEY_C) || jo_is_pad1_key_down(JO_KEY_START))
+        if (key_hit(JO_KEY_B) || key_hit(JO_KEY_C) || key_hit(JO_KEY_START))
         {
             close_menu();
             return;
         }
-        if (!jo_is_input_key_down(0, JO_KEY_A))
+        if (!key_hit(JO_KEY_A))
             return;
         h = hit();
         close_menu();
@@ -3367,27 +3535,27 @@ static void step(void)
         }
         return;
     }
-    if (jo_is_pad1_key_down(JO_KEY_START))         /* START: the menus */
+    if (key_hit(JO_KEY_START))         /* START: the menus */
     {
         open_menu(0);
         return;
     }
-    if (jo_is_input_key_down(0, JO_KEY_B) || jo_is_input_key_down(0, JO_KEY_C))
+    if (key_hit(JO_KEY_B) || key_hit(JO_KEY_C))
     {
         back();
         return;
     }
     w = front();
-    if (w == W_GAMES && categories > 1 && (jo_is_pad1_key_down(JO_KEY_R) || jo_is_pad1_key_down(JO_KEY_L)))
+    if (w == W_GAMES && categories > 1 && (key_hit(JO_KEY_R) || key_hit(JO_KEY_L)))
     {
-        open_games((category + (jo_is_pad1_key_down(JO_KEY_R) ? 1 : categories - 1)) % categories, 0);
+        open_games((category + (key_hit(JO_KEY_R) ? 1 : categories - 1)) % categories, 0);
         return;
     }
-    if (jo_is_pad1_key_down(JO_KEY_R))
+    if (key_hit(JO_KEY_R))
         page(w, 1);
-    if (jo_is_pad1_key_down(JO_KEY_L))
+    if (key_hit(JO_KEY_L))
         page(w, -1);
-    if (!jo_is_input_key_down(0, JO_KEY_A))
+    if (!key_hit(JO_KEY_A))
         return;
 
     h = hit();

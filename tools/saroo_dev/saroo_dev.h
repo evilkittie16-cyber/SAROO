@@ -1,5 +1,5 @@
 /*
- * saroo_dev.h 13 - SD card files, an emulated hard disk, the game list and
+ * saroo_dev.h 14 - SD card files, an emulated hard disk, the game list and
  * game boot, a log file, crash dumps, a microsecond timer and the cart RAM
  * size for Saturn homebrew running on a SAROO (saturn-owned-sdram phase 5
  * firmware or newer; the disk needs no newer firmware than the file calls,
@@ -931,6 +931,104 @@ static inline int saroo_disk_create(saroo_disk *d, const char *path, unsigned in
         done += k;
     }
     return saroo_disk_open(d, path);
+}
+
+/* Header 14 (os147): the remote desktop link, for Saturn OS and its PC
+   viewer (tools/saturn_os/sarview.py) over the SAROO's USB socket. It goes
+   through the disk controller's buffer, so it needs the os147 module
+   (mcuusb.bin) with DISK.VHD mapped (the fast disk path working).
+   saroo_link_poll() fetches the viewer's input (call it once a frame):
+   0 with in->on set while a viewer is there. saroo_link_send() hands up to
+   SAROO_LINK_MAX bytes to the PC: 0 sent, -10 no room on the link yet (try
+   again later), -11 no viewer, -9 refused by the check. Once the module
+   turns out not to know them, both return -1 for good. */
+#define SAROO_LINK_MAX      3584u
+#define SAROO_LINK_IN_MAGIC 0x52494E31u                     /* "RIN1" */
+
+typedef struct
+{
+    unsigned int  on, pointer, x, y, buttons, cmd, arg, nkeys, sent, full;
+    unsigned char keys[16];
+} saroo_link_in;
+
+static unsigned int saroo_link_no_;
+
+static inline int saroo_link_ready_(void)
+{
+    return !saroo_link_no_ && saroo_present() && saroo_hd_sectors_() != 0u;
+}
+
+static inline int saroo_link_poll(saroo_link_in *in)
+{
+    volatile unsigned int *f = SAROO_HD_BUF;                /* half 0 */
+    unsigned int seq, i;
+    int r;
+
+    in->on = in->pointer = in->buttons = in->cmd = in->nkeys = 0u;
+    if (!saroo_link_ready_())
+        return -1;
+    seq = saroo_hd_next_seq_();
+    f[0] = 0u;                                              /* no stale answer can pass */
+    r = saroo_hd_cmd_(8u, 0u, 1u, seq);
+    if (r == -6 || r == -8)                                 /* an older module: no link */
+    {
+        saroo_link_no_ = 1u;
+        return -1;
+    }
+    if (r < 0)
+        return r;
+    if (f[0] != SAROO_LINK_IN_MAGIC || f[1] != ((seq << 16) | (8u << 8) | 1u))
+        return -12;
+    in->on = f[2] & 1u;
+    in->pointer = (f[2] >> 1) & 1u;
+    in->x = f[3] >> 16;
+    in->y = f[3] & 0xffffu;
+    in->buttons = f[4];
+    in->cmd = f[5];
+    in->arg = f[6];
+    in->nkeys = f[7] > 16u ? 16u : f[7];
+    for (i = 0u; i < in->nkeys; i++)
+        in->keys[i] = (unsigned char)(f[8u + i / 4u] >> (24u - 8u * (i % 4u)));
+    in->sent = f[12];
+    in->full = f[13];
+    return 0;
+}
+
+static inline int saroo_link_send(const void *buf, unsigned int len)
+{
+    volatile unsigned int *f = SAROO_HD_BUF + 1024u, *tr = f + 7u * 128u;   /* half 1 */
+    const unsigned char *p = (const unsigned char *)buf;
+    unsigned int i, nw = (len + 3u) / 4u, sum = 0u, w, seq;
+    int r;
+
+    if (!saroo_link_ready_() || len == 0u || len > SAROO_LINK_MAX)
+        return -1;
+    if (((unsigned int)p & 3u) == 0u && (len & 3u) == 0u)
+        for (i = 0u; i < nw; i++)
+        {
+            w = ((const unsigned int *)p)[i];
+            f[i] = w;
+            sum += w;
+        }
+    else
+        for (i = 0u; i < nw; i++)
+        {
+            unsigned int k, b = i * 4u;
+
+            for (w = 0u, k = 0u; k < 4u; k++)
+                w = (w << 8) | (b + k < len ? p[b + k] : 0u);
+            f[i] = w;
+            sum += w;
+        }
+    seq = saroo_hd_next_seq_();
+    tr[0] = SAROO_HD_MAGIC;
+    tr[1] = len;
+    tr[2] = (seq << 16) | (7u << 8) | 1u;
+    tr[3] = sum;
+    r = saroo_hd_cmd_(7u | (1u << 8), len, 1u, seq);
+    if (r == -6 || r == -8)
+        saroo_link_no_ = 1u;
+    return r;
 }
 
 #endif
