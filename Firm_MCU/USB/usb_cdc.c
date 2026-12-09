@@ -978,6 +978,10 @@ static int pz_left(const u32 *a, u32 n)
 #define DWT_CTRL     (*(volatile u32 *)0xE0001000u)
 #define DWT_CYCCNT   (*(volatile u32 *)0xE0001004u)
 static u32 tm_sd, tm_pz, tm_fmc, tm_all, tm_n;
+/* os143: the whole read command: hd_do's entry to the register reads done
+ * (pre), the wait for fs_lock (lock, inside sd's time before), the trailer
+ * + result written (post), entry to exit (do) */
+static u32 tm_pre, tm_lock, tm_post, tm_do;
 /* os140: the last write's steps: the trailer check (sum over the FPGA
  * buffer), the copy out of the FPGA buffer, the card write, the read-back
  * (sd_read_checked), the compare (against the FPGA buffer again) */
@@ -1007,6 +1011,8 @@ static int sd_read_checked(u32 s, u32 n, u32 *a)
 		tm_pz += cyc() - c0;
 		c0 = cyc();
 		LOCK();
+		tm_lock += cyc() - c0;
+		c0 = cyc();
 		r = SVC(USB_SVC_SD_READ, sdio_t)(s, n, (u8 *)a);
 		UNLOCK();
 		tm_sd += cyc() - c0;
@@ -1123,7 +1129,7 @@ static void hd_diag(void)
 
 static void hd_do(void)
 {
-	u32 lba, cnt, cmd, seq, c16, k, c0, c_all = 0;
+	u32 lba, cnt, cmd, seq, c16, k, c0, c_all = 0, c_in = cyc();
 	u32 res = HD_R_OK, done, n, i, s, sum = 0;
 	u32 *a = HD_AXI;
 	volatile u32 *hb = HD_BUF, *ht = HD_TRL;   /* os137: buffer + trailer (half for cmd 5) */
@@ -1158,6 +1164,10 @@ static void hd_do(void)
 			HD_BUF[11] = __builtin_bswap32(tw_wr);
 			HD_BUF[12] = __builtin_bswap32(tw_rb);
 			HD_BUF[13] = __builtin_bswap32(tw_cmp);
+			HD_BUF[14] = __builtin_bswap32(tm_pre);       /* os143: the last read, whole */
+			HD_BUF[15] = __builtin_bswap32(tm_lock);
+			HD_BUF[16] = __builtin_bswap32(tm_post);
+			HD_BUF[17] = __builtin_bswap32(tm_do);
 		}
 		for(k=0; k<6; k++){
 			HD_STAT = seq << 4;
@@ -1202,9 +1212,10 @@ static void hd_do(void)
 		sum = 0;
 	}
 	if((cmd == 1 || cmd == 5) && res == HD_R_OK){         /* os136 timing */
-		tm_sd = tm_pz = tm_fmc = 0;
+		tm_sd = tm_pz = tm_fmc = tm_lock = 0;
 		tm_n = cnt;
 		c_all = cyc();
+		tm_pre = c_all - c_in;
 	}
 	if(res == HD_R_OK) for(done=0; done<cnt; done+=n){
 		volatile u32 *f = hb + done*128;
@@ -1247,6 +1258,10 @@ static void hd_do(void)
 		if((reg_stable(&HD_STAT) & 0x80ff) == ((seq << 4) | res))
 			break;
 		hd_fmc_rewrite++;
+	}
+	if((cmd == 1 || cmd == 5) && trl && res == HD_R_OK){
+		tm_do = cyc() - c_in;
+		tm_post = tm_do - tm_pre - tm_all;
 	}
 }
 

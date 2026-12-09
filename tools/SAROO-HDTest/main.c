@@ -1,5 +1,5 @@
 /*******************************************************************
-* SAROO-HDTest 2.3: tests the FPGA hard disk controller (saroo_dev.h 13,
+* SAROO-HDTest 2.4: tests the FPGA hard disk controller (saroo_dev.h 13,
 * FPGA/HARD-DISK-PLAN.md) against the file calls, on /SAROO/DISK.VHD.
 *
 *  1. controller: HD_ID "HD" and the size the STM32 mapped (HD_SECT)
@@ -40,6 +40,8 @@
 * 2.3: overlapped writes (header 13, os141 command 6): test 6's 64-sector
 *      write goes overlapped, also timed the old way (row 20), both checked
 *      by file reads.
+* 2.4: a 1-sector read timed in pieces (rows 25-26, the os143 module's
+*      command 4); the write breakdowns now only in the log.
 * 1.3: every bad back-to-back read is logged (rc, words differing, whether it
 * is the other sector); the STM32's card-side counts are shown (os131).
 *******************************************************************/
@@ -62,6 +64,7 @@ static unsigned int runs, t_f1, t_f16, t_f64, t_s16, t_w64, t_w1, cmp_bad, cmp_p
 static unsigned int old_bad, old_instant, new_bad, last_nd, last_other, raw_bad;
 #define RAW_N 1000000u
 static unsigned int t_w64old;
+static unsigned int r1_all, r1_cmd, r1_stm, r1_pre, r1_lock, r1_sd, r1_chk, r1_fm, r1_post;
 static unsigned int ws_fill[2], ws_cmd[2], ws_all[2], ws_chk[2], ws_cp[2], ws_wr[2], ws_rb[2], ws_cmp[2];
 static unsigned int tv_old, tv_new, tv_on, tv_diff, tc_32, tc_16, tc_dma, tc_bad;
 static unsigned int tb_cmd, tb_copy, tb_nop, tb_all, tb_sd, tb_chk, tb_fmc;
@@ -176,7 +179,7 @@ static void run_tests(void)
     }
     ++runs;
     seed = runs * 0x9E3779B9u;
-    saroo_logf("SAROO-HDTest 2.3 run %u\n", runs);
+    saroo_logf("SAROO-HDTest 2.4 run %u\n", runs);
 
     /* 1 */
     if (!saroo_present())
@@ -285,6 +288,44 @@ static void run_tests(void)
             saroo_logf("  15-sector read: command %u us (rc %d), Saturn copy %u us; STM32 breakdown not available (rc %d, needs os136 mcuusb.bin)\n",
                        tb_cmd, a, tb_copy, b);
         }
+    }
+
+    /* 2.4: where a 1-sector read's time goes. ALL: saroo_disk_read, 32 reads
+       averaged; CMD: the command alone (no copy-out or trailer check), 32
+       averaged; from the os143 module's command 4, for the last of them:
+       STM (hd_do entry to exit), PRE (register reads and checks), LK (the
+       wait for the SD lock), SD (the card read), CK (the read-landed
+       pattern fill + check), FM (the copy into the FPGA buffer), PO
+       (trailer and result). CMD - STM is the wake-up and handshake. */
+    {
+        volatile unsigned int *db = SAROO_HD_BUF;
+        unsigned int j, c;
+
+        t0 = saroo_time_us();
+        for (j = 0; j < 32u; j++)
+            saroo_disk_read(&hd, 4096u + j * 64u, 1, BUF);
+        r1_all = (saroo_time_us() - t0) / 32u;
+        a = 0;
+        t0 = saroo_time_us();
+        for (j = 0; j < 32u && a == 0; j++)
+            a = saroo_hd_cmd_(1u, 4096u + j * 64u, 1u, saroo_hd_next_seq_());
+        r1_cmd = (saroo_time_us() - t0) / 32u;
+        b = saroo_hd_cmd_(4u, 0u, 1u, saroo_hd_next_seq_());
+        if (a == 0 && b == 0 && db[0] == 0x54494D45u && db[6] != 0u && db[1] == 1u)
+        {
+            c = db[6] / 1000000u;
+            r1_stm = db[17] / c;
+            r1_pre = db[14] / c;
+            r1_lock = db[15] / c;
+            r1_sd = db[3] / c;
+            r1_chk = db[4] / c;
+            r1_fm = db[5] / c;
+            r1_post = db[16] / c;
+        }
+        else
+            r1_stm = r1_pre = r1_lock = r1_sd = r1_chk = r1_fm = r1_post = 0;
+        saroo_logf("  1-sector read: saroo_disk_read %u us, command %u us (rc %d); STM32 %u: registers %u, SD lock %u, card read %u, check %u, FPGA copy %u, trailer + result %u (rc %d)\n",
+                   r1_all, r1_cmd, a, r1_stm, r1_pre, r1_lock, r1_sd, r1_chk, r1_fm, r1_post, b);
     }
 
     /* 1.9: overlapped reads (header 12, os137 module command 5) against the
@@ -636,7 +677,7 @@ static void draw(void)
     int i;
 
     jo_set_printf_color_index(JO_COLOR_INDEX_White);
-    jo_printf(1, 1, "SAROO-HDTEST 2.3   RUN %u", runs);
+    jo_printf(1, 1, "SAROO-HDTEST 2.4   RUN %u", runs);
     jo_printf(1, 2, "RAW: CLK %u ID %u VER %u HD %u CD %u   ", raw_bad, ss_bad[0], ss_bad[1], ss_bad[2], ss_bad[3]);
     for (i = 0; i < NTESTS; i++)
     {
@@ -661,8 +702,8 @@ static void draw(void)
     jo_printf(1, 22, "64 SECT: OVL %u OLD %u US %s%u  ", tv_new, tv_old, tv_on ? "DIFF " : "OFF ", tv_diff);
     jo_printf(1, 23, "NEW: REG FIX %u RESEND %u TIME %u   ", saroo_hd_fix_regs_, saroo_hd_fix_cmd_, saroo_hd_fix_time_);
     jo_printf(1, 24, "CHK: STALE %u LBA %u SUM %u WR %u    ", saroo_hd_bad_stale_, saroo_hd_bad_lba_, saroo_hd_bad_sum_, saroo_hd_bad_write_);
-    jo_printf(1, 25, "WR15: S%u C%u CK%u CP%u W%u R%u M%u  ", ws_fill[0], ws_cmd[0], ws_chk[0], ws_cp[0], ws_wr[0], ws_rb[0], ws_cmp[0]);
-    jo_printf(1, 26, "WR1:  S%u C%u CK%u CP%u W%u R%u M%u  ", ws_fill[1], ws_cmd[1], ws_chk[1], ws_cp[1], ws_wr[1], ws_rb[1], ws_cmp[1]);
+    jo_printf(1, 25, "RD1: ALL %u CMD %u STM %u     ", r1_all, r1_cmd, r1_stm);
+    jo_printf(1, 26, "STM: PRE%u LK%u SD%u CK%u FM%u PO%u  ", r1_pre, r1_lock, r1_sd, r1_chk, r1_fm, r1_post);
     jo_printf(1, 13 + 1, "FPGA: REREAD %u IGNORED %u REWRITE %u  ", saroo_hd_fmc_ & 0xffffu, (saroo_hd_fmc_ >> 16) & 0xffu, saroo_hd_fmc_ >> 24);
     jo_printf(1, 27, "LOG: /SAROO/SAROO.LOG  START: AGAIN");
 }
