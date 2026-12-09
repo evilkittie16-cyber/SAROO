@@ -1,5 +1,5 @@
 /*******************************************************************
-* SAROO-HDTest 1.6: tests the FPGA hard disk controller (saroo_dev.h 11,
+* SAROO-HDTest 1.7: tests the FPGA hard disk controller (saroo_dev.h 11,
 * FPGA/HARD-DISK-PLAN.md) against the file calls, on /SAROO/DISK.VHD.
 *
 *  1. controller: HD_ID "HD" and the size the STM32 mapped (HD_SECT)
@@ -24,6 +24,9 @@
 * 1.4: the STM32's FPGA register fixes shown (os132); the log says 1.4.
 * 1.5: bad timer reads can't fake a timeout (header 10); counted as TIME.
 * 1.6: 1M raw clock reads, bad steps counted (row 2); header 11's clock.
+* 1.7: registers that never change read 1M times each, Saturn side (row 2:
+*      ID, VER, HD_ID, CD HIRQ mask) and STM32 side (row 26, os135 module:
+*      ID, VER, HD_ID, ST_CTRL, 200k each); 1ST BAD now only in the log.
 * 1.3: every bad back-to-back read is logged (rc, words differing, whether it
 * is the other sector); the STM32's card-side counts are shown (os131).
 *******************************************************************/
@@ -45,6 +48,8 @@ static int          val[NTESTS];
 static unsigned int runs, t_f1, t_f16, t_f64, t_s16, t_w64, t_w1, cmp_bad, cmp_places;
 static unsigned int old_bad, old_instant, new_bad, last_nd, last_other, raw_bad;
 #define RAW_N 1000000u
+static unsigned int ss_bad[4], ss_first[4], ss_want[4], st_bad[4], st_first[4], st_n, st_us;
+static int          st_rc;
 static int          last_rc;
 static saroo_disk   hd, slow;
 
@@ -154,7 +159,7 @@ static void run_tests(void)
     }
     ++runs;
     seed = runs * 0x9E3779B9u;
-    saroo_logf("SAROO-HDTest 1.6 run %u\n", runs);
+    saroo_logf("SAROO-HDTest 1.7 run %u\n", runs);
 
     /* 1 */
     if (!saroo_present())
@@ -375,6 +380,67 @@ static void run_tests(void)
         saroo_logf("  raw clock: %u bad steps in %u reads\n", raw_bad, RAW_N);
     }
 
+    /* 1.7: registers that never change, read RAW_N times each with no
+       filtering: any other value is a misread of the second kind (not the
+       mixed-bit race ssh1 fixed). Saturn side: SAROO ID, version, HD_ID
+       (the general register path) and the CD block's HIRQ mask (the CD
+       register path; read, never written, so it holds the value it had). */
+    {
+        static volatile unsigned short *const reg[4] = {
+            (volatile unsigned short *)0x25807000u, (volatile unsigned short *)0x25807002u,
+            (volatile unsigned short *)0x25807040u, (volatile unsigned short *)0x2589000Cu };
+        unsigned int r, want, v;
+
+        for (r = 0; r < 4u; r++)
+        {
+            want = (r == 0u) ? 0x5253u : (r == 1u) ? 0x1206u : (r == 2u) ? 0x4844u : *reg[3];
+            ss_bad[r] = 0;
+            ss_first[r] = 0xffffffffu;
+            for (k = 0; k < RAW_N; k++)
+            {
+                v = *reg[r];
+                if (v != want)
+                {
+                    if (ss_bad[r] == 0u)
+                        ss_first[r] = v;
+                    ++ss_bad[r];
+                }
+            }
+            ss_want[r] = want;
+        }
+        saroo_logf("  raw Saturn reads x%u: ID %u bad (first %x), version %u (%x), HD_ID %u (%x), CD mask %x: %u (%x)\n",
+                   RAW_N, ss_bad[0], ss_first[0], ss_bad[1], ss_first[1], ss_bad[2], ss_first[2],
+                   ss_want[3], ss_bad[3], ss_first[3]);
+    }
+
+    /* 1.7: the same on the STM32's side: diagnostic command 3 (os135
+       module). An older module answers "bad command" (-6). */
+    {
+        volatile unsigned int *db = SAROO_HD_BUF;
+        unsigned int dt0 = saroo_time_us();
+
+        saroo_hd_seq_ = (saroo_hd_seq_ % 15u) + 1u;
+        st_rc = saroo_hd_cmd_(3u, 0u, 1u, saroo_hd_seq_);
+        st_us = saroo_time_us() - dt0;
+        if (st_rc == 0 && db[0] == 0x44494147u)
+        {
+            st_n = db[1];
+            for (k = 0; k < 4u; k++)
+            {
+                st_bad[k] = db[2u + k * 3u];
+                st_first[k] = db[3u + k * 3u];
+            }
+            saroo_logf("  raw STM32 reads x%u (%u us): ID %u bad (first %x), version %u (%x), HD_ID %u (%x), ST_CTRL %x: %u (%x)\n",
+                       st_n, st_us, st_bad[0], st_first[0], st_bad[1], st_first[1], st_bad[2], st_first[2],
+                       db[13], st_bad[3], st_first[3]);
+        }
+        else
+        {
+            st_n = 0;
+            saroo_logf("  raw STM32 reads: not available (rc %d; needs the os135 mcuusb.bin)\n", st_rc);
+        }
+    }
+
     saroo_logf("  results:");
     for (i = 0; i < NTESTS; i++)
         saroo_logf(" %d=%s", i + 1, res[i] == R_PASS ? "ok" : res[i] == R_SKIP ? "skip" : "FAIL");
@@ -386,8 +452,8 @@ static void draw(void)
     int i;
 
     jo_set_printf_color_index(JO_COLOR_INDEX_White);
-    jo_printf(1, 1, "SAROO-HDTEST 1.6   RUN %u", runs);
-    jo_printf(1, 2, "RAW CLOCK: %u BAD STEPS IN 1M READS  ", raw_bad);
+    jo_printf(1, 1, "SAROO-HDTEST 1.7   RUN %u", runs);
+    jo_printf(1, 2, "RAW: CLK %u ID %u VER %u HD %u CD %u   ", raw_bad, ss_bad[0], ss_bad[1], ss_bad[2], ss_bad[3]);
     for (i = 0; i < NTESTS; i++)
     {
         jo_printf_with_color(1, 3 + i, JO_COLOR_INDEX_White, "%d %-16s", i + 1, names[i]);
@@ -412,7 +478,10 @@ static void draw(void)
     jo_printf(1, 23, "NEW: REG FIX %u RESEND %u TIME %u   ", saroo_hd_fix_regs_, saroo_hd_fix_cmd_, saroo_hd_fix_time_);
     jo_printf(1, 24, "CHK: STALE %u LBA %u SUM %u WR %u    ", saroo_hd_bad_stale_, saroo_hd_bad_lba_, saroo_hd_bad_sum_, saroo_hd_bad_write_);
     jo_printf(1, 25, "CARD: NOT LANDED %u WR VERIFY %u  ", saroo_hd_card_ & 0xffffu, saroo_hd_card_ >> 16);
-    jo_printf(1, 26, "1ST BAD: RC %d DIFF %u OTHER %u  ", last_rc, last_nd, last_other);
+    if (st_n)
+        jo_printf(1, 26, "STM32: ID %u VER %u HD %u CTRL %u   ", st_bad[0], st_bad[1], st_bad[2], st_bad[3]);
+    else
+        jo_printf(1, 26, "STM32: N/A (RC %d)                 ", st_rc);
     jo_printf(1, 13 + 1, "FPGA: REREAD %u IGNORED %u REWRITE %u  ", saroo_hd_fmc_ & 0xffffu, (saroo_hd_fmc_ >> 16) & 0xffu, saroo_hd_fmc_ >> 24);
     jo_printf(1, 27, "LOG: /SAROO/SAROO.LOG  START: AGAIN");
 }

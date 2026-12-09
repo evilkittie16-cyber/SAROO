@@ -1037,6 +1037,42 @@ static u32 reg_stable(volatile u16 *r)
 	return a;
 }
 
+/* [HDC] os135: diagnostic command 3 (SAROO-HDTest 1.7). The STM32 reads
+ * FPGA registers that never change HD_DIAG_N times each and counts the
+ * reads that come back different: ID 0x5253, version 0x1206, HD_ID 0x4844,
+ * and ST_CTRL (only the STM32 writes it; os127's FPGA_CHECK saw it misread)
+ * against its first read. Results in the buffer as big-endian words (as the
+ * Saturn reads them): "DIAG", N, then per register: bad count, first bad
+ * value (0xFFFFFFFF if none), expected value. Takes well under the Saturn's
+ * 0.4 s resend time. */
+#define HD_DIAG_N    200000u
+
+static void hd_diag(void)
+{
+	static const u16 off[4] = { 0x00, 0x02, 0x40, 0x04 };
+	u32 want[4] = { 0x5253, 0x1206, 0x4844, 0 };
+	u32 r, i, v, bad, first;
+
+	want[3] = FREG(0x04);
+	HD_BUF[0] = __builtin_bswap32(0x44494147u);     /* "DIAG" */
+	HD_BUF[1] = __builtin_bswap32(HD_DIAG_N);
+	for(r=0; r<4; r++){
+		bad = 0;
+		first = 0xFFFFFFFFu;
+		for(i=0; i<HD_DIAG_N; i++){
+			v = FREG(off[r]);
+			if(v != want[r]){
+				if(bad == 0)
+					first = v;
+				bad++;
+			}
+		}
+		HD_BUF[2 + r*3] = __builtin_bswap32(bad);
+		HD_BUF[3 + r*3] = __builtin_bswap32(first);
+		HD_BUF[4 + r*3] = __builtin_bswap32(want[r]);
+	}
+}
+
 static void hd_do(void)
 {
 	u32 lba, cnt, cmd, seq, c16, k;
@@ -1054,6 +1090,17 @@ static void hd_do(void)
 	cmd = c16 & 0xff;
 	seq = (c16 >> 12) & 15;                 /* the Saturn's tag, echoed in the result (os129) */
 	trl = (seq != 0);
+
+	if(cmd == 3){                           /* os135: diagnostic, no card access */
+		hd_diag();
+		for(k=0; k<6; k++){
+			HD_STAT = seq << 4;
+			if((reg_stable(&HD_STAT) & 0x80ff) == (seq << 4))
+				break;
+			hd_fmc_rewrite++;
+		}
+		return;
+	}
 
 	if(hd_sect == 0)                        /* also before start(): svc not set yet */
 		res = HD_R_NOMAP;
