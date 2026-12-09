@@ -982,6 +982,11 @@ static u32 tm_sd, tm_pz, tm_fmc, tm_all, tm_n;
  * buffer), the copy out of the FPGA buffer, the card write, the read-back
  * (sd_read_checked), the compare (against the FPGA buffer again) */
 static u32 tw_n, tw_all, tw_chk, tw_cp, tw_wr, tw_rb, tw_cmp;
+/* os141: a checked write is copied out of the FPGA buffer once, while its
+ * sum is checked, into this staging copy (module RAM, D2 SRAM: fast, but
+ * the SD card's DMA can't reach it, so each part still goes through HD_AXI);
+ * the card writes and the read-back compares use it, not the FPGA buffer. */
+static u32 hd_stage[(HD_MAX-1)*128];
 
 static inline u32 cyc(void)
 {
@@ -1018,8 +1023,10 @@ static int sd_read_checked(u32 s, u32 n, u32 *a)
 	return r;
 }
 
-/* a holds the data (a copy of f); written, read back, compared with f */
-static int sd_write_verified(u32 s, u32 n, u32 *a, volatile u32 *f)
+/* a holds the data (a copy of f); written, read back, compared with f. os141:
+ * f is the staging copy in the module's RAM for checked writes (fast), the
+ * FPGA buffer only for the old untagged protocol. */
+static int sd_write_verified(u32 s, u32 n, u32 *a, const volatile u32 *f)
 {
 	FATFS *fs = (FATFS *)svc[USB_SVC_FATFS];
 	int t, r = -1;
@@ -1161,33 +1168,38 @@ static void hd_do(void)
 		return;
 	}
 
+	/* os137: command 5 reads into half (CMD bits 11-8) of the buffer, up to 7
+	 * sectors, with its trailer in the half's last sector (0x0E00 / 0x1E00), so
+	 * the Saturn can copy one half out while the other fills (overlapped reads;
+	 * the buffer is true dual-port RAM). os141: command 6 writes from a half the
+	 * same way, so the Saturn fills one half while the other is written. */
+	if(cmd == 5 || cmd == 6){
+		hb = HD_BUF + ((c16 >> 8) & 1) * (HD_HALF*128);
+		ht = hb + (HD_HALF-1)*128;
+	}
 	if(hd_sect == 0)                        /* also before start(): svc not set yet */
 		res = HD_R_NOMAP;
-	else if((cmd != 1 && cmd != 2 && cmd != 5) || cnt == 0 || cnt > (cmd == 5 ? HD_HALF-1 : trl ? HD_MAX-1 : HD_MAX)
-	        || (cmd == 5 && !trl) || lba >= hd_sect || cnt > hd_sect - lba)
+	else if((cmd != 1 && cmd != 2 && cmd != 5 && cmd != 6) || cnt == 0
+	        || cnt > ((cmd == 5 || cmd == 6) ? HD_HALF-1 : trl ? HD_MAX-1 : HD_MAX)
+	        || ((cmd == 5 || cmd == 6) && !trl) || lba >= hd_sect || cnt > hd_sect - lba)
 		res = HD_R_BAD;
-	else if(cmd == 2 && trl){
+	else if((cmd == 2 || cmd == 6) && trl){
 		/* check the whole write before any of it reaches the card */
 		tw_cp = tw_wr = tw_rb = tw_cmp = 0;     /* os140 timing */
 		tw_n = cnt;
 		c_all = cyc();
-		for(i=0; i<cnt*128; i++)
-			sum += __builtin_bswap32(HD_BUF[i]);
-		if(__builtin_bswap32(HD_TRL[0]) != HD_MAGIC || __builtin_bswap32(HD_TRL[1]) != lba
-		   || __builtin_bswap32(HD_TRL[2]) != ((seq<<16) | (cmd<<8) | cnt) || __builtin_bswap32(HD_TRL[3]) != sum){
+		for(i=0; i<cnt*128; i++){           /* os141: checked and copied in one pass */
+			u32 w = hb[i];
+			hd_stage[i] = w;
+			sum += __builtin_bswap32(w);
+		}
+		if(__builtin_bswap32(ht[0]) != HD_MAGIC || __builtin_bswap32(ht[1]) != lba
+		   || __builtin_bswap32(ht[2]) != ((seq<<16) | (cmd<<8) | cnt) || __builtin_bswap32(ht[3]) != sum){
 			res = HD_R_CHECK;
 			hd_rejects++;
 		}
 		tw_chk = cyc() - c_all;
 		sum = 0;
-	}
-	/* os137: command 5 reads into half (CMD bits 11-8) of the buffer, up to 7
-	 * sectors, with its trailer in the half's last sector (0x0E00 / 0x1E00), so
-	 * the Saturn can copy one half out while the other fills (overlapped reads;
-	 * the buffer is true dual-port RAM). */
-	if(cmd == 5){
-		hb = HD_BUF + ((c16 >> 8) & 1) * (HD_HALF*128);
-		ht = hb + (HD_HALF-1)*128;
 	}
 	if((cmd == 1 || cmd == 5) && res == HD_R_OK){         /* os136 timing */
 		tm_sd = tm_pz = tm_fmc = 0;
@@ -1213,7 +1225,7 @@ static void hd_do(void)
 			}
 			tm_fmc += cyc() - c0;
 		}else{
-			if(sd_write_verified(s, n, a, f)){
+			if(sd_write_verified(s, n, a, trl ? (const volatile u32 *)(hd_stage + done*128) : f)){
 				res = HD_R_IO;
 				break;
 			}
@@ -1228,7 +1240,7 @@ static void hd_do(void)
 		ht[5] = __builtin_bswap32((hd_fmc_rewrite << 24) | ((hd_spurious & 0xff) << 16) | (hd_fmc_reread & 0xffff));  /* os132 */
 		tm_all = cyc() - c_all;
 	}
-	if(cmd == 2 && trl)
+	if((cmd == 2 || cmd == 6) && trl)
 		tw_all = cyc() - c_all;
 	for(k=0; k<6; k++){                     /* the result + the tag; clears busy */
 		HD_STAT = (seq << 4) | res;

@@ -1,5 +1,5 @@
 /*******************************************************************
-* SAROO-HDTest 2.2: tests the FPGA hard disk controller (saroo_dev.h 12,
+* SAROO-HDTest 2.3: tests the FPGA hard disk controller (saroo_dev.h 13,
 * FPGA/HARD-DISK-PLAN.md) against the file calls, on /SAROO/DISK.VHD.
 *
 *  1. controller: HD_ID "HD" and the size the STM32 mapped (HD_SECT)
@@ -37,6 +37,9 @@
 * 2.2: a 15-sector and a 1-sector write timed in pieces (rows 25-26, the
 *      os140 module's command 4); COPY15 and the STM32 raw counts now only
 *      in the log.
+* 2.3: overlapped writes (header 13, os141 command 6): test 6's 64-sector
+*      write goes overlapped, also timed the old way (row 20), both checked
+*      by file reads.
 * 1.3: every bad back-to-back read is logged (rc, words differing, whether it
 * is the other sector); the STM32's card-side counts are shown (os131).
 *******************************************************************/
@@ -58,6 +61,7 @@ static int          val[NTESTS];
 static unsigned int runs, t_f1, t_f16, t_f64, t_s16, t_w64, t_w1, cmp_bad, cmp_places;
 static unsigned int old_bad, old_instant, new_bad, last_nd, last_other, raw_bad;
 #define RAW_N 1000000u
+static unsigned int t_w64old;
 static unsigned int ws_fill[2], ws_cmd[2], ws_all[2], ws_chk[2], ws_cp[2], ws_wr[2], ws_rb[2], ws_cmp[2];
 static unsigned int tv_old, tv_new, tv_on, tv_diff, tc_32, tc_16, tc_dma, tc_bad;
 static unsigned int tb_cmd, tb_copy, tb_nop, tb_all, tb_sd, tb_chk, tb_fmc;
@@ -172,7 +176,7 @@ static void run_tests(void)
     }
     ++runs;
     seed = runs * 0x9E3779B9u;
-    saroo_logf("SAROO-HDTest 2.2 run %u\n", runs);
+    saroo_logf("SAROO-HDTest 2.3 run %u\n", runs);
 
     /* 1 */
     if (!saroo_present())
@@ -364,6 +368,25 @@ static void run_tests(void)
             fill(BUF2, w, 0);
             ok = ok && saroo_disk_read(&slow, GAP_LBA, GAP_N, BUF2) == (int)GAP_N;
             bad = ok ? diff(BUF, BUF2, w) : w;
+            /* 2.3: the same size written the old way (one 15-sector command at a
+               time) for the time, checked by a file read too */
+            if (ok)
+            {
+                unsigned int sv = saroo_hd_ovlw_;
+
+                for (i = 0; i < w; i++)
+                    BUF[i] = pattern(i, seed ^ 0x5A5A5A5Au);
+                saroo_hd_ovlw_ = 2u;
+                t0 = saroo_time_us();
+                ok = saroo_disk_write(&hd, GAP_LBA, GAP_N, BUF) == (int)GAP_N;
+                t_w64old = saroo_time_us() - t0;
+                saroo_hd_ovlw_ = sv;
+                fill(BUF2, w, 0);
+                ok = ok && saroo_disk_read(&slow, GAP_LBA, GAP_N, BUF2) == (int)GAP_N;
+                bad += ok ? diff(BUF, BUF2, w) : w;
+                saroo_logf("  64-sector write: overlapped %u us (%s), one command at a time %u us\n",
+                           t_w64, sv == 1u ? "on" : "off: no command 6 in the module", t_w64old);
+            }
             /* file write, fast read (the STM32's FatFS window must not hide it) */
             for (i = 0; ok && i < w; i++)
                 BUF[i] = pattern(i, seed ^ 0xA5A5A5A5u);
@@ -613,7 +636,7 @@ static void draw(void)
     int i;
 
     jo_set_printf_color_index(JO_COLOR_INDEX_White);
-    jo_printf(1, 1, "SAROO-HDTEST 2.2   RUN %u", runs);
+    jo_printf(1, 1, "SAROO-HDTEST 2.3   RUN %u", runs);
     jo_printf(1, 2, "RAW: CLK %u ID %u VER %u HD %u CD %u   ", raw_bad, ss_bad[0], ss_bad[1], ss_bad[2], ss_bad[3]);
     for (i = 0; i < NTESTS; i++)
     {
@@ -633,7 +656,7 @@ static void draw(void)
     jo_printf(1, 17, "FAST READ 16 SECT %6u US   ", t_f16);
     jo_printf(1, 18, "FAST READ 64 SECT %6u US   ", t_f64);
     jo_printf(1, 19, "FILE READ 16 SECT %6u US   ", t_s16);
-    jo_printf(1, 20, "FAST WRITE 64     %6u US   ", t_w64);
+    jo_printf(1, 20, "FAST WRITE 64 %u %s %u US  ", t_w64, saroo_hd_ovlw_ == 1u ? "OLD" : "OFF", t_w64old);
     jo_printf(1, 21, "FAST WRITE 1      %6u US   ", t_w1);
     jo_printf(1, 22, "64 SECT: OVL %u OLD %u US %s%u  ", tv_new, tv_old, tv_on ? "DIFF " : "OFF ", tv_diff);
     jo_printf(1, 23, "NEW: REG FIX %u RESEND %u TIME %u   ", saroo_hd_fix_regs_, saroo_hd_fix_cmd_, saroo_hd_fix_time_);

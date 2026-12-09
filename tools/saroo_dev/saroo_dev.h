@@ -1,5 +1,5 @@
 /*
- * saroo_dev.h 12 - SD card files, an emulated hard disk, the game list and
+ * saroo_dev.h 13 - SD card files, an emulated hard disk, the game list and
  * game boot, a log file, crash dumps, a microsecond timer and the cart RAM
  * size for Saturn homebrew running on a SAROO (saturn-owned-sdram phase 5
  * firmware or newer; the disk needs no newer firmware than the file calls,
@@ -726,6 +726,79 @@ static inline int saroo_hd_read_ovl_(unsigned int lba, unsigned int count, unsig
     }
 }
 
+/* Header 13 (os141): overlapped writes. Command 6 writes up to 7 sectors
+   from one half of the buffer (trailer in the half's last sector); while
+   the STM32 checks and writes one half the Saturn fills the other. A piece
+   the STM32 refuses (its check failed) is filled and sent again on its own,
+   up to 3 tries. Probed once with an invalid trailer, so the probe itself
+   can never write: the os141 module refuses it (-9), an older one answers
+   "bad command" (-6) and writes go one 15-sector command at a time. */
+static unsigned int saroo_hd_ovlw_;                 /* 0 not known yet, 1 yes, 2 no */
+
+static inline void saroo_hd_wfill_(unsigned int lba, unsigned int n, unsigned int h, unsigned int seq, const unsigned int *p)
+{
+    volatile unsigned int *f = SAROO_HD_BUF + h * 1024u, *tr = f + 7u * 128u;
+    unsigned int i, sum = 0u;
+
+    for (i = 0u; i < n * 128u; i++)
+    {
+        unsigned int w = p[i];
+
+        f[i] = w;
+        sum += w;
+    }
+    tr[0] = SAROO_HD_MAGIC;
+    tr[1] = lba;
+    tr[2] = (seq << 16) | (6u << 8) | n;
+    tr[3] = sum;
+}
+
+static inline int saroo_hd_write_ovl_(unsigned int lba, unsigned int count, const unsigned int *p)
+{
+    unsigned int done = 0u, n, h = 0u, seq, nn, nh = 0u, nseq = 0u, tries;
+    int r;
+
+    n = count < SAROO_HD_OVL ? count : SAROO_HD_OVL;
+    seq = saroo_hd_next_seq_();
+    saroo_hd_wfill_(lba, n, h, seq, p);
+    r = saroo_hd_send_(6u, lba, n, seq);
+    if (r < 0)
+        return r;
+    for (;;)
+    {
+        /* piece (lba + done, n) is being written from half h: fill the next */
+        nn = count - done - n;
+        if (nn > SAROO_HD_OVL)
+            nn = SAROO_HD_OVL;
+        if (nn)
+        {
+            nh = h ^ 1u;
+            nseq = saroo_hd_next_seq_();
+            saroo_hd_wfill_(lba + done + n, nn, nh, nseq, p + (done + n) * 128u);
+        }
+        r = saroo_hd_wait_(6u | (h << 8), seq);
+        for (tries = 1u; r == -9 && tries < 3u; tries++)
+        {
+            ++saroo_hd_bad_write_;
+            saroo_logf("saroo_dev: overlapped write at %u (%u sectors, half %u) refused by the check, try %u\n",
+                       lba + done, n, h, tries);
+            seq = saroo_hd_next_seq_();
+            saroo_hd_wfill_(lba + done, n, h, seq, p + done * 128u);
+            r = saroo_hd_cmd_(6u | (h << 8), lba + done, n, seq);
+        }
+        if (r < 0)
+            return r;
+        done += n;
+        if (!nn)
+            return (int)count;
+        r = saroo_hd_send_(6u | (nh << 8), lba + done, nn, nseq);
+        if (r < 0)
+            return r;
+        n = nn;
+        h = nh;
+        seq = nseq;
+    }
+}
 static inline int saroo_hd_xfer_(unsigned int cmd, unsigned int lba, unsigned int count, void *buf)
 {
     unsigned int *p = (unsigned int *)buf;
@@ -741,6 +814,17 @@ static inline int saroo_hd_xfer_(unsigned int cmd, unsigned int lba, unsigned in
         }
         if (saroo_hd_ovl_ == 1u)
             return saroo_hd_read_ovl_(lba, count, p);
+    }
+    if (cmd == 2u && count > SAROO_HD_OVL && saroo_hd_ovlw_ != 2u)
+    {
+        if (saroo_hd_ovlw_ == 0u)                   /* first use: does the module know command 6? */
+        {
+            SAROO_HD_BUF[7u * 128u] = 0u;           /* half 0's trailer: no magic, so nothing is written */
+            r = saroo_hd_cmd_(6u, 0u, 1u, saroo_hd_next_seq_());
+            saroo_hd_ovlw_ = (r == -9) ? 1u : 2u;
+        }
+        if (saroo_hd_ovlw_ == 1u)
+            return saroo_hd_write_ovl_(lba, count, p);
     }
     for (done = 0u; done < count; done += n)
     {
