@@ -982,6 +982,51 @@ static u32 tm_sd, tm_pz, tm_fmc, tm_all, tm_n;
  * (pre), the wait for fs_lock (lock, inside sd's time before), the trailer
  * + result written (post), entry to exit (do) */
 static u32 tm_pre, tm_lock, tm_post, tm_do;
+
+/* os144: a read cache, simulated only (nothing is cached). For read-ahead of
+ * 8 and 32 sectors: the window a cache would hold after each read (the last
+ * up to 8 sectors read + the read-ahead, extended on a hit), cleared by a
+ * write into it. Counts the small reads (1-7 sectors) it would have served. */
+static const u32 rc_ra[2] = { 8, 32 };
+static u32 rc_lo[2] = { 0, 0 }, rc_hi[2] = { 0, 0 }, rc_hit[2] = { 0, 0 }, rc_inv[2] = { 0, 0 };
+static u32 rc_small = 0, rc_one = 0, rc_rep = 0, rc_big = 0, rc_wr = 0, rc_last = 0xffffffff;
+
+static void rc_note(u32 cmd, u32 lba, u32 cnt)
+{
+	u32 k, e = lba + cnt, lo;
+	if(cmd == 2 || cmd == 6){
+		rc_wr++;
+		for(k=0; k<2; k++)
+			if(lba < rc_hi[k] && e > rc_lo[k]){
+				rc_lo[k] = rc_hi[k] = 0;
+				rc_inv[k]++;
+			}
+		return;
+	}
+	if(cnt > 7)
+		rc_big++;
+	else{
+		rc_small++;
+		if(cnt == 1)
+			rc_one++;
+		if(lba == rc_last)
+			rc_rep++;
+		rc_last = lba;
+	}
+	for(k=0; k<2; k++){
+		if(cnt <= 7 && lba >= rc_lo[k] && e <= rc_hi[k]){
+			rc_hit[k]++;
+			if(e + rc_ra[k] > rc_hi[k])
+				rc_hi[k] = e + rc_ra[k];
+		}else{
+			rc_lo[k] = e - (cnt < 8 ? cnt : 8);
+			rc_hi[k] = e + rc_ra[k];
+		}
+		lo = rc_hi[k] - (rc_ra[k] + 8);         /* a cache of ra + 8 sectors */
+		if(rc_hi[k] > rc_ra[k] + 8 && rc_lo[k] < lo)
+			rc_lo[k] = lo;
+	}
+}
 /* os140: the last write's steps: the trailer check (sum over the FPGA
  * buffer), the copy out of the FPGA buffer, the card write, the read-back
  * (sd_read_checked), the compare (against the FPGA buffer again) */
@@ -1259,6 +1304,8 @@ static void hd_do(void)
 			break;
 		hd_fmc_rewrite++;
 	}
+	if(res == HD_R_OK && cmd != 3 && cmd != 4)
+		rc_note(cmd, lba, cnt);
 	if((cmd == 1 || cmd == 5) && trl && res == HD_R_OK){
 		tm_do = cyc() - c_in;
 		tm_post = tm_do - tm_pre - tm_all;
@@ -1323,6 +1370,25 @@ static void link_worker(void *arg)
 					log_num("; FPGA register re-reads: ", hd_fmc_reread, 0, "");
 					log_num(", result rewrites: ", hd_fmc_rewrite, 0, "");
 					log_num(", interrupts with nothing pending: ", hd_spurious, 0, "\r\n");
+				}
+			}
+			{                                       /* [HDC] os144: at most every 10 s */
+				static u32 rc_logged = 0, rc_wait = 0;
+				u32 all = rc_small + rc_big + rc_wr;
+				if(rc_wait)
+					rc_wait--;
+				else if(all != rc_logged){
+					rc_logged = all;
+					rc_wait = 4;
+					log_num("[hd] cache sim: small reads ", rc_small, 0, "");
+					log_num(" (1-sector ", rc_one, 0, "");
+					log_num(", same sector again ", rc_rep, 0, ")");
+					log_num("; would hit: ahead 8 ", rc_hit[0], 0, "");
+					log_num(", ahead 32 ", rc_hit[1], 0, "");
+					log_num("; big reads ", rc_big, 0, "");
+					log_num(", writes ", rc_wr, 0, "");
+					log_num(" (cleared 8: ", rc_inv[0], 0, "");
+					log_num(", 32: ", rc_inv[1], 0, ")\r\n");
 				}
 			}
 		}
